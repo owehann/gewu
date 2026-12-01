@@ -1,0 +1,2200 @@
+#!/usr/bin/env python3
+"""
+gewu_cli.py — Zero-Dependency Constitutional Kernel for Gewu (格物) Empirical Research OS.
+
+100% Python 3.9+ standard library implementation with zero external dependencies.
+Unifies Day-0 governance, SHA-256 foundation freezing, shadow-directory diff
+gating, bounded exploratory sandbox rollback, AST/table/verdict forensics,
+read-only Zotero & Crossref/EuropePMC retraction checks, deterministic
+{{CLAIM:ID}} verification, and pre-release privacy auditing.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import csv
+import datetime as dt
+import gzip
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import statistics
+import subprocess
+import sys
+import time
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from urllib import error as urllib_error
+from urllib import parse as urllib_parse
+from urllib import request as urllib_request
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+RESOURCES_DIR = PACKAGE_ROOT / "resources"
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import design_probe  # noqa: E402
+import evidence_pack  # noqa: E402
+import forensics_ext  # noqa: E402
+import r_forensics  # noqa: E402
+import world_model  # noqa: E402
+
+BANNED_HYPE_PATTERNS = [
+    r"\bpioneered\b",
+    r"\bnewly invented algorithm\b",
+    r"\bself-developed algorithm\b",
+    r"\bour novel proprietary algorithm\b",
+    r"\bparadigm-shifting breakthrough\b",
+    r"首创",
+    r"自研新算法",
+    r"自研算法",
+    r"独创算法",
+    r"自主研发算法",
+]
+
+BANNED_LENIENCY_WEASEL_PATTERNS = [
+    r"\bmarginal(?:ly)? significan\w*\b",
+    r"\bborderline significan\w*\b",
+    r"\bapproached significance\b",
+    r"\btended to (?:predict|improve|correlate|associate)\b",
+    r"\bpromising trend\b",
+    r"边缘显著",
+    r"呈显著趋势",
+    r"虽未达统计学显著",
+    r"接近显著",
+]
+
+EXPERIMENTAL_GROUP_KEYS = {
+    "control",
+    "ctrl",
+    "vehicle",
+    "placebo",
+    "sham",
+    "baseline",
+    "treatment",
+    "treated",
+    "intervention",
+    "ours",
+    "proposed",
+    "model_a",
+    "model_b",
+    "arm_a",
+    "arm_b",
+}
+
+STAT_TEST_NAMES = {
+    "ttest_ind",
+    "ttest_rel",
+    "ttest_1samp",
+    "mannwhitneyu",
+    "wilcoxon",
+    "kruskal",
+    "f_oneway",
+    "fisher_exact",
+    "chi2_contingency",
+    "pearsonr",
+    "spearmanr",
+    "mixedlm",
+    "ols",
+    "glm",
+    "wilcox.test",
+    "t.test",
+    "fisher.test",
+    "chisq.test",
+    "cor.test",
+    "lmer",
+    "DESeq",
+}
+
+RANDOM_SIM_CALLS = {
+    "normal",
+    "uniform",
+    "rand",
+    "randn",
+    "poisson",
+    "binomial",
+    "exponential",
+    "beta",
+    "gauss",
+    "randint",
+}
+
+
+def _utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _to_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        v = float(val)
+        return None if (math.isnan(v) or math.isinf(v)) else v
+    s = str(val).replace(",", "").strip()
+    if not s or s.lower() in {"na", "nan", "null", "none", "inf", "-inf"}:
+        return None
+    try:
+        v = float(s)
+        return None if (math.isnan(v) or math.isinf(v)) else v
+    except ValueError:
+        return None
+
+
+def _read_table_rows(path: Path) -> Tuple[List[str], List[Dict[str, str]]]:
+    name_low = path.name.lower()
+    is_gz = name_low.endswith(".gz")
+    stem = name_low[:-3] if is_gz else name_low
+    sep = "\t" if stem.endswith((".tsv", ".txt")) else ","
+    opener = gzip.open if is_gz else open
+    with opener(path, mode="rt", encoding="utf-8", errors="replace", newline="") as fh:
+        raw_lines = [
+            line for line in fh
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+    if not raw_lines:
+        return [], []
+    reader = csv.DictReader(raw_lines, delimiter=sep)
+    fieldnames = list(reader.fieldnames or [])
+    rows = list(reader)
+    return fieldnames, rows
+
+
+def _write_json_out(data: Any, output_path: Optional[str]) -> None:
+    payload = json.dumps(data, indent=2, ensure_ascii=False)
+    if output_path:
+        out_p = Path(output_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(payload + "\n", encoding="utf-8")
+    print(payload)
+
+
+def _coerce_cell(raw: str) -> Any:
+    num = _to_float(raw)
+    if num is not None:
+        s = str(raw).strip()
+        if len(s) > 1 and s[0] == "0" and s[1].isdigit():
+            return s
+        return num
+    return raw
+
+
+def _eval_ast_node(node: ast.AST, row: Dict[str, str]) -> Any:
+    if isinstance(node, ast.Expression):
+        return _eval_ast_node(node.body, row)
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id == "True":
+            return True
+        if node.id == "False":
+            return False
+        if node.id not in row:
+            raise KeyError(f"Column '{node.id}' missing in table headers {list(row.keys())}")
+        return row[node.id]
+    if isinstance(node, ast.UnaryOp):
+        val = _eval_ast_node(node.operand, row)
+        if isinstance(node.op, ast.Not):
+            return not bool(val)
+        if isinstance(node.op, ast.USub):
+            return -float(val)
+        if isinstance(node.op, ast.UAdd):
+            return +float(val)
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            return all(bool(_eval_ast_node(v, row)) for v in node.values)
+        if isinstance(node.op, ast.Or):
+            return any(bool(_eval_ast_node(v, row)) for v in node.values)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return [_eval_ast_node(e, row) for e in node.elts]
+    if isinstance(node, ast.Compare):
+        left = _eval_ast_node(node.left, row)
+        for op, comp in zip(node.ops, node.comparators):
+            right = _eval_ast_node(comp, row)
+            if isinstance(op, (ast.Eq, ast.NotEq)):
+                l_val = _coerce_cell(str(left)) if isinstance(left, str) else left
+                r_val = _coerce_cell(str(right)) if isinstance(right, str) else right
+                ok = (l_val == r_val) if isinstance(op, ast.Eq) else (l_val != r_val)
+            elif isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
+                lf, rf = _to_float(left), _to_float(right)
+                if lf is None or rf is None:
+                    ok = False
+                elif isinstance(op, ast.Lt):
+                    ok = lf < rf
+                elif isinstance(op, ast.LtE):
+                    ok = lf <= rf
+                elif isinstance(op, ast.Gt):
+                    ok = lf > rf
+                else:
+                    ok = lf >= rf
+            elif isinstance(op, ast.In):
+                ok = left in right
+            elif isinstance(op, ast.NotIn):
+                ok = left not in right
+            else:
+                raise ValueError(f"Unsupported filter operator: {type(op).__name__}")
+            if not ok:
+                return False
+            left = right
+        return True
+    raise ValueError(f"Unsupported AST filter expression: {type(node).__name__}")
+
+
+def _filter_rows(rows: List[Dict[str, str]], expr: str) -> List[Dict[str, str]]:
+    clean = expr.strip()
+    if not clean or clean in {"*", "ALL", "True"}:
+        return rows
+    tree = ast.parse(clean, mode="eval")
+    return [row for row in rows if bool(_eval_ast_node(tree, row))]
+
+
+# ---------------------------------------------------------------------------
+# 1. init
+# ---------------------------------------------------------------------------
+def cmd_init(args: argparse.Namespace) -> int:
+    proj = Path(args.project_dir).resolve()
+    gov_dir = proj / "00_governance"
+    exp_dir = proj / "exploratory"
+    res_dir = proj / "results"
+    shd_dir = proj / "results_shadow"
+    for d in (gov_dir, exp_dir, res_dir, shd_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    now_iso = _utc_now_iso()
+    today = now_iso[:10]
+    subs = {
+        "{{PROJECT_NAME}}": args.project_name,
+        "{{DOMAIN}}": args.domain,
+        "{{UNIT_OF_INFERENCE}}": args.unit_of_inference,
+        "{{TIMESTAMP}}": now_iso,
+        "{{DATE}}": today,
+    }
+
+    created: List[str] = []
+    skipped: List[str] = []
+    for tmpl in sorted(RESOURCES_DIR.glob("*.tmpl")):
+        out_name = tmpl.name[:-5]
+        out_path = gov_dir / out_name
+        if out_path.exists() and not args.force:
+            skipped.append(str(out_path))
+            continue
+        text = tmpl.read_text(encoding="utf-8")
+        for key, val in subs.items():
+            text = text.replace(key, val)
+        out_path.write_text(text, encoding="utf-8")
+        created.append(str(out_path))
+
+    quarantine_readme = exp_dir / "README_QUARANTINE.md"
+    if not quarantine_readme.exists() or args.force:
+        quarantine_readme.write_text(
+            "# Track B Exploratory Sandbox Quarantine\n\n"
+            "Files in this directory are governed by `gewu_cli.py sandbox-step`.\n"
+            "Metrics generated here cannot enter `00_governance/CLAIMS_LEDGER.tsv`\n"
+            "until promoted into Track A (`results/`) and verified on held-out units.\n",
+            encoding="utf-8",
+        )
+        created.append(str(quarantine_readme))
+
+    _write_json_out(
+        {
+            "status": "INITIALIZED",
+            "project_dir": str(proj),
+            "created": created,
+            "skipped": skipped,
+        },
+        args.output,
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 2. freeze
+# ---------------------------------------------------------------------------
+def _expand_paths(paths: Sequence[str], root: Path) -> List[Tuple[str, Path]]:
+    items: List[Tuple[str, Path]] = []
+    seen = set()
+    for raw in paths:
+        p = Path(raw)
+        if not p.is_absolute():
+            p = (root / p).resolve()
+        else:
+            p = p.resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"Freeze target does not exist: {p}")
+        candidates = [p] if p.is_file() else sorted(
+            f for f in p.rglob("*")
+            if f.is_file()
+            and "__pycache__" not in f.parts
+            and ".DS_Store" != f.name
+        )
+        for f in candidates:
+            if f in seen:
+                continue
+            seen.add(f)
+            try:
+                rel = f.relative_to(root.resolve()).as_posix()
+            except ValueError:
+                rel = str(f)
+            items.append((rel, f))
+    items.sort(key=lambda pair: pair[0])
+    return items
+
+
+def _verify_freeze_manifest(manifest_path: Path, root: Path) -> Dict[str, Any]:
+    _, rows = _read_table_rows(manifest_path)
+    mismatches: List[Dict[str, Any]] = []
+    missing: List[str] = []
+    verified = 0
+    for row in rows:
+        rel = row.get("rel_path", "").strip()
+        exp_sha = row.get("sha256", "").strip()
+        exp_bytes = int(row.get("bytes", "-1"))
+        target = Path(rel)
+        if not target.is_absolute():
+            target = (root / target).resolve()
+        if not target.exists():
+            missing.append(rel)
+            continue
+        obs_bytes = target.stat().st_size
+        obs_sha = _sha256_file(target)
+        if obs_bytes != exp_bytes or obs_sha != exp_sha:
+            mismatches.append(
+                {
+                    "rel_path": rel,
+                    "expected_sha256": exp_sha,
+                    "observed_sha256": obs_sha,
+                    "expected_bytes": exp_bytes,
+                    "observed_bytes": obs_bytes,
+                }
+            )
+        else:
+            verified += 1
+    intact = (len(missing) == 0 and len(mismatches) == 0 and verified == len(rows))
+    return {
+        "status": "PROVENANCE-INTACT" if intact else "PROVENANCE-BROKEN",
+        "manifest": str(manifest_path),
+        "total_entries": len(rows),
+        "verified": verified,
+        "missing": missing,
+        "mismatches": mismatches,
+    }
+
+
+def cmd_freeze(args: argparse.Namespace) -> int:
+    manifest = Path(args.manifest).resolve()
+    root = Path(args.root).resolve() if args.root else manifest.parent.parent.resolve()
+
+    if args.mode == "create":
+        if not args.paths:
+            raise ValueError("--paths is required when --mode create")
+        targets = _expand_paths(args.paths, root)
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        now_iso = _utc_now_iso()
+        with open(manifest, "w", encoding="utf-8", newline="") as fh:
+            writer = csv.writer(fh, delimiter="\t")
+            writer.writerow(["rel_path", "bytes", "sha256", "frozen_at"])
+            for rel, f in targets:
+                writer.writerow([rel, f.stat().st_size, _sha256_file(f), now_iso])
+        report = {
+            "status": "FROZEN",
+            "manifest": str(manifest),
+            "root": str(root),
+            "file_count": len(targets),
+        }
+        _write_json_out(report, args.output)
+        return 0
+
+    if not manifest.exists():
+        report = {"status": "PROVENANCE-MISSING", "manifest": str(manifest)}
+        _write_json_out(report, args.output)
+        return 1
+
+    report = _verify_freeze_manifest(manifest, root)
+    _write_json_out(report, args.output)
+    return 0 if report["status"] == "PROVENANCE-INTACT" else 1
+
+
+# ---------------------------------------------------------------------------
+# 3. status
+# ---------------------------------------------------------------------------
+def cmd_status(args: argparse.Namespace) -> int:
+    proj = Path(args.project_dir).resolve()
+    gov = proj / "00_governance"
+    day0_p = gov / "DAY0_CONTRACT.md"
+    dec_p = gov / "DECISIONS.md"
+    tour_p = gov / "HYPOTHESIS_TOURNAMENT.tsv"
+    wp_p = gov / "WORK_PACKAGES.tsv"
+    wiki_p = gov / "RESEARCH_WIKI.md"
+    freeze_p = gov / "FROZEN_MANIFEST.tsv"
+
+    day0_missing_slots = 0
+    if day0_p.exists():
+        day0_missing_slots = len(re.findall(r"\[REQUIRED:", day0_p.read_text(encoding="utf-8")))
+    day0_ready = day0_p.exists() and (day0_missing_slots == 0)
+
+    locked_decisions = 0
+    if dec_p.exists():
+        locked_decisions = len(re.findall(r"\|\s*`?LOCKED`?\s*\|", dec_p.read_text(encoding="utf-8")))
+
+    tournament_summary: Dict[str, int] = {}
+    if tour_p.exists():
+        _, t_rows = _read_table_rows(tour_p)
+        for row in t_rows:
+            st = row.get("status", "UNKNOWN").strip() or "UNKNOWN"
+            tournament_summary[st] = tournament_summary.get(st, 0) + 1
+
+    wp_summary: Dict[str, int] = {}
+    if wp_p.exists():
+        _, w_rows = _read_table_rows(wp_p)
+        for row in w_rows:
+            st = row.get("status", "UNKNOWN").strip() or "UNKNOWN"
+            wp_summary[st] = wp_summary.get(st, 0) + 1
+
+    wiki_entries = 0
+    if wiki_p.exists():
+        for line in wiki_p.read_text(encoding="utf-8").splitlines():
+            if line.startswith("| 20"):
+                wiki_entries += 1
+
+    freeze_status = "NOT_FROZEN"
+    if freeze_p.exists():
+        freeze_status = _verify_freeze_manifest(freeze_p, proj)["status"]
+
+    report = {
+        "project_dir": str(proj),
+        "governance_present": gov.exists(),
+        "day0_contract_ready": day0_ready,
+        "day0_unresolved_slots": day0_missing_slots,
+        "locked_decisions": locked_decisions,
+        "tournament_counts": tournament_summary,
+        "work_packages": wp_summary,
+        "freeze_status": freeze_status,
+        "wiki_logged_trials": wiki_entries,
+    }
+    _write_json_out(report, args.output)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 4. shadow-diff
+# ---------------------------------------------------------------------------
+def cmd_shadow_diff(args: argparse.Namespace) -> int:
+    b_path = Path(args.baseline).resolve()
+    s_path = Path(args.shadow).resolve()
+    b_cols, b_rows = _read_table_rows(b_path)
+    s_cols, s_rows = _read_table_rows(s_path)
+
+    keys = [k.strip() for k in args.key_cols.split(",") if k.strip()]
+    for k in keys:
+        if k not in b_cols or k not in s_cols:
+            raise KeyError(f"Key column '{k}' missing in baseline or shadow table")
+
+    def _index(rows: List[Dict[str, str]]) -> Dict[Tuple[str, ...], Dict[str, str]]:
+        idx: Dict[Tuple[str, ...], Dict[str, str]] = {}
+        for row in rows:
+            key = tuple(row[k].strip() for k in keys)
+            idx[key] = row
+        return idx
+
+    b_idx = _index(b_rows)
+    s_idx = _index(s_rows)
+    missing_in_shadow = sorted(str(k) for k in set(b_idx) - set(s_idx))
+    extra_in_shadow = sorted(str(k) for k in set(s_idx) - set(b_idx))
+    common_keys = sorted(set(b_idx) & set(s_idx))
+
+    shared_cols = [c for c in b_cols if c in s_cols and c not in keys]
+    max_rel_drift = 0.0
+    sign_flips: List[Dict[str, Any]] = []
+    largest_drift: Optional[Dict[str, Any]] = None
+    numeric_comparisons = 0
+
+    for key in common_keys:
+        br = b_idx[key]
+        sr = s_idx[key]
+        for col in shared_cols:
+            bv = _to_float(br.get(col))
+            sv = _to_float(sr.get(col))
+            if bv is None or sv is None:
+                continue
+            numeric_comparisons += 1
+            if (bv > 0 and sv < 0) or (bv < 0 and sv > 0):
+                sign_flips.append(
+                    {"key": list(key), "column": col, "baseline": bv, "shadow": sv}
+                )
+            denom = max(abs(bv), 1e-12)
+            rel = abs(sv - bv) / denom
+            if rel > max_rel_drift:
+                max_rel_drift = rel
+                largest_drift = {
+                    "key": list(key),
+                    "column": col,
+                    "baseline": bv,
+                    "shadow": sv,
+                    "rel_drift": round(rel, 6),
+                }
+
+    promote = (
+        len(common_keys) > 0
+        and len(missing_in_shadow) == 0
+        and len(extra_in_shadow) == 0
+        and len(sign_flips) == 0
+        and max_rel_drift <= args.max_rel_drift
+    )
+    report = {
+        "decision": "PROMOTE_SKIP_DOWNSTREAM" if promote else "BATCH_RERUN_REQUIRED",
+        "baseline": str(b_path),
+        "shadow": str(s_path),
+        "common_rows": len(common_keys),
+        "missing_in_shadow": missing_in_shadow,
+        "extra_in_shadow": extra_in_shadow,
+        "numeric_comparisons": numeric_comparisons,
+        "max_rel_drift": round(max_rel_drift, 6),
+        "max_rel_drift_threshold": args.max_rel_drift,
+        "sign_flips": sign_flips,
+        "largest_drift": largest_drift,
+    }
+    _write_json_out(report, args.output)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 5. sandbox-step (Track B auto-rollback + Wiki memory)
+# ---------------------------------------------------------------------------
+def _extract_metric_from_file(path: Path, metric_key: str) -> float:
+    if not path.exists():
+        raise FileNotFoundError(f"Metric file not generated: {path}")
+    if path.suffix.lower() == ".json":
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        cur: Any = obj
+        for part in metric_key.split("."):
+            if not isinstance(cur, dict) or part not in cur:
+                raise KeyError(f"Metric key '{metric_key}' not found in {path}")
+            cur = cur[part]
+        val = _to_float(cur)
+        if val is None:
+            raise ValueError(f"Metric '{metric_key}' is non-numeric: {cur}")
+        return val
+
+    _, rows = _read_table_rows(path)
+    if not rows:
+        raise ValueError(f"Metric table has no data rows: {path}")
+    val = _to_float(rows[-1].get(metric_key))
+    if val is None:
+        raise ValueError(f"Metric column '{metric_key}' missing or non-numeric in {path}")
+    return val
+
+
+def _is_git_repo(project_dir: Path) -> bool:
+    if (project_dir / ".git").exists():
+        return True
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=str(project_dir),
+            capture_output=True,
+            text=True,
+        )
+        return res.returncode == 0 and res.stdout.strip().lower() == "true"
+    except OSError:
+        return False
+
+
+def _git_is_tracked(project_dir: Path, target: Path) -> bool:
+    try:
+        res = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", str(target)],
+            cwd=str(project_dir),
+            capture_output=True,
+            text=True,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+
+def _save_sandbox_snapshots(exp_root: Path, snap_root: Path, targets: List[Path]) -> Dict[str, str]:
+    snap_root.mkdir(parents=True, exist_ok=True)
+    manifest_p = snap_root / "SNAPSHOT_MANIFEST.json"
+    hashes: Dict[str, str] = {}
+    if manifest_p.exists():
+        loaded = json.loads(manifest_p.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            for k, v in loaded.items():
+                hashes[str(k)] = str(v)
+    for tp in targets:
+        rel = tp.relative_to(exp_root).as_posix()
+        snap_file = snap_root / rel
+        snap_file.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(tp, snap_file)
+        hashes[rel] = _sha256_file(snap_file)
+    manifest_p.write_text(json.dumps(hashes, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+    return {tp.relative_to(exp_root).as_posix(): hashes[tp.relative_to(exp_root).as_posix()] for tp in targets}
+
+
+def _log_exploratory_trial(
+    world_db_p: Path,
+    *,
+    timestamp_utc: str,
+    hypothesis: str,
+    target_files: str,
+    metric_key: str,
+    direction: str,
+    baseline_val: Optional[float],
+    observed_val: Optional[float],
+    delta: Optional[float],
+    decision: str,
+    restore_mode: str,
+    reason: str,
+) -> None:
+    world_db_p.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(world_db_p))
+    try:
+        conn.executescript(world_model.SCHEMA_SQL)
+        conn.execute(
+            """
+            INSERT INTO exploratory_trials (
+                timestamp_utc, hypothesis, target_files, metric_key, direction,
+                baseline_val, observed_val, delta, decision, restore_mode, reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                timestamp_utc,
+                hypothesis,
+                target_files,
+                metric_key,
+                direction,
+                baseline_val,
+                observed_val,
+                delta,
+                decision,
+                restore_mode,
+                reason,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def cmd_sandbox_step(args: argparse.Namespace) -> int:
+    proj = Path(args.project_dir).resolve()
+    exp_root = (proj / "exploratory").resolve()
+    snap_root = exp_root / ".snapshots"
+    git_detected = _is_git_repo(proj)
+    raw_targets = [t.strip() for t in args.target_files.split(",") if t.strip()]
+    if not raw_targets:
+        raise ValueError("--target-files must specify at least one file inside exploratory/")
+
+    targets: List[Path] = []
+    for raw in raw_targets:
+        tp = Path(raw)
+        if not tp.is_absolute():
+            tp = (proj / tp).resolve()
+        else:
+            tp = tp.resolve()
+        try:
+            tp.relative_to(exp_root)
+        except ValueError as exc:
+            raise PermissionError(
+                f"Track A quarantine violation: '{tp}' is outside '{exp_root}'"
+            ) from exc
+        if not tp.exists():
+            raise FileNotFoundError(f"Target file not found: {tp}")
+        targets.append(tp)
+
+    if args.init_baseline:
+        saved_hashes = _save_sandbox_snapshots(exp_root, snap_root, targets)
+        _write_json_out(
+            {
+                "status": "BASELINE_SAVED",
+                "files": sorted(saved_hashes.keys()),
+                "sha256": saved_hashes,
+                "git_detected": git_detected,
+            },
+            args.output,
+        )
+        return 0
+
+    pre_cmd_bytes: Dict[Path, bytes] = {tp: tp.read_bytes() for tp in targets}
+    pre_cmd_sha256: Dict[Path, str] = {
+        tp: hashlib.sha256(raw).hexdigest() for tp, raw in pre_cmd_bytes.items()
+    }
+
+    def _restore_targets() -> Tuple[str, Dict[str, str]]:
+        manifest_p = snap_root / "SNAPSHOT_MANIFEST.json"
+        snap_hashes: Dict[str, str] = {}
+        if manifest_p.exists():
+            loaded = json.loads(manifest_p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                snap_hashes = {str(k): str(v) for k, v in loaded.items()}
+        restored_hashes: Dict[str, str] = {}
+        mode = "none"
+        for tp in targets:
+            rel = tp.relative_to(exp_root)
+            rel_key = rel.as_posix()
+            snap_file = snap_root / rel
+            if snap_file.exists():
+                expected_sha = snap_hashes.get(rel_key) or _sha256_file(snap_file)
+                snap_sha = _sha256_file(snap_file)
+                if snap_sha != expected_sha:
+                    raise RuntimeError(
+                        f"Snapshot SHA-256 mismatch for '{rel_key}': {snap_sha} != {expected_sha}"
+                    )
+                tp.write_bytes(snap_file.read_bytes())
+                restored_sha = _sha256_file(tp)
+                if restored_sha != expected_sha:
+                    raise RuntimeError(
+                        f"Post-rollback SHA-256 verification failed for '{rel_key}': {restored_sha} != {expected_sha}"
+                    )
+                restored_hashes[rel_key] = restored_sha
+                mode = "non_git_sha256_snapshot_restore" if not git_detected else "snapshot_restore"
+            elif git_detected and _git_is_tracked(proj, tp):
+                subprocess.run(
+                    ["git", "checkout", "--", str(tp)],
+                    cwd=str(proj),
+                    check=True,
+                    capture_output=True,
+                )
+                restored_hashes[rel_key] = _sha256_file(tp)
+                mode = "git_checkout_head"
+            else:
+                tp.write_bytes(pre_cmd_bytes[tp])
+                restored_sha = _sha256_file(tp)
+                expected_sha = pre_cmd_sha256[tp]
+                if restored_sha != expected_sha:
+                    raise RuntimeError(
+                        f"Post-rollback pre-cmd SHA-256 mismatch for '{rel_key}': {restored_sha} != {expected_sha}"
+                    )
+                restored_hashes[rel_key] = restored_sha
+                mode = "non_git_pre_cmd_sha256_restore" if not git_detected else "pre_cmd_restore"
+        return mode, restored_hashes
+
+    observed_val: Optional[float] = None
+    reason = ""
+    decision = "REVERTED"
+    restore_mode = "none"
+    rollback_verified_sha256: Dict[str, str] = {}
+
+    try:
+        proc = subprocess.run(
+            args.cmd,
+            shell=True,
+            cwd=str(proj),
+            timeout=args.timeout,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            reason = f"command exited {proc.returncode}: {proc.stderr.strip()[:160]}"
+            restore_mode, rollback_verified_sha256 = _restore_targets()
+        else:
+            m_path = Path(args.metric_file)
+            if not m_path.is_absolute():
+                m_path = (proj / m_path).resolve()
+            observed_val = _extract_metric_from_file(m_path, args.metric_key)
+            if args.baseline_val is None:
+                improved = True
+                reason = "initial baseline measurement accepted"
+            elif args.direction == "maximize":
+                improved = (observed_val - args.baseline_val) > args.min_delta
+                reason = f"delta={observed_val - args.baseline_val:+.6g} vs min_delta={args.min_delta}"
+            else:
+                improved = (args.baseline_val - observed_val) > args.min_delta
+                reason = f"reduction={args.baseline_val - observed_val:+.6g} vs min_delta={args.min_delta}"
+
+            if improved:
+                decision = "KEEP"
+                _save_sandbox_snapshots(exp_root, snap_root, targets)
+            else:
+                decision = "REVERTED"
+                restore_mode, rollback_verified_sha256 = _restore_targets()
+    except subprocess.TimeoutExpired:
+        reason = f"timeout after {args.timeout}s"
+        restore_mode, rollback_verified_sha256 = _restore_targets()
+    except Exception as exc:
+        reason = f"error: {str(exc)[:160]}"
+        restore_mode, rollback_verified_sha256 = _restore_targets()
+
+    now_ts = _utc_now_iso()
+    rel_targets = ",".join(tp.relative_to(proj).as_posix() for tp in targets)
+    delta_val = (
+        (observed_val - args.baseline_val)
+        if (observed_val is not None and args.baseline_val is not None)
+        else None
+    )
+
+    wiki_path = proj / "00_governance" / "RESEARCH_WIKI.md"
+    if wiki_path.exists():
+        base_str = "NA" if args.baseline_val is None else f"{args.baseline_val:.6g}"
+        obs_str = "ERR" if observed_val is None else f"{observed_val:.6g}"
+        safe_hyp = args.hypothesis.replace("|", "/").replace("\n", " ")
+        safe_reason = reason.replace("|", "/").replace("\n", " ")
+        row = (
+            f"| {now_ts} | {safe_hyp} | `{rel_targets}` | `{args.metric_key}` "
+            f"| {base_str} | {obs_str} | **{decision}** | {safe_reason} |\n"
+        )
+        with open(wiki_path, "a", encoding="utf-8") as fh:
+            fh.write(row)
+
+    world_db_arg = getattr(args, "world_db", None)
+    world_db_p = (
+        Path(world_db_arg).resolve()
+        if world_db_arg
+        else (proj / "00_governance" / "research_world.sqlite")
+    )
+    world_db_logged = False
+    if world_db_arg or world_db_p.exists():
+        _log_exploratory_trial(
+            world_db_p,
+            timestamp_utc=now_ts,
+            hypothesis=args.hypothesis,
+            target_files=rel_targets,
+            metric_key=args.metric_key,
+            direction=args.direction,
+            baseline_val=args.baseline_val,
+            observed_val=observed_val,
+            delta=delta_val,
+            decision=decision,
+            restore_mode=restore_mode,
+            reason=reason,
+        )
+        world_db_logged = True
+
+    report = {
+        "decision": decision,
+        "hypothesis": args.hypothesis,
+        "metric_key": args.metric_key,
+        "direction": args.direction,
+        "baseline_val": args.baseline_val,
+        "observed_val": observed_val,
+        "restore_mode": restore_mode,
+        "git_detected": git_detected,
+        "rollback_verified_sha256": rollback_verified_sha256,
+        "reason": reason,
+        "wiki_updated": wiki_path.exists(),
+        "world_db_trial_logged": world_db_logged,
+    }
+    _write_json_out(report, args.output)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 6. audit-code (10-Rule AST + Forensic Scanner)
+# ---------------------------------------------------------------------------
+_TMP_SUBPATH_RE = re.compile(r"^/tmp/[A-Za-z0-9_.-]+")
+
+
+def _num_literal_value(node: ast.AST) -> Optional[float]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        inner = _num_literal_value(node.operand)
+        return -inner if inner is not None else None
+    return None
+
+
+def _collect_add_terms(node: ast.AST) -> List[ast.AST]:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _collect_add_terms(node.left) + _collect_add_terms(node.right)
+    return [node]
+
+
+def _collect_zscore_functions_and_vars(tree: ast.AST) -> Tuple[Set[str], Set[str]]:
+    """Identify functions/variables performing single-vector within-unit z-scoring."""
+    z_funcs: Set[str] = set()
+    z_vars: Set[str] = set()
+
+    def _has_mean_and_std(subtree: ast.AST) -> bool:
+        txt = ast.dump(subtree).lower()
+        has_sub = "binop" in txt and "sub()" in txt
+        has_div = "div()" in txt
+        has_mean = "mean" in txt
+        has_sd = "std" in txt or "'sd'" in txt or "id='sd'" in txt
+        return has_sub and has_div and has_mean and has_sd
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            body_dump = ast.dump(node)
+            if _has_mean_and_std(node) and "axis=1" not in body_dump and "within_cohort" not in node.name.lower():
+                z_funcs.add(node.name)
+        elif isinstance(node, ast.Assign) and _has_mean_and_std(node.value):
+            if "axis=1" not in ast.dump(node.value):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        z_vars.add(tgt.id)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            fn = node.value.func.id if isinstance(node.value.func, ast.Name) else ""
+            if fn in z_funcs:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        z_vars.add(tgt.id)
+    return z_funcs, z_vars
+
+
+def _scan_python_ast(path: Path, text: str, strict: bool) -> List[Dict[str, Any]]:
+    findings: List[Dict[str, Any]] = []
+    try:
+        tree = ast.parse(text, filename=str(path))
+    except SyntaxError as exc:
+        findings.append(
+            {
+                "file": str(path),
+                "line": exc.lineno or 1,
+                "rule": "PYTHON_SYNTAX_ERROR",
+                "severity": "CRITICAL",
+                "detail": str(exc),
+            }
+        )
+        return findings
+
+    has_prereg_weights = "# PREREGISTERED_WEIGHTS:" in text
+    has_unit_decl = "# UNIT_OF_INFERENCE:" in text
+    has_sim_only = "# SIMULATION_ONLY:" in text
+    has_within_ok = "# WITHIN_UNIT_JUSTIFIED:" in text or "# COHORT_POOLED_THRESHOLD:" in text
+    has_fallback_ok = "# FALLBACK_CONSTANT_OK:" in text
+
+    for node in ast.walk(tree):
+        # Rule 1: GROUP_KEYED_CONSTANT
+        if isinstance(node, ast.Dict):
+            matched_keys: List[str] = []
+            numeric_vals = True
+            for k_node, v_node in zip(node.keys, node.values):
+                if k_node is None:
+                    numeric_vals = False
+                    break
+                if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str):
+                    if k_node.value.strip().lower() in EXPERIMENTAL_GROUP_KEYS:
+                        if _num_literal_value(v_node) is not None:
+                            matched_keys.append(k_node.value)
+                        else:
+                            numeric_vals = False
+            if len(matched_keys) >= 2 and numeric_vals:
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": node.lineno,
+                        "rule": "GROUP_KEYED_CONSTANT",
+                        "severity": "CRITICAL",
+                        "detail": f"Numeric constants keyed directly by experimental arms {matched_keys}",
+                    }
+                )
+
+        # Rule 2: SCORE_DILUTION_BLEND (weighted sum without # PREREGISTERED_WEIGHTS:)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add) and not has_prereg_weights:
+            terms = _collect_add_terms(node)
+            if len(terms) >= 2:
+                weights: List[float] = []
+                for term in terms:
+                    if isinstance(term, ast.BinOp) and isinstance(term.op, ast.Mult):
+                        lw = _num_literal_value(term.left)
+                        rw = _num_literal_value(term.right)
+                        w = lw if lw is not None else rw
+                        if w is not None and 0.0 < w < 1.0:
+                            weights.append(w)
+                if len(weights) == len(terms) and abs(sum(weights) - 1.0) <= 0.05:
+                    if len(weights) >= 3 or (
+                        len(weights) == 2
+                        and any(tok in ast.dump(node).lower() for tok in ("mean", "avg", "tool", "pred", "score"))
+                    ):
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": node.lineno,
+                                "rule": "SCORE_DILUTION_BLEND",
+                                "severity": "CRITICAL",
+                                "detail": f"Literal convex weight blend {weights} lacks # PREREGISTERED_WEIGHTS:",
+                            }
+                        )
+
+        # Rule 3: SILENT_FALLBACK_CONSTANT (.get("metric_col", non_zero_number))
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and len(node.args) == 2
+            and not has_fallback_ok
+        ):
+            key_arg, def_arg = node.args[0], node.args[1]
+            def_num = _num_literal_value(def_arg)
+            if (
+                isinstance(key_arg, ast.Constant)
+                and isinstance(key_arg.value, str)
+                and def_num is not None
+                and abs(def_num) > 0.0
+            ):
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": node.lineno,
+                        "rule": "SILENT_FALLBACK_CONSTANT",
+                        "severity": "CRITICAL",
+                        "detail": f".get({key_arg.value!r}, {def_num}) silently injects non-zero constant",
+                    }
+                )
+
+        # Rule 4: ALGEBRAIC_TAUTOLOGY (X / X or X - X)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Sub)):
+            if isinstance(node.left, (ast.Name, ast.Attribute, ast.Subscript)):
+                if ast.dump(node.left, include_attributes=False) == ast.dump(node.right, include_attributes=False):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": node.lineno,
+                            "rule": "ALGEBRAIC_TAUTOLOGY",
+                            "severity": "CRITICAL",
+                            "detail": "Identical LHS and RHS in subtraction or division produces tautological constant",
+                        }
+                    )
+
+        # Rule 5 & 7: Stat test missing unit & synthetic random draws
+        if isinstance(node, ast.Call):
+            fn_name = ""
+            if isinstance(node.func, ast.Name):
+                fn_name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                fn_name = node.func.attr
+
+            if fn_name in STAT_TEST_NAMES and not has_unit_decl:
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": node.lineno,
+                        "rule": "MISSING_UNIT_OF_INFERENCE",
+                        "severity": "CRITICAL" if strict else "HIGH",
+                        "detail": f"Statistical test '{fn_name}' called without '# UNIT_OF_INFERENCE:' declaration",
+                    }
+                )
+
+            if fn_name in RANDOM_SIM_CALLS and not has_sim_only:
+                dump_str = ast.dump(node.func)
+                if "random" in dump_str.lower():
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": node.lineno,
+                            "rule": "SYNTHETIC_RANDOM_IN_WORKER",
+                            "severity": "CRITICAL",
+                            "detail": f"Synthetic random draw '{fn_name}' without '# SIMULATION_ONLY:' marker",
+                        }
+                    )
+
+            if fn_name in {"clip"} and len(node.args) >= 1:
+                arg_dump = ast.dump(node.args[0]).lower()
+                if any(k in arg_dump for k in ("pval", "p_val", "fdr", "padj")):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": node.lineno,
+                            "rule": "HARDCODED_PVALUE_OR_CLIP",
+                            "severity": "CRITICAL",
+                            "detail": "Artificial clipping applied to p-value / FDR variable",
+                        }
+                    )
+
+        # Rule 8: HARDCODED_PVALUE_OR_CLIP assignments
+        if isinstance(node, ast.Assign):
+            val_num = _num_literal_value(node.value)
+            if val_num is not None and 0.0 <= val_num < 1.0:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and any(
+                        k in tgt.id.lower() for k in ("pval", "p_val", "pvalue", "fdr", "padj")
+                    ):
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": node.lineno,
+                                "rule": "HARDCODED_PVALUE_OR_CLIP",
+                                "severity": "CRITICAL",
+                                "detail": f"Hardcoded statistical significance literal assigned to '{tgt.id}'",
+                            }
+                        )
+
+    # Rule 6: WITHIN_SAMPLE_QUANTILE_THRESHOLD (multi-line pattern check)
+    if not has_within_ok and re.search(
+        r"groupby\([^\n]*\)[^\n]*(?:quantile\(|rank\(\s*pct\s*=\s*True)", text
+    ):
+        findings.append(
+            {
+                "file": str(path),
+                "line": 1,
+                "rule": "WITHIN_SAMPLE_QUANTILE_THRESHOLD",
+                "severity": "HIGH",
+                "detail": "Within-group quantile/percentile ranking can force constant cross-arm rates without # WITHIN_UNIT_JUSTIFIED:",
+            }
+        )
+
+    # Rule 9: EPHEMERAL_TMP_DATA_PATH (hardcoded /tmp/<subpath> in non-simulation scripts)
+    if not has_sim_only:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                val = node.value.strip()
+                if _TMP_SUBPATH_RE.match(val):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": node.lineno,
+                            "rule": "EPHEMERAL_TMP_DATA_PATH",
+                            "severity": "CRITICAL",
+                            "detail": f"Hardcoded ephemeral '/tmp' path '{val}' in non-simulation script",
+                        }
+                    )
+
+    # Rule 10: WITHIN_UNIT_ZSCORE_THRESHOLD_TAUTOLOGY (within-unit z-score compared to fixed cutoff)
+    if not has_within_ok:
+        z_funcs, z_vars = _collect_zscore_functions_and_vars(tree)
+        if z_funcs or z_vars:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+                    op = node.ops[0]
+                    if not isinstance(op, (ast.Gt, ast.GtE, ast.Lt, ast.LtE)):
+                        continue
+                    num_val = _num_literal_value(node.comparators[0])
+                    if num_val is None or abs(num_val) < 1e-4 or abs(num_val) > 10.0:
+                        continue
+                    left_dump = ast.dump(node.left).lower()
+                    left_name = node.left.id if isinstance(node.left, ast.Name) else ""
+                    if left_name in z_vars or any(zf.lower() in left_dump for zf in z_funcs):
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": node.lineno,
+                                "rule": "WITHIN_UNIT_ZSCORE_THRESHOLD_TAUTOLOGY",
+                                "severity": "CRITICAL",
+                                "detail": (
+                                    f"Within-sample z-scored score '{left_name or 'expr'}' compared to fixed threshold "
+                                    f"({num_val}) without # COHORT_POOLED_THRESHOLD: or # WITHIN_UNIT_JUSTIFIED:"
+                                ),
+                            }
+                        )
+
+    # Rule 11: ML_PREPROCESSING_LEAKAGE (fit / fit_transform on unsplit full data outside CV Pipeline)
+    if "# LEAKAGE_CHECKED:" not in text:
+        leaky_prep_cls = {
+            "StandardScaler",
+            "MinMaxScaler",
+            "RobustScaler",
+            "MaxAbsScaler",
+            "QuantileTransformer",
+            "PowerTransformer",
+            "PCA",
+            "TruncatedSVD",
+            "SelectKBest",
+            "SelectPercentile",
+            "RFE",
+            "RFECV",
+            "SMOTE",
+            "ADASYN",
+            "SimpleImputer",
+            "KNNImputer",
+            "TfidfVectorizer",
+            "CountVectorizer",
+        }
+        cv_eval_names = {"cross_val_score", "cross_validate", "GridSearchCV", "RandomizedSearchCV"}
+        cv_iter_names = {"KFold", "StratifiedKFold", "GroupKFold", "RepeatedStratifiedKFold"}
+
+        split_lines: List[int] = []
+        cv_eval_lines: List[int] = []
+        cv_loop_ranges: List[Tuple[int, int]] = []
+        leaky_vars: Set[str] = set()
+
+        def _call_name(call_node: ast.Call) -> str:
+            if isinstance(call_node.func, ast.Name):
+                return call_node.func.id
+            if isinstance(call_node.func, ast.Attribute):
+                return call_node.func.attr
+            return ""
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.For):
+                iter_dump = ast.dump(node.iter)
+                if "attr='split'" in iter_dump or any(cv in iter_dump for cv in cv_iter_names):
+                    cv_loop_ranges.append((node.lineno, getattr(node, "end_lineno", node.lineno)))
+            elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                cname = _call_name(node.value)
+                if cname in leaky_prep_cls:
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            leaky_vars.add(tgt.id)
+            elif isinstance(node, ast.Call):
+                cname = _call_name(node)
+                if cname == "train_test_split":
+                    split_lines.append(node.lineno)
+                elif cname in cv_eval_names:
+                    cv_eval_lines.append(node.lineno)
+
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"fit", "fit_transform"}
+                and len(node.args) >= 1
+            ):
+                recv = node.func.value
+                is_leaky_recv = False
+                if isinstance(recv, ast.Name) and recv.id in leaky_vars:
+                    is_leaky_recv = True
+                elif isinstance(recv, ast.Call) and _call_name(recv) in leaky_prep_cls:
+                    is_leaky_recv = True
+                if not is_leaky_recv:
+                    continue
+                if any(s_ln <= node.lineno <= e_ln for s_ln, e_ln in cv_loop_ranges):
+                    continue
+                arg_dump = ast.dump(node.args[0]).lower()
+                if "train" in arg_dump or "_tr" in arg_dump:
+                    continue
+                if any(sl >= node.lineno for sl in split_lines) or bool(cv_eval_lines):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": node.lineno,
+                            "rule": "ML_PREPROCESSING_LEAKAGE",
+                            "severity": "CRITICAL",
+                            "detail": f"Transformer '{node.func.attr}()' fit on full/unsplit data outside CV Pipeline before split/evaluation",
+                        }
+                    )
+
+    return findings
+
+
+def _scan_r_script(
+    path: Path,
+    text: str,
+    strict: bool,
+    *,
+    r_parser: str = "auto",
+    design_audit: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    findings, _ = r_forensics.scan_r_file(
+        path,
+        text,
+        strict=strict,
+        r_parser=r_parser,
+        design_audit=design_audit,
+    )
+    return findings
+
+
+def cmd_audit_code(args: argparse.Namespace) -> int:
+    target = Path(args.target_dir).resolve()
+    files: List[Path] = []
+    if target.is_file():
+        files = [target]
+    else:
+        skip_tests = target.name != "tests"
+        for p in sorted(target.rglob("*")):
+            if not p.is_file():
+                continue
+            if any(part in {"__pycache__", ".git", ".venv", ".snapshots"} for part in p.parts):
+                continue
+            if skip_tests and "tests" in p.parts:
+                continue
+            if p.suffix in {".py", ".R", ".r"}:
+                files.append(p)
+
+    design_audit: Optional[Dict[str, Any]] = None
+    da_arg = getattr(args, "design_audit", None)
+    if da_arg:
+        da_p = Path(da_arg).resolve()
+        if da_p.exists():
+            design_audit = json.loads(da_p.read_text(encoding="utf-8"))
+    else:
+        base_dir = target.parent if target.is_file() else target
+        for cand in (base_dir / "00_governance" / "DESIGN_AUDIT.json", base_dir.parent / "00_governance" / "DESIGN_AUDIT.json"):
+            if cand.exists():
+                design_audit = json.loads(cand.read_text(encoding="utf-8"))
+                break
+
+    r_parser_req = str(getattr(args, "r_parser", None) or "auto")
+    r_engines_used: Set[str] = set()
+    all_findings: List[Dict[str, Any]] = []
+    for f in files:
+        text = f.read_text(encoding="utf-8", errors="replace")
+        if f.suffix == ".py":
+            all_findings.extend(_scan_python_ast(f, text, args.strict))
+        else:
+            r_findings, r_eng = r_forensics.scan_r_file(
+                f,
+                text,
+                strict=args.strict,
+                r_parser=r_parser_req,
+                design_audit=design_audit,
+            )
+            r_engines_used.add(r_eng)
+            all_findings.extend(r_findings)
+
+    critical = [x for x in all_findings if x["severity"] == "CRITICAL"]
+    high = [x for x in all_findings if x["severity"] == "HIGH"]
+    report: Dict[str, Any] = {
+        "status": "STATIC-CLEAN" if len(critical) == 0 else "REJECTED",
+        "target_dir": str(target),
+        "files_scanned": len(files),
+        "critical_count": len(critical),
+        "high_count": len(high),
+        "findings": all_findings,
+    }
+    if r_engines_used:
+        report["r_parser"] = ",".join(sorted(r_engines_used))
+    _write_json_out(report, args.output)
+    return 0 if len(critical) == 0 else 1
+
+
+# ---------------------------------------------------------------------------
+# 7. audit-tables
+# ---------------------------------------------------------------------------
+def cmd_audit_tables(args: argparse.Namespace) -> int:
+    res_dir = Path(args.results_dir).resolve()
+    tables: List[Path] = []
+    for ext in ("*.csv", "*.tsv", "*.csv.gz", "*.tsv.gz"):
+        tables.extend(res_dir.rglob(ext))
+    tables = sorted(set(tables))[: args.limit]
+
+    findings: List[Dict[str, Any]] = []
+    for tbl in tables:
+        cols, rows = _read_table_rows(tbl)
+        if not rows:
+            findings.append(
+                {
+                    "table": str(tbl),
+                    "rule": "EMPTY_TABLE",
+                    "severity": "CRITICAL",
+                    "detail": "Table contains zero data rows",
+                }
+            )
+            continue
+
+        for col in cols:
+            raw_vals = [r.get(col, "") for r in rows]
+            num_vals: List[float] = []
+            inf_hits = 0
+            nan_hits = 0
+            for rv in raw_vals:
+                low = str(rv).strip().lower()
+                if low in {"inf", "-inf", "infinity"}:
+                    inf_hits += 1
+                elif low in {"nan"}:
+                    nan_hits += 1
+                fv = _to_float(rv)
+                if fv is not None:
+                    num_vals.append(fv)
+
+            if inf_hits > 0:
+                findings.append(
+                    {
+                        "table": str(tbl),
+                        "column": col,
+                        "rule": "NAN_INF_CORRUPTION",
+                        "severity": "CRITICAL",
+                        "detail": f"Column has {inf_hits} Inf values",
+                    }
+                )
+            elif nan_hits > 0 and nan_hits >= len(rows) * 0.5:
+                findings.append(
+                    {
+                        "table": str(tbl),
+                        "column": col,
+                        "rule": "NAN_INF_CORRUPTION",
+                        "severity": "HIGH",
+                        "detail": f"Column has {nan_hits}/{len(rows)} NaN values",
+                    }
+                )
+
+            if len(num_vals) >= 5 and len(set(num_vals)) == 1:
+                col_low = col.lower()
+                metric_like = any(
+                    tok in col_low
+                    for tok in ("pval", "p_val", "fdr", "padj", "auc", "f1", "score", "effect", "log2fc", "ratio")
+                )
+                if metric_like:
+                    findings.append(
+                        {
+                            "table": str(tbl),
+                            "column": col,
+                            "rule": "ZERO_VARIANCE_METRIC",
+                            "severity": "CRITICAL",
+                            "detail": f"Metric column '{col}' is constant ({num_vals[0]}) across {len(num_vals)} rows",
+                        }
+                    )
+
+    critical = [f for f in findings if f["severity"] == "CRITICAL"]
+    report = {
+        "status": "TABLES-CLEAN" if len(critical) == 0 else "TABLES-FLAGGED",
+        "results_dir": str(res_dir),
+        "tables_scanned": len(tables),
+        "critical_count": len(critical),
+        "findings": findings,
+    }
+    _write_json_out(report, args.output)
+    return 0 if len(critical) == 0 else 1
+
+
+# ---------------------------------------------------------------------------
+# 8. audit-verdict
+# ---------------------------------------------------------------------------
+def cmd_audit_verdict(args: argparse.Namespace) -> int:
+    verdict_p = Path(args.verdict).resolve()
+    text = verdict_p.read_text(encoding="utf-8")
+    roots = [Path(r).resolve() for r in args.roots]
+
+    defects: List[Dict[str, Any]] = []
+
+    required_headings = ["Fatal Flaws", "Verification Evidence", "Verdict"]
+    for h in required_headings:
+        if not re.search(rf"(?im)^#{{1,4}}\s+{re.escape(h)}\b", text):
+            defects.append(
+                {"rule": "MISSING_REQUIRED_SECTION", "detail": f"Missing heading '## {h}'"}
+            )
+
+    # Reject bare "PASS" verdicts without tiered certification
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if re.search(r"(?i)(?:^|\b(?:verdict|status|outcome)\s*[:\-]\s*)\**\bPASS\b\**(?:\s*$|[.,;])", line.strip()):
+            if not any(tier in line for tier in ("STATIC-CLEAN", "CLAIMS-VERIFIED", "ADMISSIBLE", "SCIENTIFIC-PASS")):
+                defects.append(
+                    {
+                        "rule": "BARE_PASS_FORBIDDEN",
+                        "line": line_no,
+                        "detail": f"Bare PASS verdict forbidden: '{line.strip()}'",
+                    }
+                )
+
+    # Verify referenced file paths exist on disk under provided roots
+    path_pattern = re.compile(
+        r"`([A-Za-z0-9_./-]+\.(?:py|R|r|md|tsv|csv|json|bib|yaml|yml|toml|sh|txt))(?::[0-9]+)?`"
+    )
+    checked_paths: List[str] = []
+    missing_paths: List[str] = []
+    for m in path_pattern.finditer(text):
+        rel = m.group(1)
+        if rel.startswith("http") or rel.startswith("/tmp/"):
+            continue
+        found = any((root / rel).exists() for root in roots) or Path(rel).exists()
+        checked_paths.append(rel)
+        if not found:
+            missing_paths.append(rel)
+            defects.append(
+                {
+                    "rule": "HALLUCINATED_FILE_REFERENCE",
+                    "detail": f"Referenced path not found on disk: '{rel}'",
+                }
+            )
+
+    # Verify CLAIM:<ID> references against CLAIMS_LEDGER.tsv if supplied
+    checked_claims: List[str] = []
+    if args.ledger:
+        _, l_rows = _read_table_rows(Path(args.ledger).resolve())
+        valid_ids = {r.get("claim_id", "").strip() for r in l_rows if r.get("claim_id", "").strip()}
+        for cm in re.finditer(r"CLAIM:([A-Za-z0-9_.-]+)", text):
+            cid = cm.group(1)
+            checked_claims.append(cid)
+            if cid not in valid_ids:
+                defects.append(
+                    {
+                        "rule": "UNKNOWN_CLAIM_ID",
+                        "detail": f"Referenced claim ID '{cid}' missing from {args.ledger}",
+                    }
+                )
+
+    # Enforce author != reviewer when session attribution headers are present
+    auth_m = re.search(r"author_session_id\s*[:=]\s*`?([A-Za-z0-9._-]+)`?", text, flags=re.IGNORECASE)
+    rev_m = re.search(r"reviewer_session_id\s*[:=]\s*`?([A-Za-z0-9._-]+)`?", text, flags=re.IGNORECASE)
+    if auth_m and rev_m and auth_m.group(1).strip().lower() == rev_m.group(1).strip().lower():
+        defects.append(
+            {
+                "rule": "COSPLAY_VERDICT_FORBIDDEN",
+                "detail": f"reviewer_session_id ({rev_m.group(1)}) equals author_session_id ({auth_m.group(1)})",
+            }
+        )
+
+    admissible = len(defects) == 0
+    report = {
+        "status": "ADMISSIBLE" if admissible else "INADMISSIBLE",
+        "verdict_file": str(verdict_p),
+        "checked_paths_count": len(checked_paths),
+        "missing_paths": sorted(set(missing_paths)),
+        "checked_claims_count": len(checked_claims),
+        "defect_count": len(defects),
+        "defects": defects,
+    }
+    _write_json_out(report, args.output)
+    return 0 if admissible else 1
+
+
+# ---------------------------------------------------------------------------
+# 9. cite-check (Zotero Read-Only SQLite + Crossref DOI/Retraction Audit)
+# ---------------------------------------------------------------------------
+def _query_zotero_readonly(db_path: Path, query: str, limit: int = 25) -> List[Dict[str, Any]]:
+    if not db_path.exists():
+        raise FileNotFoundError(f"Zotero database not found: {db_path}")
+    uri = f"file:{db_path.resolve()}?mode=ro&immutable=1"
+    conn = sqlite3.connect(uri, uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        sql = """
+            SELECT
+                i.itemID AS item_id,
+                i.key AS item_key,
+                MAX(CASE WHEN f.fieldName = 'title' THEN v.value END) AS title,
+                MAX(CASE WHEN f.fieldName = 'DOI' THEN v.value END) AS doi,
+                MAX(CASE WHEN f.fieldName = 'date' THEN v.value END) AS pub_date,
+                MAX(CASE WHEN f.fieldName = 'publicationTitle' THEN v.value END) AS venue
+            FROM items i
+            JOIN itemData d ON i.itemID = d.itemID
+            JOIN fields f ON d.fieldID = f.fieldID
+            JOIN itemDataValues v ON d.valueID = v.valueID
+            GROUP BY i.itemID, i.key
+            HAVING LOWER(COALESCE(title, '')) LIKE LOWER(?)
+                OR LOWER(COALESCE(doi, '')) LIKE LOWER(?)
+                OR LOWER(COALESCE(venue, '')) LIKE LOWER(?)
+            LIMIT ?
+        """
+        like_q = f"%{query}%"
+        rows = conn.execute(sql, (like_q, like_q, like_q, limit)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def _verify_doi_crossref(doi: str) -> Dict[str, Any]:
+    encoded = urllib_parse.quote(doi, safe="")
+    cr_url = f"https://api.crossref.org/works/{encoded}"
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "Gewu-Research-OS/0.1 (mailto:maintainer@example.org)",
+    }
+
+    last_err: Optional[str] = None
+    for attempt in range(2):
+        try:
+            req = urllib_request.Request(cr_url, headers=headers)
+            with urllib_request.urlopen(req, timeout=15) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            msg = payload.get("message", {})
+            updates = msg.get("update-to", []) or []
+            retracted = any(
+                "retract" in str(u.get("type", "")).lower()
+                or "retract" in str(u.get("label", "")).lower()
+                for u in updates
+            )
+            titles = msg.get("title") or []
+            return {
+                "doi": doi,
+                "registry": "crossref",
+                "exists": True,
+                "retracted": retracted,
+                "title": titles[0] if titles else None,
+                "type": msg.get("type"),
+            }
+        except urllib_error.HTTPError as exc:
+            if exc.code == 404:
+                break
+            return {"doi": doi, "registry": "crossref", "exists": False, "retracted": False, "http_status": exc.code}
+        except Exception as exc:
+            last_err = str(exc)
+            if attempt == 0:
+                time.sleep(0.5)
+
+    # Fallback to DataCite for arXiv / Zenodo / repository DOIs
+    dc_url = f"https://api.datacite.org/dois/{encoded}"
+    try:
+        req = urllib_request.Request(dc_url, headers=headers)
+        with urllib_request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        attrs = payload.get("data", {}).get("attributes", {})
+        titles = attrs.get("titles") or []
+        title = titles[0].get("title") if titles and isinstance(titles[0], dict) else None
+        rel_ids = attrs.get("relatedIdentifiers") or []
+        retracted = any(
+            "retract" in str(r.get("relationType", "")).lower()
+            for r in rel_ids if isinstance(r, dict)
+        )
+        return {
+            "doi": doi,
+            "registry": "datacite",
+            "exists": True,
+            "retracted": retracted,
+            "title": title,
+            "type": attrs.get("types", {}).get("resourceTypeGeneral"),
+        }
+    except urllib_error.HTTPError as exc:
+        return {"doi": doi, "registry": "datacite", "exists": False, "retracted": False, "http_status": exc.code}
+    except Exception as exc:
+        return {"doi": doi, "registry": "datacite", "exists": False, "retracted": False, "error": last_err or str(exc)}
+
+
+def cmd_cite_check(args: argparse.Namespace) -> int:
+    zotero_hits: List[Dict[str, Any]] = []
+    if args.zotero_db:
+        zotero_hits = _query_zotero_readonly(Path(args.zotero_db), args.zotero_query or "")
+
+    extracted_dois: List[str] = []
+    if args.bib:
+        bib_text = Path(args.bib).resolve().read_text(encoding="utf-8", errors="replace")
+        raw_dois = re.findall(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", bib_text)
+        cleaned = [d.rstrip(".,;)}]") for d in raw_dois]
+        extracted_dois = sorted(set(cleaned))
+
+    online_checks: List[Dict[str, Any]] = []
+    if args.verify_online and extracted_dois:
+        for idx, doi in enumerate(extracted_dois):
+            if idx > 0:
+                time.sleep(1.0)
+            online_checks.append(_verify_doi_crossref(doi))
+
+    retracted_count = sum(1 for c in online_checks if c.get("retracted"))
+    missing_online = sum(1 for c in online_checks if not c.get("exists"))
+    report = {
+        "status": "CITATIONS-FLAGGED" if (retracted_count > 0 or missing_online > 0) else "CITATIONS-OK",
+        "zotero_hits_count": len(zotero_hits),
+        "zotero_hits": zotero_hits,
+        "extracted_dois": extracted_dois,
+        "online_verified": bool(args.verify_online),
+        "online_checks": online_checks,
+        "retracted_count": retracted_count,
+        "missing_online_count": missing_online,
+    }
+    _write_json_out(report, args.output)
+    return 1 if (retracted_count > 0 or missing_online > 0) else 0
+
+
+# ---------------------------------------------------------------------------
+# 10. compile-docs (Deterministic {{CLAIM:ID}} Compiler + Prose Hygiene)
+# ---------------------------------------------------------------------------
+def _aggregate_metric(rows: List[Dict[str, str]], col: str, agg: str) -> float:
+    if agg == "count":
+        return float(len(rows))
+    vals: List[float] = []
+    for r in rows:
+        if col not in r:
+            raise KeyError(f"Metric column '{col}' missing in table headers {list(r.keys())}")
+        v = _to_float(r[col])
+        if v is not None:
+            vals.append(v)
+    if not vals:
+        raise ValueError(f"No numeric values found for column '{col}' after row_filter")
+    if agg == "value":
+        if len(vals) != 1:
+            raise ValueError(f"agg='value' expects 1 row for '{col}', got {len(vals)}")
+        return vals[0]
+    if agg == "mean":
+        return statistics.mean(vals)
+    if agg == "median":
+        return statistics.median(vals)
+    if agg == "min":
+        return min(vals)
+    if agg == "max":
+        return max(vals)
+    if agg == "sum":
+        return sum(vals)
+    raise ValueError(f"Unsupported aggregation '{agg}'")
+
+
+def _format_claim_value(val: float, fmt: Optional[str]) -> str:
+    if not fmt:
+        if float(val).is_integer():
+            return str(int(val))
+        return f"{val:.4g}"
+    if fmt.endswith("d"):
+        return format(int(round(val)), fmt)
+    return format(val, fmt)
+
+
+def cmd_compile_docs(args: argparse.Namespace) -> int:
+    ledger_p = Path(args.ledger).resolve()
+    root = Path(args.root).resolve()
+    tmpl_p = Path(args.template).resolve()
+    out_p = Path(args.output).resolve()
+
+    _, ledger_rows = _read_table_rows(ledger_p)
+    verified_claims: Dict[str, float] = {}
+    claim_errors: List[Dict[str, Any]] = []
+    table_cache: Dict[Path, List[Dict[str, str]]] = {}
+
+    for row in ledger_rows:
+        cid = row.get("claim_id", "").strip()
+        if not cid:
+            continue
+        src_rel = row.get("source_table", "").strip()
+        src_p = Path(src_rel)
+        if not src_p.is_absolute():
+            src_p = (root / src_p).resolve()
+        if not src_p.exists():
+            claim_errors.append({"claim_id": cid, "error": f"Source table missing: {src_p}"})
+            continue
+        if src_p not in table_cache:
+            _, t_rows = _read_table_rows(src_p)
+            table_cache[src_p] = t_rows
+
+        try:
+            matched = _filter_rows(table_cache[src_p], row.get("row_filter", ""))
+            obs = _aggregate_metric(matched, row["metric_col"].strip(), row.get("agg", "value").strip() or "value")
+            exp = _to_float(row.get("expected_value"))
+            tol = _to_float(row.get("tolerance"))
+            tol_val = tol if tol is not None else 1e-6
+            if exp is None:
+                claim_errors.append({"claim_id": cid, "error": "expected_value is non-numeric"})
+                continue
+            diff = abs(obs - exp)
+            if diff > tol_val:
+                claim_errors.append(
+                    {
+                        "claim_id": cid,
+                        "expected": exp,
+                        "observed": obs,
+                        "tolerance": tol_val,
+                        "error": f"Numeric drift {diff:.6g} exceeds tolerance {tol_val}",
+                    }
+                )
+            else:
+                verified_claims[cid] = obs
+        except Exception as exc:
+            claim_errors.append({"claim_id": cid, "error": str(exc)})
+
+    tmpl_text = tmpl_p.read_text(encoding="utf-8")
+    unresolved: List[str] = []
+
+    def _replace_token(match: re.Match[str]) -> str:
+        cid = match.group(1).strip()
+        fmt = match.group(2).strip() if match.group(2) else None
+        if cid not in verified_claims:
+            unresolved.append(cid)
+            return match.group(0)
+        return _format_claim_value(verified_claims[cid], fmt)
+
+    rendered = re.sub(r"\{\{CLAIM:([A-Za-z0-9_.-]+)(?::([^}]+))?\}\}", _replace_token, tmpl_text)
+
+    prose_violations: List[Dict[str, Any]] = []
+    if args.strict_prose:
+        for pat in BANNED_HYPE_PATTERNS:
+            for m in re.finditer(pat, rendered, flags=re.IGNORECASE):
+                line_no = rendered[: m.start()].count("\n") + 1
+                prose_violations.append(
+                    {"rule": "BANNED_HYPE_PHRASE", "line": line_no, "match": m.group(0)}
+                )
+        for pat in BANNED_LENIENCY_WEASEL_PATTERNS:
+            for m in re.finditer(pat, rendered, flags=re.IGNORECASE):
+                line_no = rendered[: m.start()].count("\n") + 1
+                prose_violations.append(
+                    {"rule": "BANNED_LENIENCY_WEASEL_PHRASE", "line": line_no, "match": m.group(0)}
+                )
+        if unresolved:
+            prose_violations.append(
+                {"rule": "UNRESOLVED_CLAIM_TOKENS", "tokens": sorted(set(unresolved))}
+            )
+
+    world_db_arg = getattr(args, "world_db", None)
+    if world_db_arg:
+        wdb_p = Path(world_db_arg).resolve()
+        if wdb_p.exists():
+            wconn = sqlite3.connect(f"file:{wdb_p}?mode=ro", uri=True)
+            try:
+                locked = [
+                    r[0]
+                    for r in wconn.execute(
+                        "SELECT cohort_id FROM cohorts WHERE role = 'VALIDATION_LOCKED'"
+                    ).fetchall()
+                ]
+            finally:
+                wconn.close()
+            missing_cohorts = [cid for cid in locked if cid not in rendered]
+            if missing_cohorts:
+                prose_violations.append(
+                    {
+                        "rule": "MISSING_REGISTERED_VALIDATION_COHORTS",
+                        "cohorts": missing_cohorts,
+                    }
+                )
+
+    passed = (len(claim_errors) == 0 and len(prose_violations) == 0 and len(unresolved) == 0)
+    if passed or args.write_on_error:
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(rendered, encoding="utf-8")
+
+    report = {
+        "status": "CLAIMS-VERIFIED" if passed else "COMPILE-FAILED",
+        "ledger": str(ledger_p),
+        "template": str(tmpl_p),
+        "output": str(out_p),
+        "verified_claims_count": len(verified_claims),
+        "claim_errors": claim_errors,
+        "unresolved_tokens": sorted(set(unresolved)),
+        "prose_violations": prose_violations,
+    }
+    _write_json_out(report, args.json_report)
+    return 0 if passed else 1
+
+
+# ---------------------------------------------------------------------------
+# 11. audit-privacy
+# ---------------------------------------------------------------------------
+_PRIVACY_ALLOWED_EMAILS = {"author@example.org", "maintainer@example.org", "noreply@example.org", "actions@github.com"}
+_BASE_PRIVACY_RULES: List[Tuple[str, re.Pattern[str]]] = [
+    ("LOCAL_HOME_PATH", re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home)/[A-Za-z0-9][A-Za-z0-9._-]*")),
+    ("PRIVATE_RFC1918_IP", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")),
+    ("SECRET_OR_TOKEN", re.compile(r"(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{25,}|-----BEGIN (?:OPENSSH|RSA|EC) PRIVATE KEY-----)")),
+    ("EMAIL_ADDRESS", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+]
+
+
+def _scan_privacy_lines(
+    lines: List[str],
+    rel_label: str,
+    extra_rules: Optional[Sequence[Tuple[str, re.Pattern[str]]]] = None,
+) -> List[Dict[str, Any]]:
+    rules = list(_BASE_PRIVACY_RULES)
+    if extra_rules:
+        rules.extend(extra_rules)
+    findings: List[Dict[str, Any]] = []
+    for line_no, line in enumerate(lines, start=1):
+        for rule_name, regex in rules:
+            for m in regex.finditer(line):
+                val = m.group(0)
+                if rule_name == "EMAIL_ADDRESS" and (
+                    val.lower() in _PRIVACY_ALLOWED_EMAILS or val.lower().endswith(("@example.org", "@example.com"))
+                ):
+                    continue
+                findings.append(
+                    {
+                        "file": rel_label,
+                        "line": line_no,
+                        "rule": rule_name,
+                        "match": val,
+                    }
+                )
+    return findings
+
+
+def cmd_audit_privacy(args: argparse.Namespace) -> int:
+    target = Path(args.target_dir).resolve()
+    text_exts = {".md", ".py", ".R", ".r", ".sh", ".toml", ".yaml", ".yml", ".json", ".tsv", ".csv", ".bib", ".txt", ".cff"}
+    extra_rules: List[Tuple[str, re.Pattern[str]]] = []
+    if args.extra_patterns:
+        for idx, pat in enumerate(args.extra_patterns.split(","), start=1):
+            p_clean = pat.strip()
+            if p_clean:
+                extra_rules.append((f"CUSTOM_PATTERN_{idx}", re.compile(p_clean, flags=re.IGNORECASE)))
+
+    findings: List[Dict[str, Any]] = []
+    scanned = 0
+    for f in sorted(target.rglob("*")):
+        if not f.is_file() or f.suffix not in text_exts:
+            continue
+        if any(part in {".git", "__pycache__", ".venv", ".snapshots"} for part in f.parts):
+            continue
+        scanned += 1
+        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        findings.extend(_scan_privacy_lines(lines, f.relative_to(target).as_posix(), extra_rules))
+
+    report = {
+        "status": "PRIVACY-CLEAN" if len(findings) == 0 else "PRIVACY-LEAK-DETECTED",
+        "target_dir": str(target),
+        "files_scanned": scanned,
+        "finding_count": len(findings),
+        "findings": findings,
+    }
+    _write_json_out(report, args.output)
+    return 0 if len(findings) == 0 else 1
+
+
+def cmd_export_evidence_pack(args: argparse.Namespace) -> int:
+    return evidence_pack.cmd_export_evidence_pack(
+        args,
+        read_table_rows=_read_table_rows,
+        filter_rows=_filter_rows,
+        aggregate_metric=_aggregate_metric,
+        to_float=_to_float,
+        sha256_file=_sha256_file,
+        verify_freeze_manifest=_verify_freeze_manifest,
+        version="0.1.0",
+    )
+
+
+def cmd_verify_evidence_binding(args: argparse.Namespace) -> int:
+    return evidence_pack.cmd_verify_evidence_binding(
+        args,
+        sha256_file=_sha256_file,
+        scan_privacy_lines=_scan_privacy_lines,
+    )
+
+
+def cmd_probe_design(args: argparse.Namespace) -> int:
+    return design_probe.cmd_probe_design(args, read_table_rows=_read_table_rows)
+
+
+def cmd_audit_transcript(args: argparse.Namespace) -> int:
+    return forensics_ext.cmd_audit_transcript(args)
+
+
+def cmd_run_calibration(args: argparse.Namespace) -> int:
+    return forensics_ext.cmd_run_calibration(
+        args,
+        gewu_cli_path=Path(__file__).resolve(),
+        package_root=PACKAGE_ROOT,
+    )
+
+
+def cmd_audit_endpoint_drift(args: argparse.Namespace) -> int:
+    return forensics_ext.cmd_audit_endpoint_drift(args, read_table_rows=_read_table_rows)
+
+
+# ---------------------------------------------------------------------------
+# Argument Parser
+# ---------------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="gewu",
+        description="Gewu (格物) — Zero-Dependency Empirical Research & Forensic Verification Kernel",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize 00_governance/ and exploratory/ sandbox")
+    p_init.add_argument("--project-dir", required=True)
+    p_init.add_argument("--project-name", required=True)
+    p_init.add_argument("--domain", default="general")
+    p_init.add_argument("--unit-of-inference", required=True)
+    p_init.add_argument("--force", action="store_true")
+    p_init.add_argument("--output", default=None)
+
+    p_stat = sub.add_parser("status", help="Inspect project governance readiness")
+    p_stat.add_argument("--project-dir", required=True)
+    p_stat.add_argument("--output", default=None)
+
+    p_frz = sub.add_parser("freeze", help="Create or verify SHA-256 FROZEN_MANIFEST.tsv")
+    p_frz.add_argument("--mode", choices=["create", "verify"], required=True)
+    p_frz.add_argument("--manifest", required=True)
+    p_frz.add_argument("--root", default=None)
+    p_frz.add_argument("--paths", nargs="*", default=[])
+    p_frz.add_argument("--output", default=None)
+
+    p_shd = sub.add_parser("shadow-diff", help="Compare baseline results/ vs results_shadow/")
+    p_shd.add_argument("--baseline", required=True)
+    p_shd.add_argument("--shadow", required=True)
+    p_shd.add_argument("--key-cols", required=True)
+    p_shd.add_argument("--max-rel-drift", type=float, default=0.05)
+    p_shd.add_argument("--output", default=None)
+
+    p_sbx = sub.add_parser("sandbox-step", help="Execute Track B iteration with auto-rollback & Wiki log")
+    p_sbx.add_argument("--project-dir", required=True)
+    p_sbx.add_argument("--target-files", required=True)
+    p_sbx.add_argument("--cmd", default="")
+    p_sbx.add_argument("--metric-file", default="")
+    p_sbx.add_argument("--metric-key", default="")
+    p_sbx.add_argument("--direction", choices=["maximize", "minimize"], default="maximize")
+    p_sbx.add_argument("--baseline-val", type=float, default=None)
+    p_sbx.add_argument("--min-delta", type=float, default=0.0)
+    p_sbx.add_argument("--timeout", type=int, default=300)
+    p_sbx.add_argument("--hypothesis", default="Sandbox iteration")
+    p_sbx.add_argument("--init-baseline", action="store_true")
+    p_sbx.add_argument("--world-db", default=None)
+    p_sbx.add_argument("--output", default=None)
+
+    p_ac = sub.add_parser("audit-code", help="Dual-language Python + R AST forensic code scan")
+    p_ac.add_argument("--target-dir", required=True)
+    p_ac.add_argument("--strict", action="store_true")
+    p_ac.add_argument("--r-parser", choices=["auto", "rscript", "fallback"], default="auto")
+    p_ac.add_argument("--design-audit", default=None)
+    p_ac.add_argument("--output", default=None)
+
+    p_at = sub.add_parser("audit-tables", help="Scan CSV/TSV outputs for numerical pathologies")
+    p_at.add_argument("--results-dir", required=True)
+    p_at.add_argument("--limit", type=int, default=200)
+    p_at.add_argument("--output", default=None)
+
+    p_av = sub.add_parser("audit-verdict", help="Verify review markdown citations & disk grounding")
+    p_av.add_argument("--verdict", required=True)
+    p_av.add_argument("--roots", nargs="+", required=True)
+    p_av.add_argument("--ledger", default=None)
+    p_av.add_argument("--output", default=None)
+
+    p_cc = sub.add_parser("cite-check", help="Read-only Zotero SQLite search & Crossref retraction audit")
+    p_cc.add_argument("--bib", default=None)
+    p_cc.add_argument("--zotero-db", default=None)
+    p_cc.add_argument("--zotero-query", default="")
+    p_cc.add_argument("--verify-online", action="store_true")
+    p_cc.add_argument("--output", default=None)
+
+    p_cd = sub.add_parser("compile-docs", help="[Legacy compatibility alias] Deterministic {{CLAIM:ID}} compiler")
+    p_cd.add_argument("--ledger", required=True)
+    p_cd.add_argument("--root", required=True)
+    p_cd.add_argument("--template", required=True)
+    p_cd.add_argument("--output", required=True)
+    p_cd.add_argument("--strict-prose", action="store_true")
+    p_cd.add_argument("--write-on-error", action="store_true")
+    p_cd.add_argument("--world-db", default=None)
+    p_cd.add_argument("--json-report", default=None)
+
+    p_eep = sub.add_parser("export-evidence-pack", help="Export signed gewu.evidence_bundle.v1.0 for Wenshu/Danqing")
+    p_eep.add_argument("--project-dir", required=True)
+    p_eep.add_argument("--ledger", default=None)
+    p_eep.add_argument("--design-audit", default=None)
+    p_eep.add_argument("--frozen-manifest", default=None)
+    p_eep.add_argument("--strict-frozen", action="store_true")
+    p_eep.add_argument("--assay-lock", default=None)
+    p_eep.add_argument("--citations-bib", default=None)
+    p_eep.add_argument("--project-id", default=None)
+    p_eep.add_argument("--unit-of-inference", default=None)
+    p_eep.add_argument("--allowed-claim-scope", choices=list(evidence_pack.ALLOWED_CLAIM_SCOPES), default=None)
+    p_eep.add_argument("--n-per-arm-json", default=None)
+    p_eep.add_argument("--confounders", default=None)
+    p_eep.add_argument("--forbidden-terms", default=None)
+    p_eep.add_argument("--claim-meta-json", default=None)
+    p_eep.add_argument("--null-findings-json", default=None)
+    p_eep.add_argument("--figure-assets-json", default=None)
+    p_eep.add_argument("--danqing-certs", nargs="*", default=[])
+    p_eep.add_argument("--verdicts", nargs="*", default=[])
+    p_eep.add_argument("--no-auto-detect-nulls", action="store_true")
+    p_eep.add_argument("--output", required=True)
+
+    p_veb = sub.add_parser("verify-evidence-binding", help="Verify Wenshu/manuscript outputs against signed evidence bundle")
+    p_veb.add_argument("--bundle", required=True)
+    p_veb.add_argument("--repo-root", required=True)
+    p_veb.add_argument("--manifest", default=None)
+    p_veb.add_argument("--ledger", default=None)
+    p_veb.add_argument("--template", default=None)
+    p_veb.add_argument("--compiled", default=None)
+    p_veb.add_argument("--output", default=None)
+
+    p_ap = sub.add_parser("audit-privacy", help="Pre-release scan for local paths, tokens, and PII")
+    p_ap.add_argument("--target-dir", required=True)
+    p_ap.add_argument("--extra-patterns", default=None)
+    p_ap.add_argument("--output", default=None)
+
+    p_wi = sub.add_parser("world-init", help="Initialize SQLite Structured World Model")
+    p_wi.add_argument("--db", required=True)
+    p_wi.add_argument("--output", default=None)
+
+    p_wr = sub.add_parser("world-register-cohort", help="Register cohort into World Model registry")
+    p_wr.add_argument("--db", required=True)
+    p_wr.add_argument("--cohort-id", required=True)
+    p_wr.add_argument("--accession", required=True)
+    p_wr.add_argument("--regimen", required=True)
+    p_wr.add_argument("--modality", required=True)
+    p_wr.add_argument("--role", choices=["DISCOVERY", "VALIDATION_LOCKED", "SPECIFICITY_CONTROL", "PHARMACODYNAMIC_ONLY"], required=True)
+    p_wr.add_argument("--total-n", type=int, required=True)
+    p_wr.add_argument("--clean-pretreat-tumor-n", type=int, required=True)
+    p_wr.add_argument("--gene-coverage", type=float, default=1.0)
+    p_wr.add_argument("--confounder-traps", default="")
+    p_wr.add_argument("--data-sha256", default="")
+    p_wr.add_argument("--output", default=None)
+
+    p_bs = sub.add_parser("blind-seal", help="Cryptographically blind candidate signatures prior to arena testing")
+    p_bs.add_argument("--candidates-json", required=True)
+    p_bs.add_argument("--db", required=True)
+    p_bs.add_argument("--blinded-out", required=True)
+    p_bs.add_argument("--salt", default=None)
+    p_bs.add_argument("--arena-ledger", default=None)
+    p_bs.add_argument("--output", default=None)
+
+    p_bu = sub.add_parser("blind-unseal", help="Unseal blind arena verdicts into SQLite & output TSV")
+    p_bu.add_argument("--arena-tsv", required=True)
+    p_bu.add_argument("--db", required=True)
+    p_bu.add_argument("--out-tsv", required=True)
+    p_bu.add_argument("--arena-ledger", default=None)
+    p_bu.add_argument("--output", default=None)
+
+    p_val = sub.add_parser("verify-arena-ledger", help="Verify hash-chained ARENA_LEDGER.jsonl integrity")
+    p_val.add_argument("--ledger", required=True)
+    p_val.add_argument("--db", default=None)
+    p_val.add_argument("--output", default=None)
+
+    p_dp = sub.add_parser("design-power", help="Sample-size and power design calculator for prospective assays")
+    p_dp.add_argument("--effect-g", type=float, required=True)
+    p_dp.add_argument("--ratios", default="1.0,2.333")
+    p_dp.add_argument("--alphas", default="0.05,0.01")
+    p_dp.add_argument("--powers", default="0.80,0.90")
+    p_dp.add_argument("--dropout", type=float, default=0.15)
+    p_dp.add_argument("--out-tsv", default=None)
+    p_dp.add_argument("--output", default=None)
+
+    p_la = sub.add_parser("lock-assay", help="Create or verify prospective SHA-256 pre-assay model lock")
+    p_la.add_argument("--mode", choices=["create", "verify"], required=True)
+    p_la.add_argument("--db", required=True)
+    p_la.add_argument("--lock-id", required=True)
+    p_la.add_argument("--target-assay", required=True)
+    p_la.add_argument("--model-json", required=True)
+    p_la.add_argument("--output", default=None)
+
+    p_pd = sub.add_parser("probe-design", help="Pre-compute L1 experimental design & assay-physics probe")
+    p_pd.add_argument("--metadata", required=True)
+    p_pd.add_argument("--arm-col", required=True)
+    p_pd.add_argument("--unit-col", required=True)
+    p_pd.add_argument("--batch-col", default=None)
+    p_pd.add_argument("--phenotype-col", default=None)
+    p_pd.add_argument("--probe-set", default=None)
+    p_pd.add_argument("--transgene-fasta", default=None)
+    p_pd.add_argument("--expected-scope", choices=list(evidence_pack.ALLOWED_CLAIM_SCOPES), default="ASSOCIATIVE")
+    p_pd.add_argument("--fail-on-critical", action="store_true")
+    p_pd.add_argument("--output", required=True)
+
+    p_atx = sub.add_parser("audit-transcript", help="Audit execution transcript for cosplay, backfill & staging leaks")
+    p_atx.add_argument("--transcript", required=True)
+    p_atx.add_argument("--format", choices=["antigravity", "generic-jsonl"], default="antigravity")
+    p_atx.add_argument("--peak-token-warn", type=int, default=350000)
+    p_atx.add_argument("--strict", action="store_true")
+    p_atx.add_argument("--output", default=None)
+
+    p_rc = sub.add_parser("run-calibration", help="Run external held-out or smoke calibration vault verification")
+    p_rc.add_argument("--vault-dir", required=True)
+    p_rc.add_argument("--mode", choices=["lock", "verify"], default="verify")
+    p_rc.add_argument("--tier-mode", choices=["external", "smoke"], default="external")
+    p_rc.add_argument("--output", default=None)
+
+    p_ed = sub.add_parser("audit-endpoint-drift", help="Detect unregistered post-hoc endpoints between DAY0_CONTRACT and CLAIMS_LEDGER")
+    p_ed.add_argument("--day0", required=True)
+    p_ed.add_argument("--ledger", required=True)
+    p_ed.add_argument("--decisions", default=None)
+    p_ed.add_argument("--strict", action="store_true")
+    p_ed.add_argument("--output", default=None)
+
+    return p
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    dispatch = {
+        "init": cmd_init,
+        "status": cmd_status,
+        "freeze": cmd_freeze,
+        "shadow-diff": cmd_shadow_diff,
+        "sandbox-step": cmd_sandbox_step,
+        "audit-code": cmd_audit_code,
+        "audit-tables": cmd_audit_tables,
+        "audit-verdict": cmd_audit_verdict,
+        "cite-check": cmd_cite_check,
+        "compile-docs": cmd_compile_docs,
+        "export-evidence-pack": cmd_export_evidence_pack,
+        "verify-evidence-binding": cmd_verify_evidence_binding,
+        "audit-privacy": cmd_audit_privacy,
+        "world-init": world_model.cmd_world_init,
+        "world-register-cohort": world_model.cmd_world_register_cohort,
+        "blind-seal": world_model.cmd_blind_seal,
+        "blind-unseal": world_model.cmd_blind_unseal,
+        "verify-arena-ledger": world_model.cmd_verify_arena_ledger,
+        "design-power": world_model.cmd_design_power,
+        "lock-assay": world_model.cmd_lock_assay,
+        "probe-design": cmd_probe_design,
+        "audit-transcript": cmd_audit_transcript,
+        "run-calibration": cmd_run_calibration,
+        "audit-endpoint-drift": cmd_audit_endpoint_drift,
+    }
+    return int(dispatch[args.command](args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,25 @@
+# Day-0 Measurement Physics & Claim Contract — {{PROJECT_NAME}}
+
+- **Domain**: `{{DOMAIN}}`
+- **Initialized**: `{{TIMESTAMP}}`
+- **Declared Primary Unit of Inference**: `{{UNIT_OF_INFERENCE}}`
+
+---
+
+## 1. Measurement & Assay Physics Audit (Complete Before Writing Analytical Code)
+- **Primary Instrumentation / Data Generation Mechanism**: [REQUIRED: e.g., probe hybridization vs full-length sequencing, LC-MS/MS TMT quantification, prospective EHR registry, simulator specification]
+- **Known Physical / Technical Limits & Blind Spots**: [REQUIRED: detection floor, probe-target mismatches, missing-value mechanism (MNAR vs MCAR), compression artifacts, measurement resolution]
+- **Ground-Truth / External Phenotype Link**: [REQUIRED: path to objective clinical/physical/experimental ground-truth manifest]
+- **Confounding & Batch Collinearity Risk**: [REQUIRED: explicitly state if batch/slide/site/batch-run is collinear with experimental arm]
+
+## 2. Experimental Unit & Statistical Identification
+- **True Experimental Unit (`N`)**: `{{UNIT_OF_INFERENCE}}`
+- **Nested Sub-Measurements (MUST Aggregate Before Cross-Arm Testing)**: [REQUIRED: e.g., cells, pixels, fields-of-view, repeated timepoints, token trials]
+- **Primary Statistical Model & Sensitivity Check**: [REQUIRED: e.g., subject-level pseudobulk GLM + leave-one-unit-out sign verification]
+
+## 3. Pre-Registered Claims & Method Cap (`1 Primary + 1 Orthogonal`)
+| Claim Slot | Hypothesis Summary | Primary Endpoint & Table Source | Primary Tool | Orthogonal Sensitivity Check |
+| :--- | :--- | :--- | :--- | :--- |
+| `C1` | [REQUIRED: primary falsifiable claim] | [REQUIRED: metric + file] | [REQUIRED: tool A] | [REQUIRED: tool B] |
+| `C2` | [REQUIRED: secondary claim] | [REQUIRED: metric + file] | [REQUIRED: tool A] | [REQUIRED: tool B] |
+| `C3` | [REQUIRED: negative control / null check] | [REQUIRED: metric + file] | [REQUIRED: tool A] | [REQUIRED: tool B] |

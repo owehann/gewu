@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+title: "Gewu (格物): A Zero-Dependency Constitutional Kernel for Verifiable Empirical Scientific Discovery"
+message: "If you use Gewu in academic work, please cite it using the metadata below."
+type: software
+authors:
+  - given-names: "[Given Name]"
+    family-names: "[Family Name]"
+    orcid: "https://orcid.org/0000-0000-0000-0000"
+repository-code: "https://github.com/your-org/gewu"
+license: MIT
+version: 0.1.0
+date-released: "2026-12-01"
+keywords:
+  - empirical scientific research
+  - reproducible science
+  - agent skills
+  - statistical integrity
+  - claim verification

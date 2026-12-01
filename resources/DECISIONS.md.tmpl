@@ -1,0 +1,9 @@
+# Architectural & Methodological Decision Register — {{PROJECT_NAME}}
+
+Locked decisions may **never** be reopened silently during downstream execution. Any modification requires explicit investigator approval and shadow-directory evaluation.
+
+| Decision ID | Date | Scope | Locked Choice | Rationale & Alternatives Rejected | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `D1` | `{{DATE}}` | Unit of Inference | `{{UNIT_OF_INFERENCE}}` | Prevents nested observation pseudoreplication | `LOCKED` |
+| `D2` | `{{DATE}}` | Dual-Track Quarantine | Track A (`results/`) vs Track B (`exploratory/`) | Separates confirmed inference from exploratory tuning | `LOCKED` |
+| `D3` | `{{DATE}}` | Quantitative Reporting | Deterministic `{{CLAIM:ID}}` compilation only | Eliminates manual transcription drift | `LOCKED` |

@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gewu"
+version = "0.1.0"
+description = "Gewu (格物) — Zero-dependency constitutional operating system and deterministic forensic verification kernel (L0-L3 + Evidence Pack) for empirical scientific discovery."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [
+  { name = "[Author Name]", email = "author@example.org" }
+]
+keywords = [
+  "ai-scientist",
+  "autonomous-research",
+  "scientific-verification",
+  "reproducibility",
+  "agent-skills"
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering"
+]
+dependencies = []
+
+[project.scripts]
+gewu = "gewu.cli:main"
+anchor-os = "gewu.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
