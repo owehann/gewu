@@ -43,6 +43,7 @@ import design_probe  # noqa: E402
 import evidence_pack  # noqa: E402
 import forensics_ext  # noqa: E402
 import r_forensics  # noqa: E402
+import recompute_oracle  # noqa: E402
 import world_model  # noqa: E402
 
 BANNED_HYPE_PATTERNS = [
@@ -1321,7 +1322,9 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
                 design_audit = json.loads(cand.read_text(encoding="utf-8"))
                 break
 
-    r_parser_req = str(getattr(args, "r_parser", None) or "auto")
+    r_parser_req = str(
+        getattr(args, "r_parser", None) or getattr(args, "r_engine", None) or "auto"
+    )
     r_engines_used: Set[str] = set()
     all_findings: List[Dict[str, Any]] = []
     for f in files:
@@ -1341,16 +1344,18 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
 
     critical = [x for x in all_findings if x["severity"] == "CRITICAL"]
     high = [x for x in all_findings if x["severity"] == "HIGH"]
+    engine_summary = ",".join(sorted(r_engines_used)) if r_engines_used else None
     report: Dict[str, Any] = {
         "status": "STATIC-CLEAN" if len(critical) == 0 else "REJECTED",
         "target_dir": str(target),
         "files_scanned": len(files),
         "critical_count": len(critical),
         "high_count": len(high),
+        "r_ast_engine_used": engine_summary,
         "findings": all_findings,
     }
-    if r_engines_used:
-        report["r_parser"] = ",".join(sorted(r_engines_used))
+    if engine_summary:
+        report["r_parser"] = engine_summary
     _write_json_out(report, args.output)
     return 0 if len(critical) == 0 else 1
 
@@ -1570,6 +1575,77 @@ def _query_zotero_readonly(db_path: Path, query: str, limit: int = 25) -> List[D
         conn.close()
 
 
+def _normalize_doi(raw: str) -> str:
+    s = str(raw or "").strip()
+    s = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^doi:\s*", "", s, flags=re.IGNORECASE)
+    return s.strip().rstrip(".,;)}]")
+
+
+def _load_dois_from_file(path: Path) -> List[str]:
+    if not path.exists():
+        raise FileNotFoundError(f"DOIs file not found: {path}")
+    suf = path.suffix.lower()
+    raw_items: List[str] = []
+    if suf == ".json":
+        obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        seq: List[Any] = []
+        if isinstance(obj, list):
+            seq = obj
+        elif isinstance(obj, dict):
+            for key in ("records", "dois", "items"):
+                if isinstance(obj.get(key), list):
+                    seq = obj[key]
+                    break
+        for item in seq:
+            if isinstance(item, str):
+                raw_items.append(item)
+            elif isinstance(item, dict):
+                val = item.get("doi") or item.get("doi_url") or item.get("DOI") or ""
+                if val:
+                    raw_items.append(str(val))
+    elif suf in {".tsv", ".csv"} or path.name.lower().endswith((".tsv.gz", ".csv.gz")):
+        cols, rows = _read_table_rows(path)
+        lower_cols = {c.lower(): c for c in cols}
+        target_col = lower_cols.get("doi") or lower_cols.get("doi_url")
+        if not target_col:
+            raise KeyError(f"Neither 'doi' nor 'doi_url' column found in {path.name} ({cols})")
+        for row in rows:
+            val = str(row.get(target_col) or "").strip()
+            if val:
+                raw_items.append(val)
+    else:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            raw_items.append(s)
+
+    cleaned: List[str] = []
+    seen_low: Set[str] = set()
+    for raw in raw_items:
+        norm = _normalize_doi(raw)
+        if not norm:
+            continue
+        low = norm.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            cleaned.append(norm)
+    return cleaned
+
+
+def _extract_crossref_year(msg: Dict[str, Any]) -> Optional[int]:
+    for key in ("issued", "published-print", "published-online", "created"):
+        part = msg.get(key)
+        if isinstance(part, dict):
+            dps = part.get("date-parts")
+            if isinstance(dps, list) and dps and isinstance(dps[0], list) and dps[0]:
+                yr = dps[0][0]
+                if isinstance(yr, int):
+                    return yr
+    return None
+
+
 def _verify_doi_crossref(doi: str) -> Dict[str, Any]:
     encoded = urllib_parse.quote(doi, safe="")
     cr_url = f"https://api.crossref.org/works/{encoded}"
@@ -1594,16 +1670,29 @@ def _verify_doi_crossref(doi: str) -> Dict[str, Any]:
             titles = msg.get("title") or []
             return {
                 "doi": doi,
+                "provider": "crossref",
                 "registry": "crossref",
                 "exists": True,
+                "is_retracted": retracted,
                 "retracted": retracted,
                 "title": titles[0] if titles else None,
+                "publication_year": _extract_crossref_year(msg),
                 "type": msg.get("type"),
             }
         except urllib_error.HTTPError as exc:
             if exc.code == 404:
                 break
-            return {"doi": doi, "registry": "crossref", "exists": False, "retracted": False, "http_status": exc.code}
+            return {
+                "doi": doi,
+                "provider": "crossref",
+                "registry": "crossref",
+                "exists": False,
+                "is_retracted": False,
+                "retracted": False,
+                "title": None,
+                "publication_year": None,
+                "http_status": exc.code,
+            }
         except Exception as exc:
             last_err = str(exc)
             if attempt == 0:
@@ -1623,18 +1712,83 @@ def _verify_doi_crossref(doi: str) -> Dict[str, Any]:
             "retract" in str(r.get("relationType", "")).lower()
             for r in rel_ids if isinstance(r, dict)
         )
+        pub_year = attrs.get("publicationYear")
         return {
             "doi": doi,
+            "provider": "datacite",
             "registry": "datacite",
             "exists": True,
+            "is_retracted": retracted,
             "retracted": retracted,
             "title": title,
+            "publication_year": int(pub_year) if isinstance(pub_year, int) else None,
             "type": attrs.get("types", {}).get("resourceTypeGeneral"),
         }
     except urllib_error.HTTPError as exc:
-        return {"doi": doi, "registry": "datacite", "exists": False, "retracted": False, "http_status": exc.code}
+        return {
+            "doi": doi,
+            "provider": "datacite",
+            "registry": "datacite",
+            "exists": False,
+            "is_retracted": False,
+            "retracted": False,
+            "title": None,
+            "publication_year": None,
+            "http_status": exc.code,
+        }
     except Exception as exc:
-        return {"doi": doi, "registry": "datacite", "exists": False, "retracted": False, "error": last_err or str(exc)}
+        return {
+            "doi": doi,
+            "provider": "datacite",
+            "registry": "datacite",
+            "exists": False,
+            "is_retracted": False,
+            "retracted": False,
+            "title": None,
+            "publication_year": None,
+            "error": last_err or str(exc),
+        }
+
+
+def _verify_dois_openalex_batch(dois: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """Batch-query OpenAlex works API in chunks of 25 DOIs."""
+    results_map: Dict[str, Dict[str, Any]] = {}
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "Gewu-Research-OS/0.1 (mailto:maintainer@example.org)",
+    }
+    chunk_size = 25
+    for start in range(0, len(dois), chunk_size):
+        chunk = list(dois[start : start + chunk_size])
+        filter_expr = "doi:" + "|".join(urllib_parse.quote(d, safe="/") for d in chunk)
+        oa_url = f"https://api.openalex.org/works?filter={filter_expr}&per-page=50"
+        try:
+            req = urllib_request.Request(oa_url, headers=headers)
+            with urllib_request.urlopen(req, timeout=20) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            works = payload.get("results") or []
+            for w in works:
+                if not isinstance(w, dict):
+                    continue
+                w_doi = _normalize_doi(str(w.get("doi") or ""))
+                if not w_doi:
+                    continue
+                is_ret = bool(w.get("is_retracted"))
+                pub_yr = w.get("publication_year")
+                results_map[w_doi.lower()] = {
+                    "doi": w_doi,
+                    "provider": "openalex",
+                    "registry": "openalex",
+                    "exists": True,
+                    "is_retracted": is_ret,
+                    "retracted": is_ret,
+                    "title": w.get("title") or w.get("display_name"),
+                    "publication_year": int(pub_yr) if isinstance(pub_yr, int) else None,
+                    "type": w.get("type"),
+                }
+        except Exception:
+            continue
+    return results_map
 
 
 def cmd_cite_check(args: argparse.Namespace) -> int:
@@ -1643,33 +1797,86 @@ def cmd_cite_check(args: argparse.Namespace) -> int:
         zotero_hits = _query_zotero_readonly(Path(args.zotero_db), args.zotero_query or "")
 
     extracted_dois: List[str] = []
+    seen_low: Set[str] = set()
     if args.bib:
         bib_text = Path(args.bib).resolve().read_text(encoding="utf-8", errors="replace")
         raw_dois = re.findall(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", bib_text)
-        cleaned = [d.rstrip(".,;)}]") for d in raw_dois]
-        extracted_dois = sorted(set(cleaned))
+        for d in sorted(set(d.rstrip(".,;)}]") for d in raw_dois)):
+            norm = _normalize_doi(d)
+            if norm and norm.lower() not in seen_low:
+                seen_low.add(norm.lower())
+                extracted_dois.append(norm)
 
+    dois_file_arg = getattr(args, "dois_file", None)
+    if dois_file_arg:
+        for norm in _load_dois_from_file(Path(dois_file_arg).resolve()):
+            if norm.lower() not in seen_low:
+                seen_low.add(norm.lower())
+                extracted_dois.append(norm)
+
+    provider = str(getattr(args, "provider", None) or "auto")
+    do_online = bool(args.verify_online or dois_file_arg)
     online_checks: List[Dict[str, Any]] = []
-    if args.verify_online and extracted_dois:
-        for idx, doi in enumerate(extracted_dois):
-            if idx > 0:
-                time.sleep(1.0)
-            online_checks.append(_verify_doi_crossref(doi))
+    if do_online and extracted_dois:
+        if provider == "crossref":
+            for idx, doi in enumerate(extracted_dois):
+                if idx > 0:
+                    time.sleep(0.2)
+                online_checks.append(_verify_doi_crossref(doi))
+        else:
+            oa_map = _verify_dois_openalex_batch(extracted_dois)
+            for idx, doi in enumerate(extracted_dois):
+                hit = oa_map.get(doi.lower())
+                if hit is not None:
+                    rec = dict(hit)
+                    rec["doi"] = doi
+                    online_checks.append(rec)
+                elif provider == "auto":
+                    if idx > 0:
+                        time.sleep(0.2)
+                    online_checks.append(_verify_doi_crossref(doi))
+                else:
+                    online_checks.append(
+                        {
+                            "doi": doi,
+                            "provider": "openalex",
+                            "registry": "openalex",
+                            "exists": False,
+                            "is_retracted": False,
+                            "retracted": False,
+                            "title": None,
+                            "publication_year": None,
+                        }
+                    )
 
-    retracted_count = sum(1 for c in online_checks if c.get("retracted"))
-    missing_online = sum(1 for c in online_checks if not c.get("exists"))
+    retracted_dois = [c["doi"] for c in online_checks if c.get("is_retracted") or c.get("retracted")]
+    clean_dois = [
+        c["doi"]
+        for c in online_checks
+        if c.get("exists") and not (c.get("is_retracted") or c.get("retracted"))
+    ]
+    unresolved_count = sum(1 for c in online_checks if not c.get("exists"))
+    retracted_count = len(retracted_dois)
+    flagged = (retracted_count > 0 or unresolved_count > 0) if do_online else False
+
     report = {
-        "status": "CITATIONS-FLAGGED" if (retracted_count > 0 or missing_online > 0) else "CITATIONS-OK",
+        "status": "CITATIONS-FLAGGED" if flagged else "CITATIONS-OK",
+        "provider": provider,
         "zotero_hits_count": len(zotero_hits),
         "zotero_hits": zotero_hits,
+        "total_dois": len(extracted_dois),
         "extracted_dois": extracted_dois,
-        "online_verified": bool(args.verify_online),
-        "online_checks": online_checks,
+        "online_verified": do_online,
         "retracted_count": retracted_count,
-        "missing_online_count": missing_online,
+        "clean_count": len(clean_dois),
+        "unresolved_count": unresolved_count,
+        "missing_online_count": unresolved_count,
+        "retracted_dois": retracted_dois,
+        "clean_dois": clean_dois,
+        "online_checks": online_checks,
     }
     _write_json_out(report, args.output)
-    return 1 if (retracted_count > 0 or missing_online > 0) else 0
+    return 1 if flagged else 0
 
 
 # ---------------------------------------------------------------------------
@@ -2006,7 +2213,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ac = sub.add_parser("audit-code", help="Dual-language Python + R AST forensic code scan")
     p_ac.add_argument("--target-dir", required=True)
     p_ac.add_argument("--strict", action="store_true")
-    p_ac.add_argument("--r-parser", choices=["auto", "rscript", "fallback"], default="auto")
+    p_ac.add_argument("--r-engine", choices=["auto", "rscript", "tree-sitter", "fallback"], default="auto")
+    p_ac.add_argument("--r-parser", choices=["auto", "rscript", "tree-sitter", "fallback"], default=None)
     p_ac.add_argument("--design-audit", default=None)
     p_ac.add_argument("--output", default=None)
 
@@ -2021,8 +2229,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_av.add_argument("--ledger", default=None)
     p_av.add_argument("--output", default=None)
 
-    p_cc = sub.add_parser("cite-check", help="Read-only Zotero SQLite search & Crossref retraction audit")
+    p_cc = sub.add_parser("cite-check", help="Read-only Zotero SQLite search & OpenAlex/Crossref retraction audit")
     p_cc.add_argument("--bib", default=None)
+    p_cc.add_argument("--dois-file", default=None)
+    p_cc.add_argument("--provider", choices=["auto", "openalex", "crossref"], default="auto")
     p_cc.add_argument("--zotero-db", default=None)
     p_cc.add_argument("--zotero-query", default="")
     p_cc.add_argument("--verify-online", action="store_true")
@@ -2038,7 +2248,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cd.add_argument("--world-db", default=None)
     p_cd.add_argument("--json-report", default=None)
 
-    p_eep = sub.add_parser("export-evidence-pack", help="Export signed gewu.evidence_bundle.v1.0 for Wenshu/Danqing")
+    p_eep = sub.add_parser("export-evidence-pack", help="Export signed gewu.evidence_bundle.v1.0/v1.1 for Wenshu/Danqing")
     p_eep.add_argument("--project-dir", required=True)
     p_eep.add_argument("--ledger", default=None)
     p_eep.add_argument("--design-audit", default=None)
@@ -2057,6 +2267,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_eep.add_argument("--figure-assets-json", default=None)
     p_eep.add_argument("--danqing-certs", nargs="*", default=[])
     p_eep.add_argument("--verdicts", nargs="*", default=[])
+    p_eep.add_argument("--defect-tickets", default=None)
+    p_eep.add_argument("--ro-crate-out", default=None)
+    p_eep.add_argument("--recompute-report", default=None)
+    p_eep.add_argument("--timestamp-anchor", default=None)
     p_eep.add_argument("--no-auto-detect-nulls", action="store_true")
     p_eep.add_argument("--output", required=True)
 
@@ -2067,6 +2281,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_veb.add_argument("--ledger", default=None)
     p_veb.add_argument("--template", default=None)
     p_veb.add_argument("--compiled", default=None)
+    p_veb.add_argument("--defect-tickets", default=None)
     p_veb.add_argument("--output", default=None)
 
     p_ap = sub.add_parser("audit-privacy", help="Pre-release scan for local paths, tokens, and PII")
@@ -2161,6 +2376,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_ed.add_argument("--strict", action="store_true")
     p_ed.add_argument("--output", default=None)
 
+    p_vr = sub.add_parser("verify-recompute", help="Clean-room differential recomputation, MNAR attrition audit & multiverse robustness")
+    p_vr.add_argument("--raw-data", required=True)
+    p_vr.add_argument("--group-col", required=True)
+    p_vr.add_argument("--control-level", required=True)
+    p_vr.add_argument("--treated-level", required=True)
+    p_vr.add_argument("--value-col", required=True)
+    p_vr.add_argument("--unit-col", default=None)
+    p_vr.add_argument("--covariate-cols", default=None)
+    p_vr.add_argument("--script", default=None)
+    p_vr.add_argument("--reported-effect", type=float, default=None)
+    p_vr.add_argument("--rel-tol", type=float, default=0.05)
+    p_vr.add_argument("--missing-warn", type=float, default=0.15)
+    p_vr.add_argument("--missing-crit", type=float, default=0.20)
+    p_vr.add_argument("--cross-lang-r", action="store_true")
+    p_vr.add_argument("--output", default=None)
+
     return p
 
 
@@ -2192,6 +2423,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "audit-transcript": cmd_audit_transcript,
         "run-calibration": cmd_run_calibration,
         "audit-endpoint-drift": cmd_audit_endpoint_drift,
+        "verify-recompute": recompute_oracle.cmd_verify_recompute,
     }
     return int(dispatch[args.command](args))
 

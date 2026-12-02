@@ -5,7 +5,8 @@ Verifier for Gewu (格物) Empirical Research OS (100% Python 3.9+ stdlib).
 
 Implements Contract B (`gewu.evidence_bundle.v1.0`), Contract C (`danqing.fidelity_certificate.v1.0`
 read-only receipt verification), Contract D (`wenshu.compile_manifest.v1.0` binding checks),
-and Section 6 (`verify-evidence-binding`) of `SUITE_INTEROP_CONTRACT_v1.md`.
+Contract E (`suite.defect_ticket.v1.1`), Contract F (`RO-Crate 1.1` / `W3C PROV-O`),
+Contract G (`gewu.evidence_bundle.v1.1`), and Section 6 (`verify-evidence-binding`).
 """
 # UNIT_OF_INFERENCE: study_evidence_bundle
 from __future__ import annotations
@@ -19,9 +20,37 @@ import re
 import sqlite3
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+import world_model
+
+try:
+    from rocrate.rocrate import ROCrate  # type: ignore
+    _HAS_ROCRATE = True
+except ImportError:
+    ROCrate = None
+    _HAS_ROCRATE = False
+
 SCHEMA_VERSION = "gewu.evidence_bundle.v1.0"
+SCHEMA_VERSION_V1_1 = "gewu.evidence_bundle.v1.1"
+SUPPORTED_BUNDLE_SCHEMAS: Tuple[str, ...] = (SCHEMA_VERSION, SCHEMA_VERSION_V1_1)
+DEFECT_TICKET_SCHEMA = "suite.defect_ticket.v1.1"
+ROCRATE_CONTEXT = "https://w3id.org/ro/crate/1.1/context"
 DANQING_CERT_SCHEMA = "danqing.fidelity_certificate.v1.0"
 WENSHU_MANIFEST_SCHEMA = "wenshu.compile_manifest.v1.0"
+
+_TICKET_SOURCE_PILLARS = {"gewu", "danqing", "wenshu", "steward"}
+_TICKET_TARGET_PILLARS = {"gewu", "danqing", "wenshu", "research_world"}
+_TICKET_SEVERITIES = {"CRITICAL", "HIGH", "WARNING"}
+_TICKET_CATEGORIES = {
+    "EXECUTION_DRIFT",
+    "IMAGE_DUPLICATION",
+    "SOURCE_DATA_MISMATCH",
+    "CITATION_ENTAILMENT",
+    "EQUATOR_OMISSION",
+    "STEALTH_FILLER",
+    "OVERCLAIM",
+    "RETRACTION_ALERT",
+}
+_TICKET_STATUSES = {"OPEN", "MITIGATED", "CLOSED_VERIFIED", "WONTFIX_DISCLOSED"}
 
 ALLOWED_CLAIM_SCOPES: Tuple[str, ...] = (
     "DESCRIPTIVE_ONLY",
@@ -219,6 +248,363 @@ def _parse_verdict_receipt(path: Path, root: Path, sha256_file: Callable[[Path],
         "author_session_id": author_m.group(1) if author_m else "",
         "reviewer_session_id": rev_m.group(1) if rev_m else "",
     }
+
+
+def validate_defect_tickets(ticket_path: Path) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], str]:
+    """Validate Contract E (`suite.defect_ticket.v1.1`) JSON bundle and blocking status."""
+    defects: List[Dict[str, Any]] = []
+    if not ticket_path.exists():
+        defects.append({"rule": "DEFECT_TICKETS_MISSING", "detail": str(ticket_path.name)})
+        return None, defects, ""
+    raw_text = ticket_path.read_text(encoding="utf-8", errors="replace")
+    try:
+        obj = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        defects.append({"rule": "INVALID_DEFECT_TICKET_JSON", "detail": str(exc)})
+        return None, defects, raw_text
+    if not isinstance(obj, dict):
+        defects.append({"rule": "INVALID_DEFECT_TICKET_SCHEMA", "detail": "Defect tickets payload must be a JSON object"})
+        return None, defects, raw_text
+
+    if obj.get("schema_version") != DEFECT_TICKET_SCHEMA:
+        defects.append(
+            {
+                "rule": "INVALID_DEFECT_TICKET_SCHEMA",
+                "detail": f"Expected '{DEFECT_TICKET_SCHEMA}', got '{obj.get('schema_version')}'",
+            }
+        )
+
+    recorded_sha = str(obj.get("ticket_bundle_sha256") or "").strip().lower()
+    computed_sha = canonical_payload_sha256(obj, "ticket_bundle_sha256")
+    if not recorded_sha or recorded_sha != computed_sha:
+        defects.append(
+            {
+                "rule": "DEFECT_TICKET_SHA256_MISMATCH",
+                "detail": f"ticket_bundle_sha256 '{recorded_sha}' != computed '{computed_sha}'",
+            }
+        )
+
+    tickets = obj.get("tickets")
+    if not isinstance(tickets, list):
+        defects.append({"rule": "INVALID_DEFECT_TICKET_SCHEMA", "detail": "'tickets' must be a JSON array"})
+        return obj, defects, raw_text
+
+    for idx, t in enumerate(tickets, start=1):
+        if not isinstance(t, dict):
+            defects.append({"rule": "INVALID_DEFECT_TICKET_ITEM", "detail": f"Ticket #{idx} must be a JSON object"})
+            continue
+        tid = str(t.get("ticket_id") or f"#{idx}")
+        sp = str(t.get("source_pillar") or "").strip()
+        tp = str(t.get("target_pillar") or "").strip()
+        sev = str(t.get("severity") or "").strip()
+        cat = str(t.get("category") or "").strip()
+        st = str(t.get("status") or "").strip()
+        ev_p = str(t.get("evidence_path") or "").strip()
+        if sp not in _TICKET_SOURCE_PILLARS:
+            defects.append({"rule": "INVALID_DEFECT_TICKET_ITEM", "detail": f"{tid}: invalid source_pillar '{sp}'"})
+        if tp not in _TICKET_TARGET_PILLARS:
+            defects.append({"rule": "INVALID_DEFECT_TICKET_ITEM", "detail": f"{tid}: invalid target_pillar '{tp}'"})
+        if sev not in _TICKET_SEVERITIES:
+            defects.append({"rule": "INVALID_DEFECT_TICKET_ITEM", "detail": f"{tid}: invalid severity '{sev}'"})
+        if cat not in _TICKET_CATEGORIES:
+            defects.append({"rule": "INVALID_DEFECT_TICKET_ITEM", "detail": f"{tid}: invalid category '{cat}'"})
+        if st not in _TICKET_STATUSES:
+            defects.append({"rule": "INVALID_DEFECT_TICKET_ITEM", "detail": f"{tid}: invalid status '{st}'"})
+        if not ev_p:
+            defects.append({"rule": "INVALID_DEFECT_TICKET_ITEM", "detail": f"{tid}: missing evidence_path"})
+        if not isinstance(t.get("blocking"), bool):
+            defects.append({"rule": "INVALID_DEFECT_TICKET_ITEM", "detail": f"{tid}: 'blocking' must be boolean"})
+        elif t["blocking"] is True and st == "OPEN":
+            defects.append(
+                {
+                    "rule": "BLOCKING_DEFECT_TICKET_OPEN",
+                    "detail": f"Blocking defect ticket '{tid}' ({cat}, {sev}) is still OPEN",
+                }
+            )
+
+    return obj, defects, raw_text
+
+
+def _parse_recompute_report(
+    report_path: Path, proj: Path
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    if not report_path.exists():
+        raise FileNotFoundError(f"Recompute report missing: {report_path}")
+    rr = json.loads(report_path.read_text(encoding="utf-8"))
+    if not isinstance(rr, dict):
+        raise ValueError("--recompute-report must contain a JSON object")
+
+    recompute_block: Optional[Dict[str, Any]] = None
+    if isinstance(rr.get("recompute_verification"), dict):
+        rv = rr["recompute_verification"]
+        recompute_block = {
+            "dual_impl_verified": bool(rv.get("dual_impl_verified")),
+            "clean_room_runner": str(rv.get("clean_room_runner") or "pure-stdlib-python"),
+            "max_rel_diff": rv.get("max_rel_diff"),
+            "n_claims_recomputed": int(rv["n_claims_recomputed"]) if "n_claims_recomputed" in rv else 1,
+        }
+    else:
+        diffs = [
+            float(rr[k])
+            for k in ("max_rel_diff", "rel_diff", "cross_lang_rel_diff")
+            if rr.get(k) is not None
+        ]
+        max_diff = round(max(diffs), 8) if diffs else None
+        has_dual = bool(
+            rr["dual_impl_verified"]
+            if "dual_impl_verified" in rr
+            else (
+                rr.get("status") == "RECOMPUTE-VERIFIED"
+                and (rr.get("cross_lang_r_effect") is not None or rr.get("reported_effect") is not None)
+            )
+        )
+        runner = str(
+            rr.get("clean_room_runner")
+            or ("cross-language-py-vs-r" if rr.get("cross_lang_r_effect") is not None else "pure-stdlib-python")
+        )
+        recompute_block = {
+            "dual_impl_verified": has_dual,
+            "clean_room_runner": runner,
+            "max_rel_diff": max_diff,
+            "n_claims_recomputed": int(rr["n_claims_recomputed"]) if "n_claims_recomputed" in rr else 1,
+        }
+
+    multiverse_block: Optional[Dict[str, Any]] = None
+    if isinstance(rr.get("multiverse_robustness"), dict):
+        mr = rr["multiverse_robustness"]
+        multiverse_block = {
+            "n_specs_tested": int(mr["n_specs_tested"]) if "n_specs_tested" in mr else 0,
+            "sign_flip_rate": float(mr["sign_flip_rate"]) if "sign_flip_rate" in mr else 0.0,
+            "sensitivity_summary_path": str(mr.get("sensitivity_summary_path") or _rel_label(report_path, proj)),
+        }
+    else:
+        mv = rr.get("multiverse") if isinstance(rr.get("multiverse"), dict) else rr
+        if isinstance(mv, dict) and ("n_specs_tested" in mv or "sign_flip_rate" in mv):
+            multiverse_block = {
+                "n_specs_tested": int(mv["n_specs_tested"]) if "n_specs_tested" in mv else 0,
+                "sign_flip_rate": float(mv["sign_flip_rate"]) if "sign_flip_rate" in mv else 0.0,
+                "sensitivity_summary_path": str(mv.get("sensitivity_summary_path") or _rel_label(report_path, proj)),
+            }
+
+    return recompute_block, multiverse_block
+
+
+def _parse_timestamp_anchor(anchor_raw: str) -> Dict[str, Any]:
+    raw = anchor_raw.strip()
+    p = Path(raw)
+    if (raw.startswith("{") and raw.endswith("}")) or (p.exists() and p.is_file()):
+        obj = json.loads(p.read_text(encoding="utf-8")) if (p.exists() and p.is_file()) else json.loads(raw)
+        if isinstance(obj, dict):
+            return {
+                "method": str(obj.get("method") or "local_sha256_only"),
+                "uri_or_hash": str(obj.get("uri_or_hash") or ""),
+                "anchored_at_utc": str(obj.get("anchored_at_utc") or _utc_now_iso()),
+            }
+    if raw.startswith(("http://", "https://")):
+        method = "osf_preregistration" if "osf.io" in raw.lower() else "external_url"
+        uri_or_hash = raw
+    elif ":" in raw and not raw.startswith("/"):
+        prefix, rest = raw.split(":", 1)
+        method = prefix.strip() or "local_sha256_only"
+        uri_or_hash = rest.strip() or raw
+    else:
+        method = "local_sha256_only"
+        uri_or_hash = raw
+    return {
+        "method": method,
+        "uri_or_hash": uri_or_hash,
+        "anchored_at_utc": _utc_now_iso(),
+    }
+
+
+def _export_ro_crate(
+    ro_crate_out: str,
+    *,
+    proj: Path,
+    bundle_path: Path,
+    bundle_payload: Dict[str, Any],
+    ledger_path: Path,
+    frozen_path: Path,
+    verdict_certs: Sequence[Dict[str, Any]],
+    sha256_file: Callable[[Path], str],
+    version: str,
+) -> Tuple[Path, bool]:
+    """Emit RO-Crate 1.1 / W3C PROV-O metadata JSON-LD (Contract F)."""
+    raw_target = Path(ro_crate_out).resolve()
+    crate_meta_p = raw_target if raw_target.suffix.lower() == ".json" else (raw_target / "ro-crate-metadata.json")
+    crate_meta_p.parent.mkdir(parents=True, exist_ok=True)
+
+    now_iso = str(bundle_payload.get("created_at_utc") or _utc_now_iso())
+    schema_ver = str(bundle_payload.get("schema_version") or SCHEMA_VERSION)
+    bundle_rel = _rel_label(bundle_path, proj)
+    ledger_rel = _rel_label(ledger_path, proj)
+
+    has_parts: List[Dict[str, str]] = []
+    file_nodes: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    input_refs: List[Dict[str, str]] = []
+    result_refs: List[Dict[str, str]] = []
+
+    def _add_file_node(
+        rel_id: str,
+        *,
+        encoding_fmt: str,
+        sha256_val: str,
+        extra: Optional[Dict[str, Any]] = None,
+        is_input: bool = False,
+        is_result: bool = False,
+    ) -> None:
+        if not rel_id or rel_id in seen_ids:
+            return
+        seen_ids.add(rel_id)
+        has_parts.append({"@id": rel_id})
+        node: Dict[str, Any] = {
+            "@id": rel_id,
+            "@type": "File",
+            "name": Path(rel_id).name,
+            "encodingFormat": encoding_fmt,
+            "sha256": sha256_val,
+        }
+        if extra:
+            node.update(extra)
+        file_nodes.append(node)
+        if is_input:
+            input_refs.append({"@id": rel_id})
+        if is_result:
+            result_refs.append({"@id": rel_id})
+
+    if frozen_path.exists():
+        frz_rel = _rel_label(frozen_path, proj)
+        _add_file_node(
+            frz_rel,
+            encoding_fmt="text/tab-separated-values",
+            sha256_val=str(bundle_payload.get("frozen_manifest_sha256") or sha256_file(frozen_path)),
+            extra={"description": "L0/L1 immutable input snapshot"},
+            is_input=True,
+        )
+
+    _add_file_node(
+        ledger_rel,
+        encoding_fmt="text/tab-separated-values",
+        sha256_val=str(bundle_payload.get("claims_ledger_sha256") or sha256_file(ledger_path)),
+        extra={"prov:wasGeneratedBy": {"@id": "#gewu-export-action"}},
+        is_input=True,
+    )
+
+    _add_file_node(
+        bundle_rel,
+        encoding_fmt="application/json",
+        sha256_val=sha256_file(bundle_path),
+        extra={
+            "conformsTo": {"@id": f"https://gewu-os.org/schemas/{schema_ver}"},
+            "prov:wasGeneratedBy": {"@id": "#gewu-export-action"},
+        },
+        is_result=True,
+    )
+
+    for vc in verdict_certs:
+        kind = str(vc.get("kind") or "")
+        vc_rel = str(vc.get("path") or "").strip()
+        if not vc_rel:
+            continue
+        vc_disk = _resolve_under_root(vc_rel, proj)
+        if kind == DANQING_CERT_SCHEMA:
+            cert_sha = str(vc.get("certificate_sha256") or (sha256_file(vc_disk) if vc_disk.exists() else ""))
+            _add_file_node(
+                vc_rel,
+                encoding_fmt="application/json",
+                sha256_val=cert_sha,
+                extra={"conformsTo": {"@id": f"https://danqing-os.org/schemas/{DANQING_CERT_SCHEMA}"}},
+                is_input=True,
+            )
+        elif vc_disk.exists():
+            _add_file_node(
+                vc_rel,
+                encoding_fmt="text/markdown",
+                sha256_val=str(vc.get("sha256") or sha256_file(vc_disk)),
+                is_input=True,
+            )
+
+    for fa in bundle_payload.get("figure_assets") or []:
+        if not isinstance(fa, dict):
+            continue
+        fa_rel = str(fa.get("path") or "").strip()
+        if fa_rel:
+            fa_disk = _resolve_under_root(fa_rel, proj)
+            if fa_disk.exists():
+                enc = "application/pdf" if fa_disk.suffix.lower() == ".pdf" else "application/octet-stream"
+                _add_file_node(
+                    fa_rel,
+                    encoding_fmt=enc,
+                    sha256_val=str(fa.get("sha256") or sha256_file(fa_disk)),
+                    is_input=True,
+                )
+
+    for wm_path in sorted(proj.rglob("*.wenshu_manifest.json")):
+        if not wm_path.is_file():
+            continue
+        wm_rel = _rel_label(wm_path, proj)
+        _add_file_node(
+            wm_rel,
+            encoding_fmt="application/json",
+            sha256_val=sha256_file(wm_path),
+            extra={
+                "conformsTo": {"@id": f"https://wenshu-os.org/schemas/{WENSHU_MANIFEST_SCHEMA}"},
+                "prov:wasDerivedFrom": {"@id": bundle_rel},
+            },
+            is_result=True,
+        )
+
+    graph: List[Dict[str, Any]] = [
+        {
+            "@id": "ro-crate-metadata.json",
+            "@type": "CreativeWork",
+            "conformsTo": {"@id": "https://w3id.org/ro/crate/1.1"},
+            "about": {"@id": "./"},
+        },
+        {
+            "@id": "./",
+            "@type": "Dataset",
+            "name": str(bundle_payload.get("project_id") or proj.name),
+            "license": "MIT",
+            "datePublished": now_iso,
+            "hasPart": has_parts,
+        },
+        {
+            "@id": "#software-gewu",
+            "@type": "SoftwareApplication",
+            "name": "gewu",
+            "softwareVersion": version,
+            "url": "https://github.com/gewu-os/gewu",
+        },
+        {
+            "@id": "#gewu-export-action",
+            "@type": "CreateAction",
+            "name": "Gewu Empirical Evidence Pack Export",
+            "instrument": {"@id": "#software-gewu"},
+            "object": input_refs,
+            "result": result_refs,
+            "startTime": now_iso,
+            "endTime": now_iso,
+        },
+    ]
+    graph.extend(file_nodes)
+
+    crate_doc = {
+        "@context": ROCRATE_CONTEXT,
+        "@graph": graph,
+    }
+    crate_meta_p.write_text(json.dumps(crate_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    rocrate_validated = False
+    if _HAS_ROCRATE and ROCrate is not None:
+        try:
+            _crate = ROCrate(str(crate_meta_p.parent))
+            rocrate_validated = _crate is not None
+        except Exception:
+            rocrate_validated = False
+
+    return crate_meta_p, rocrate_validated
 
 
 def cmd_export_evidence_pack(
@@ -547,8 +933,52 @@ def cmd_export_evidence_pack(
             return 1
         verdict_certs.append(v_rec)
 
+    # Contract E: Optional Defect Ticket validation & World Model persistence
+    defect_tickets_obj: Optional[Dict[str, Any]] = None
+    defect_tickets_arg = getattr(args, "defect_tickets", None)
+    if defect_tickets_arg:
+        dt_p = Path(defect_tickets_arg).resolve()
+        defect_tickets_obj, dt_defects, _ = validate_defect_tickets(dt_p)
+        if dt_defects:
+            _write_json_out(
+                {
+                    "status": "REJECTED",
+                    "error": dt_defects[0]["detail"],
+                    "defect_count": len(dt_defects),
+                    "defects": dt_defects,
+                },
+                None,
+            )
+            return 1
+        db_p = proj / "00_governance" / "research_world.sqlite"
+        if defect_tickets_obj is not None and db_p.exists():
+            world_model.ingest_defect_tickets(db_p, defect_tickets_obj)
+
+    # Contract G: Optional v1.1 recompute_verification, multiverse_robustness, external_timestamp_anchor
+    recompute_arg = getattr(args, "recompute_report", None)
+    anchor_arg = getattr(args, "timestamp_anchor", None)
+    has_v1_1 = bool(recompute_arg or anchor_arg)
+    schema_ver = SCHEMA_VERSION_V1_1 if has_v1_1 else SCHEMA_VERSION
+
+    recompute_block: Optional[Dict[str, Any]] = None
+    multiverse_block: Optional[Dict[str, Any]] = None
+    if recompute_arg:
+        try:
+            recompute_block, multiverse_block = _parse_recompute_report(Path(recompute_arg).resolve(), proj)
+        except Exception as exc:
+            _write_json_out({"status": "EXPORT-FAILED", "error": f"Invalid --recompute-report: {exc}"}, None)
+            return 1
+
+    anchor_block: Optional[Dict[str, Any]] = None
+    if anchor_arg:
+        try:
+            anchor_block = _parse_timestamp_anchor(str(anchor_arg))
+        except Exception as exc:
+            _write_json_out({"status": "EXPORT-FAILED", "error": f"Invalid --timestamp-anchor: {exc}"}, None)
+            return 1
+
     payload: Dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": schema_ver,
         "created_at_utc": _utc_now_iso(),
         "producer": {
             "tool": "gewu",
@@ -575,13 +1005,43 @@ def cmd_export_evidence_pack(
             return 1
         payload["figure_assets"] = fa_raw
 
+    if defect_tickets_obj is not None:
+        payload["defect_tickets_sha256"] = str(defect_tickets_obj.get("ticket_bundle_sha256") or "").lower()
+
+    if has_v1_1:
+        if recompute_block is not None:
+            payload["recompute_verification"] = recompute_block
+        if multiverse_block is not None:
+            payload["multiverse_robustness"] = multiverse_block
+        if anchor_block is not None:
+            payload["external_timestamp_anchor"] = anchor_block
+
     payload["bundle_sha256"] = canonical_payload_sha256(payload, "bundle_sha256")
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    summary = {
+    # Contract F: Optional RO-Crate 1.1 JSON-LD export
+    ro_crate_path_str: Optional[str] = None
+    ro_crate_validated: Optional[bool] = None
+    ro_crate_arg = getattr(args, "ro_crate_out", None)
+    if ro_crate_arg:
+        crate_meta_p, roc_ok = _export_ro_crate(
+            ro_crate_arg,
+            proj=proj,
+            bundle_path=out_p,
+            bundle_payload=payload,
+            ledger_path=ledger_p,
+            frozen_path=frozen_p,
+            verdict_certs=verdict_certs,
+            sha256_file=sha256_file,
+            version=version,
+        )
+        ro_crate_path_str = str(crate_meta_p)
+        ro_crate_validated = roc_ok
+
+    summary: Dict[str, Any] = {
         "status": "EVIDENCE-PACK-EXPORTED",
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": schema_ver,
         "project_id": payload["project_id"],
         "allowed_claim_scope": scope,
         "claims_count": len(claims_out),
@@ -591,6 +1051,9 @@ def cmd_export_evidence_pack(
         "bundle_sha256": payload["bundle_sha256"],
         "output": str(out_p),
     }
+    if ro_crate_path_str is not None:
+        summary["ro_crate_metadata"] = ro_crate_path_str
+        summary["rocrate_adapter_validated"] = ro_crate_validated
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
 
@@ -620,12 +1083,48 @@ def cmd_verify_evidence_binding(
     bundle = json.loads(bundle_text)
 
     # Check 1: Cryptographic Provenance Integrity
-    if bundle.get("schema_version") != SCHEMA_VERSION:
-        defects.append({"rule": "INVALID_BUNDLE_SCHEMA", "detail": f"Expected {SCHEMA_VERSION}, got {bundle.get('schema_version')}"})
+    bundle_schema = bundle.get("schema_version")
+    if bundle_schema not in SUPPORTED_BUNDLE_SCHEMAS:
+        defects.append(
+            {
+                "rule": "INVALID_BUNDLE_SCHEMA",
+                "detail": f"Expected one of {SUPPORTED_BUNDLE_SCHEMAS}, got {bundle_schema}",
+            }
+        )
 
     expected_b_sha = str(bundle.get("bundle_sha256") or "").lower()
     if canonical_payload_sha256(bundle, "bundle_sha256") != expected_b_sha:
         defects.append({"rule": "BUNDLE_SHA256_MISMATCH", "detail": "evidence_bundle.json failed canonical SHA-256 verification"})
+
+    if bundle_schema == SCHEMA_VERSION_V1_1:
+        rv = bundle.get("recompute_verification")
+        if rv is not None and not isinstance(rv, dict):
+            defects.append({"rule": "INVALID_V1_1_RECOMPUTE_BLOCK", "detail": "recompute_verification must be an object"})
+        mr = bundle.get("multiverse_robustness")
+        if mr is not None:
+            if not isinstance(mr, dict):
+                defects.append({"rule": "INVALID_V1_1_MULTIVERSE_BLOCK", "detail": "multiverse_robustness must be an object"})
+            else:
+                sfr = mr.get("sign_flip_rate")
+                if sfr is not None and (not isinstance(sfr, (int, float)) or not (0.0 <= float(sfr) <= 1.0)):
+                    defects.append({"rule": "INVALID_V1_1_MULTIVERSE_BLOCK", "detail": f"sign_flip_rate must lie in [0, 1], got {sfr}"})
+        eta = bundle.get("external_timestamp_anchor")
+        if eta is not None and not isinstance(eta, dict):
+            defects.append({"rule": "INVALID_V1_1_ANCHOR_BLOCK", "detail": "external_timestamp_anchor must be an object"})
+
+    defect_tickets_text = ""
+    defect_tickets_arg = getattr(args, "defect_tickets", None)
+    if defect_tickets_arg:
+        dt_p = Path(defect_tickets_arg).resolve()
+        dt_obj, dt_defects, defect_tickets_text = validate_defect_tickets(dt_p)
+        defects.extend(dt_defects)
+        if dt_obj is not None and not any(
+            d["rule"] in {"INVALID_DEFECT_TICKET_JSON", "INVALID_DEFECT_TICKET_SCHEMA", "DEFECT_TICKET_SHA256_MISMATCH"}
+            for d in dt_defects
+        ):
+            db_p = root / "00_governance" / "research_world.sqlite"
+            if db_p.exists():
+                world_model.ingest_defect_tickets(db_p, dt_obj)
 
     ledger_p = Path(args.ledger).resolve() if args.ledger else (root / "00_governance" / "CLAIMS_LEDGER.tsv").resolve()
     if not ledger_p.exists():
@@ -834,6 +1333,8 @@ def cmd_verify_evidence_binding(
         privacy_targets.append(("manuscript_template.md", tmpl_text))
     if compiled_text:
         privacy_targets.append(("manuscript_compiled.md", compiled_text))
+    if defect_tickets_text:
+        privacy_targets.append(("defect_tickets.json", defect_tickets_text))
     for label, content in privacy_targets:
         hits = scan_privacy_lines(content.splitlines(), label, None)
         for h in hits:

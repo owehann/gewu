@@ -201,7 +201,88 @@ CREATE TABLE IF NOT EXISTS exploratory_trials (
     restore_mode TEXT NOT NULL,
     reason TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS defect_tickets (
+    ticket_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    source_pillar TEXT NOT NULL CHECK (source_pillar IN ('gewu', 'danqing', 'wenshu', 'steward')),
+    target_pillar TEXT NOT NULL CHECK (target_pillar IN ('gewu', 'danqing', 'wenshu', 'research_world')),
+    severity TEXT NOT NULL CHECK (severity IN ('CRITICAL', 'HIGH', 'WARNING')),
+    category TEXT NOT NULL CHECK (category IN (
+        'EXECUTION_DRIFT',
+        'IMAGE_DUPLICATION',
+        'SOURCE_DATA_MISMATCH',
+        'CITATION_ENTAILMENT',
+        'EQUATOR_OMISSION',
+        'STEALTH_FILLER',
+        'OVERCLAIM',
+        'RETRACTION_ALERT'
+    )),
+    claim_id TEXT,
+    evidence_path TEXT NOT NULL,
+    blocking INTEGER NOT NULL CHECK (blocking IN (0, 1)),
+    status TEXT NOT NULL CHECK (status IN ('OPEN', 'MITIGATED', 'CLOSED_VERIFIED', 'WONTFIX_DISCLOSED')),
+    created_at_utc TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    ticket_bundle_sha256 TEXT NOT NULL DEFAULT '',
+    ingested_at TEXT NOT NULL
+);
 """
+
+
+def ingest_defect_tickets(db_path: Path, ticket_bundle: Dict[str, Any]) -> int:
+    """Persist validated suite.defect_ticket.v1.1 records into SQLite World Model."""
+    tickets = list(ticket_bundle.get("tickets") or [])
+    project_id = str(ticket_bundle.get("project_id") or "")
+    bundle_sha = str(ticket_bundle.get("ticket_bundle_sha256") or "").lower()
+    now = _utc_now_iso()
+    conn = _connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        for t in tickets:
+            conn.execute(
+                """
+                INSERT INTO defect_tickets (
+                    ticket_id, project_id, source_pillar, target_pillar, severity,
+                    category, claim_id, evidence_path, blocking, status,
+                    created_at_utc, detail, ticket_bundle_sha256, ingested_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(ticket_id) DO UPDATE SET
+                    project_id=excluded.project_id,
+                    source_pillar=excluded.source_pillar,
+                    target_pillar=excluded.target_pillar,
+                    severity=excluded.severity,
+                    category=excluded.category,
+                    claim_id=excluded.claim_id,
+                    evidence_path=excluded.evidence_path,
+                    blocking=excluded.blocking,
+                    status=excluded.status,
+                    created_at_utc=excluded.created_at_utc,
+                    detail=excluded.detail,
+                    ticket_bundle_sha256=excluded.ticket_bundle_sha256,
+                    ingested_at=excluded.ingested_at
+                """,
+                (
+                    str(t["ticket_id"]),
+                    project_id,
+                    str(t["source_pillar"]),
+                    str(t["target_pillar"]),
+                    str(t["severity"]),
+                    str(t["category"]),
+                    t.get("claim_id"),
+                    str(t["evidence_path"]),
+                    1 if bool(t["blocking"]) else 0,
+                    str(t["status"]),
+                    str(t["created_at_utc"]),
+                    str(t.get("detail") or ""),
+                    bundle_sha,
+                    now,
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return len(tickets)
 
 
 # ---------------------------------------------------------------------------

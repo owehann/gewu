@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-r_forensics.py — Dual-Engine R AST & Balanced Call-Tree Forensic Scanner
-for Gewu (格物) Empirical Research OS (100% Python 3.9+ stdlib).
+r_forensics.py — Multi-Engine R AST & Balanced Call-Tree Forensic Scanner
+for Gewu (格物) Empirical Research OS (100% Python 3.9+ stdlib core).
 
 Engines:
   1. Primary (`rscript`): native R parser via `Rscript --vanilla` + `getParseData(parse(..., keep.source=TRUE))`
-  2. Fallback (`fallback`): pure-Python character-level balanced R lexer & call-tree parser
+  2. Optional Adapter (`tree-sitter`): `tree_sitter` + `tree_sitter_r` CST-to-RToken adapter
+  3. Fallback (`fallback`): pure-Python character-level balanced R lexer & call-tree parser
 
-Both engines feed one shared IR and deterministic rule engine so regex line-wrapping
+All engines feed one shared IR and deterministic rule engine so regex line-wrapping
 tricks (`%>%`, `|>`, multi-line formulas, nested calls) cannot bypass audits.
 """
 # UNIT_OF_INFERENCE: r_ast_forensic_record
@@ -20,6 +21,15 @@ import re
 import shutil
 import subprocess
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+try:
+    import tree_sitter as _ts  # type: ignore
+    import tree_sitter_r as _ts_r  # type: ignore
+    _HAS_TREE_SITTER_R = True
+except ImportError:
+    _ts = None
+    _ts_r = None
+    _HAS_TREE_SITTER_R = False
 
 _TMP_PREFIX = "/" + "tmp/"
 _BENIGN_EXCLUSION_TOKENS = {"", "na", "nan", "null", "fail", "failed", "unknown", "unassigned", "doublet", "low_quality", "empty"}
@@ -415,7 +425,11 @@ def _tokenize_fallback(text: str) -> Tuple[List[RToken], Optional[str]]:
         i += 1
         tokens.append(RToken(start_l, start_c, single_map.get(ch, "OP"), ch))
 
-    # Post-pass: mark IDENT followed by LPAREN as FUNC_CALL + verify balanced delimiters
+    return _finalize_tokens(tokens)
+
+
+def _finalize_tokens(tokens: List[RToken]) -> Tuple[List[RToken], Optional[str]]:
+    """Promote IDENT followed by LPAREN to FUNC_CALL and verify balanced delimiters."""
     depth_paren = 0
     depth_brace = 0
     depth_bracket = 0
@@ -442,17 +456,117 @@ def _tokenize_fallback(text: str) -> Tuple[List[RToken], Optional[str]]:
     return tokens, None
 
 
+# ---------------------------------------------------------------------------
+# Engine 3: Optional tree-sitter-r CST Adapter
+# ---------------------------------------------------------------------------
+_TS_SINGLE_KIND_MAP = {
+    "(": "LPAREN",
+    ")": "RPAREN",
+    "{": "LBRACE",
+    "}": "RBRACE",
+    "[": "LBRACKET",
+    "]": "RBRACKET",
+    ",": "COMMA",
+    ";": "SEMI",
+}
+
+
+def _tokenize_treesitter(text: str) -> Tuple[List[RToken], Optional[str]]:
+    if not _HAS_TREE_SITTER_R or _ts is None or _ts_r is None:
+        raise RuntimeError("tree-sitter-r adapter is not installed")
+    lang_obj = _ts_r.language()
+    lang_cls = getattr(_ts, "Language", None)
+    if isinstance(lang_cls, type) and isinstance(lang_obj, lang_cls):
+        lang = lang_obj
+    else:
+        lang = _ts.Language(lang_obj)
+    try:
+        parser = _ts.Parser(lang)
+    except TypeError:
+        parser = _ts.Parser()
+        parser.set_language(lang)
+
+    source_bytes = text.encode("utf-8")
+    tree = parser.parse(source_bytes)
+    root = tree.root_node
+
+    tokens: List[RToken] = []
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type in {"ERROR", "MISSING"} or getattr(node, "is_missing", False):
+            return [], f"R syntax error near line {node.start_point[0] + 1}"
+        if node.type in {"string", "comment"} or node.child_count == 0:
+            raw = source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+            if not raw.strip():
+                continue
+            line = node.start_point[0] + 1
+            col = node.start_point[1] + 1
+            ntype = node.type
+            if ntype == "comment":
+                tokens.append(RToken(line, col, "COMMENT", raw))
+            elif ntype == "string":
+                tokens.append(RToken(line, col, "STRING", raw))
+            elif ntype in {"float", "integer"}:
+                tokens.append(RToken(line, col, "NUMBER", raw))
+            elif ntype in {"identifier", "true", "false", "na", "null", "inf", "nan"}:
+                tokens.append(RToken(line, col, "IDENT", raw))
+            elif raw == "[[":
+                tokens.append(RToken(line, col, "LBRACKET", "["))
+                tokens.append(RToken(line, col + 1, "LBRACKET", "["))
+            elif raw == "]]":
+                tokens.append(RToken(line, col, "RBRACKET", "]"))
+                tokens.append(RToken(line, col + 1, "RBRACKET", "]"))
+            elif raw in _TS_SINGLE_KIND_MAP:
+                tokens.append(RToken(line, col, _TS_SINGLE_KIND_MAP[raw], raw))
+            elif raw in {"::", ":::"}:
+                tokens.append(RToken(line, col, "NS_GET", raw))
+            elif raw in {"|>", "%>%"}:
+                tokens.append(RToken(line, col, "PIPE", raw))
+            elif raw in _R_KEYWORDS:
+                tokens.append(RToken(line, col, "KEYWORD", raw))
+            else:
+                tokens.append(RToken(line, col, "OP", raw))
+        else:
+            children = list(node.children)
+            for child in reversed(children):
+                stack.append(child)
+
+    if getattr(root, "has_error", False):
+        return [], "R syntax error detected by tree-sitter-r"
+    return _finalize_tokens(tokens)
+
+
 def parse_r_tokens(path: Path, text: str, r_parser: str = "auto") -> Tuple[List[RToken], str, Optional[str]]:
     if r_parser == "rscript":
-        toks, err = _tokenize_rscript(path)
-        return toks, "rscript", err
+        if shutil.which("Rscript"):
+            toks, err = _tokenize_rscript(path)
+            return toks, "rscript", err
+        toks, err = _tokenize_fallback(text)
+        return toks, "fallback", err
+    if r_parser == "tree-sitter":
+        if _HAS_TREE_SITTER_R:
+            try:
+                toks, err = _tokenize_treesitter(text)
+                return toks, "tree-sitter", err
+            except Exception:
+                pass
+        toks, err = _tokenize_fallback(text)
+        return toks, "fallback", err
     if r_parser == "fallback":
         toks, err = _tokenize_fallback(text)
         return toks, "fallback", err
+    # auto priority: rscript -> tree-sitter -> fallback
     if shutil.which("Rscript"):
         try:
             toks, err = _tokenize_rscript(path)
             return toks, "rscript", err
+        except Exception:
+            pass
+    if _HAS_TREE_SITTER_R:
+        try:
+            toks, err = _tokenize_treesitter(text)
+            return toks, "tree-sitter", err
         except Exception:
             pass
     toks, err = _tokenize_fallback(text)
