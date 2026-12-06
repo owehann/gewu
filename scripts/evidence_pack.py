@@ -229,6 +229,66 @@ def _extract_superseded_ids(items: Any) -> Tuple[List[str], List[Dict[str, Any]]
     return ids, defects
 
 
+def _validate_domain_knowledge_context(obj: Any) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+    defects: List[Dict[str, Any]] = []
+    if not isinstance(obj, dict):
+        defects.append(
+            {
+                "rule": "INVALID_DOMAIN_KNOWLEDGE_CONTEXT",
+                "severity": "HIGH",
+                "detail": "domain_knowledge_context must be a JSON object",
+            }
+        )
+        return None, defects
+
+    required_lists = (
+        "domains_covered",
+        "open_problems",
+        "prior_insights",
+        "falsified_priors",
+        "verified_dois",
+    )
+    for key in required_lists:
+        if key not in obj or not isinstance(obj.get(key), list):
+            defects.append(
+                {
+                    "rule": "INVALID_DOMAIN_KNOWLEDGE_CONTEXT",
+                    "severity": "HIGH",
+                    "detail": f"domain_knowledge_context missing required list '{key}'",
+                }
+            )
+    kb_sha = str(obj.get("kb_sha256") or "").strip().lower()
+    if not kb_sha or not re.fullmatch(r"[0-9a-f]{64}", kb_sha):
+        defects.append(
+            {
+                "rule": "INVALID_DOMAIN_KNOWLEDGE_CONTEXT",
+                "severity": "HIGH",
+                "detail": "domain_knowledge_context missing valid 64-hex kb_sha256",
+            }
+        )
+    elif canonical_payload_sha256(obj, "kb_sha256") != kb_sha:
+        defects.append(
+            {
+                "rule": "DOMAIN_KB_CONTEXT_SHA256_MISMATCH",
+                "severity": "HIGH",
+                "detail": "domain_knowledge_context failed canonical kb_sha256 verification",
+            }
+        )
+
+    serialized_lines = json.dumps(obj, indent=2, ensure_ascii=False).splitlines()
+    for jh in scan_public_jargon_lines(serialized_lines, "domain_knowledge_context"):
+        defects.append(
+            {
+                "rule": "PUBLIC_INTERNAL_JARGON_LEAK",
+                "severity": "HIGH",
+                "file": "domain_knowledge_context",
+                "line": jh["line"],
+                "detail": f"Internal audit token '{jh['match']}' ({jh['token_tag']}) leaked into domain_knowledge_context",
+            }
+        )
+    return dict(obj), defects
+
+
 def _utc_now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -1088,8 +1148,21 @@ def cmd_export_evidence_pack(
     anchor_arg = getattr(args, "timestamp_anchor", None)
     curated_mod_arg = getattr(args, "curated_modules_json", None)
     superseded_arg = getattr(args, "superseded_identifiers_json", None)
-    has_v1_1 = bool(recompute_arg or anchor_arg or curated_mod_arg or superseded_arg)
+    domain_kb_arg = getattr(args, "domain_kb_json", None)
+    has_v1_1 = bool(recompute_arg or anchor_arg or curated_mod_arg or superseded_arg or domain_kb_arg)
     schema_ver = SCHEMA_VERSION_V1_1 if has_v1_1 else SCHEMA_VERSION
+
+    domain_kb_block: Optional[Dict[str, Any]] = None
+    if domain_kb_arg:
+        dk_p = Path(domain_kb_arg).resolve()
+        if not dk_p.exists():
+            _write_json_out({"status": "EXPORT-FAILED", "error": f"domain_knowledge_context missing: {domain_kb_arg}"}, None)
+            return 1
+        dk_raw = json.loads(dk_p.read_text(encoding="utf-8"))
+        domain_kb_block, dk_defects = _validate_domain_knowledge_context(dk_raw)
+        if dk_defects:
+            _write_json_out({"status": "EXPORT-FAILED", "error": dk_defects[0]["detail"], "defects": dk_defects}, None)
+            return 1
 
     curated_modules_block: Optional[List[Dict[str, Any]]] = None
     if curated_mod_arg:
@@ -1171,6 +1244,8 @@ def cmd_export_evidence_pack(
             payload["curated_modules_provenance"] = curated_modules_block
         if superseded_block is not None:
             payload["superseded_identifiers"] = superseded_block
+        if domain_kb_block is not None:
+            payload["domain_knowledge_context"] = domain_kb_block
 
     payload["bundle_sha256"] = canonical_payload_sha256(payload, "bundle_sha256")
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -1210,6 +1285,8 @@ def cmd_export_evidence_pack(
     if ro_crate_path_str is not None:
         summary["ro_crate_metadata"] = ro_crate_path_str
         summary["rocrate_adapter_validated"] = ro_crate_validated
+    if domain_kb_block is not None:
+        summary["domain_knowledge_domains_count"] = len(domain_kb_block.get("domains_covered") or [])
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
 
@@ -1277,6 +1354,21 @@ def cmd_verify_evidence_binding(
     if bundle.get("superseded_identifiers") is not None:
         superseded_ids, sup_defects = _extract_superseded_ids(bundle.get("superseded_identifiers"))
         defects.extend(sup_defects)
+
+    domain_kb = bundle.get("domain_knowledge_context")
+    if domain_kb is not None:
+        _, dk_defects = _validate_domain_knowledge_context(domain_kb)
+        defects.extend(dk_defects)
+        dk_lines = json.dumps(domain_kb, indent=2, ensure_ascii=False).splitlines()
+        for ph in scan_privacy_lines(dk_lines, "bundle.domain_knowledge_context", None):
+            defects.append(
+                {
+                    "rule": "PRIVACY_LEAK_IN_DOMAIN_KB_CONTEXT",
+                    "file": "bundle.domain_knowledge_context",
+                    "line": ph["line"],
+                    "detail": f"{ph['rule']}: {ph['match']}",
+                }
+            )
 
     defect_tickets_text = ""
     defect_tickets_arg = getattr(args, "defect_tickets", None)

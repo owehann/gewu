@@ -22,12 +22,16 @@ Per `SUITE_INTEROP_CONTRACT_v1`, **`gewu` does NOT write manuscript prose or ren
      ```
 
 2. **Signed Evidence Pack Export (`export-evidence-pack`, `gewu.evidence_bundle.v1.0` / `v1.1` + `RO-Crate 1.1`)**:
-   - Recompute and verify `CLAIMS_LEDGER.tsv`, attach `design_constraints`, `negative_and_null_findings[]` (`mandatory_disclosure: true`), `danqing.fidelity_certificate.v1.0` receipts, optional `v1.1` blocks (`--recompute-report`, `--timestamp-anchor`, `--curated-modules-json` -> `curated_modules_provenance[]`, `--superseded-identifiers-json` -> `superseded_identifiers[]`), Contract E `--defect-tickets`, and `--ro-crate-out` (`RO-Crate 1.1` / `W3C PROV-O`), signing canonical `bundle_sha256`. Confirm post-run `Tool_Status` reference re-sync and single-release table homogeneity prior to export:
+   - Recompute and verify `CLAIMS_LEDGER.tsv`, attach `design_constraints`, `negative_and_null_findings[]` (`mandatory_disclosure: true`), `danqing.fidelity_certificate.v1.0` receipts, optional `v1.1` blocks (`--recompute-report`, `--timestamp-anchor`, `--curated-modules-json` -> `curated_modules_provenance[]`, `--superseded-identifiers-json` -> `superseded_identifiers[]`, `--domain-kb-json` -> `domain_knowledge_context`), Contract E `--defect-tickets`, and `--ro-crate-out` (`RO-Crate 1.1` / `W3C PROV-O`), signing canonical `bundle_sha256`. Confirm post-run `Tool_Status` reference re-sync and single-release table homogeneity prior to export:
      ```bash
+     python3 scripts/domain_kb.py export-context \
+       --db 00_governance/research_world.sqlite \
+       --output 00_governance/domain_knowledge_context.json
      python3 scripts/gewu_cli.py export-evidence-pack \
        --project-dir /path/to/project \
        --allowed-claim-scope ASSOCIATIVE \
        --strict-frozen \
+       --domain-kb-json 00_governance/domain_knowledge_context.json \
        --curated-modules-json 00_governance/curated_modules.json \
        --superseded-identifiers-json 00_governance/superseded_ids.json \
        --recompute-report results/recompute.json \

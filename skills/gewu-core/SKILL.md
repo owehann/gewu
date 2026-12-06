@@ -9,8 +9,8 @@ description: Master constitutional empirical verification OS (L0-L3 + Evidence P
 
 ## Lifecycle Architecture (`L0–L3` + Evidence Pack Handoff)
 
-1. **`L0` Grounded Literature & Memory (`gewu-ideate`, `gewu-evidence`)**:
-   - Read-only local Zotero SQLite retrieval and online 3-source DOI cascade (`Crossref / OpenAlex -> NCBI PubMed -> DOI Handle` via `cite-check --dois-file`), plus persistent dead-end memory (`00_governance/RESEARCH_WIKI.md`).
+1. **`L0–L0.5` Grounded Literature, Knowledge Condensation & Memory (`gewu-ideate`, `gewu-evidence`, `scripts/domain_kb.py`)**:
+   - Read-only local Zotero SQLite retrieval and online 3-source DOI cascade (`Crossref / OpenAlex -> NCBI PubMed -> DOI Handle` via `cite-check --dois-file`), single-context `L0.5` problem-insight condensation (`CONDENSED_DOMAIN_KB.json` + optional read-only `GEWU_INSIGHTPRO_DB` adapter via `scripts/domain_kb.py`), and persistent falsification/dead-end write-back (`00_governance/RESEARCH_WIKI.md`).
 2. **`L1` Hypothesis Tournament & Day-0 Physics Gate (`gewu-ideate`)**:
    - Compete 3–5 hypotheses (`HYPOTHESIS_TOURNAMENT.tsv`), inspect raw experimental manifests (`DAY0_CONTRACT.md`), and lock `UNIT_OF_INFERENCE` + irreversible choices (`DECISIONS.md`) before writing analytical pipelines.
 3. **`L2` Dual-Track Execution & Blind Arena (`gewu-experiment`, `gewu-blind-arena`)**:

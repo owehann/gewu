@@ -13,6 +13,7 @@ import hmac
 import json
 import math
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -92,6 +93,43 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
+
+
+def tokenize_fts(text: str) -> List[str]:
+    """Tokenize ASCII words/numbers and Chinese character bigrams for SQLite FTS5."""
+    parts = re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", str(text or "").lower())
+    out: List[str] = []
+    seen = set()
+    for p in parts:
+        if re.search(r"[\u4e00-\u9fff]", p):
+            grams = [p] if len(p) == 1 else [p[i : i + 2] for i in range(len(p) - 1)]
+        else:
+            grams = [p]
+        for g in grams:
+            if g not in seen:
+                seen.add(g)
+                out.append(g)
+    return out
+
+
+def refresh_domain_kb_fts(
+    conn: sqlite3.Connection, entry_id: str, entry_kind: str, domain: str, content: str
+) -> None:
+    """Refresh one row in domain_kb_fts when domain_problems/domain_insights changes."""
+    has_fts = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='domain_kb_fts'"
+    ).fetchone()
+    if has_fts is None:
+        return
+    conn.execute(
+        "DELETE FROM domain_kb_fts WHERE entry_id = ? AND entry_kind = ?",
+        (entry_id, entry_kind),
+    )
+    toks = tokenize_fts(" ".join([entry_id, domain, content]))
+    conn.execute(
+        "INSERT INTO domain_kb_fts (entry_id, entry_kind, domain, content) VALUES (?, ?, ?, ?)",
+        (entry_id, entry_kind, domain, " ".join(toks)),
+    )
 
 
 SCHEMA_SQL = """
@@ -226,6 +264,60 @@ CREATE TABLE IF NOT EXISTS defect_tickets (
     detail TEXT NOT NULL DEFAULT '',
     ticket_bundle_sha256 TEXT NOT NULL DEFAULT '',
     ingested_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS domain_problems (
+    problem_id TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    statement TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT '',
+    source_origin TEXT NOT NULL CHECK (source_origin IN (
+        'biomedical_curated', 'zotero_local', 'literature_api', 'insightpro_external'
+    )),
+    external_ref_id TEXT NOT NULL DEFAULT '',
+    source_dois_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'PARTIALLY_ADDRESSED', 'RESOLVED', 'SUPERSEDED')),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS domain_insights (
+    insight_id TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    problem_id TEXT,
+    claim_text TEXT NOT NULL,
+    mechanism TEXT NOT NULL DEFAULT '',
+    applicability_boundary TEXT NOT NULL,
+    evidence_tier TEXT NOT NULL CHECK (evidence_tier IN (
+        'DESCRIPTIVE_OBSERVATIONAL',
+        'ASSOCIATIVE_COHORT',
+        'PREDICTIVE_VALIDATED',
+        'CAUSAL_PERTURBED',
+        'CLINICAL_PROSPECTIVE',
+        'UNVERIFIED_EXTERNAL_PRIOR'
+    )),
+    confounder_risks TEXT NOT NULL DEFAULT '',
+    source_dois_json TEXT NOT NULL DEFAULT '[]',
+    cite_check_verified INTEGER NOT NULL DEFAULT 0 CHECK (cite_check_verified IN (0, 1)),
+    source_origin TEXT NOT NULL CHECK (source_origin IN (
+        'biomedical_curated', 'zotero_local', 'literature_api', 'insightpro_external'
+    )),
+    external_ref_id TEXT NOT NULL DEFAULT '',
+    local_replication_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (local_replication_status IN (
+        'PENDING', 'REPLICATED', 'PARTIAL', 'FALSIFIED', 'NOT_EVALUABLE'
+    )),
+    linked_blind_id TEXT NOT NULL DEFAULT '',
+    linked_claim_id TEXT NOT NULL DEFAULT '',
+    replication_notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (problem_id) REFERENCES domain_problems(problem_id)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS domain_kb_fts USING fts5(
+    entry_id UNINDEXED,
+    entry_kind UNINDEXED,
+    domain,
+    content
 );
 """
 
@@ -751,6 +843,65 @@ def cmd_blind_unseal(args: argparse.Namespace) -> int:
                 """,
                 (now, unseal_entry["entry_sha256"], active_arena_id),
             )
+
+        kb_updated_count = 0
+        has_kb_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='domain_insights'"
+        ).fetchone()
+        if has_kb_tbl is not None:
+            for ur in unsealed_rows:
+                v_up = str(ur["final_verdict"]).upper()
+                if "FAIL" in v_up or "REJECT" in v_up:
+                    rep_status = "FALSIFIED"
+                elif "PASS" in v_up or "SURVIV" in v_up or "REPLICAT" in v_up:
+                    rep_status = "REPLICATED"
+                else:
+                    continue
+                fail_detail = str(ur.get("fail_reasons") or "").strip()
+                notes_txt = f"arena:{active_arena_id} verdict={ur['final_verdict']}"
+                if fail_detail:
+                    notes_txt = f"{notes_txt} ({fail_detail})"
+                matched_ins = conn.execute(
+                    """
+                    SELECT insight_id, domain, claim_text, mechanism, applicability_boundary, confounder_risks
+                    FROM domain_insights
+                    WHERE linked_blind_id = ? OR (linked_blind_id = '' AND external_ref_id = ?)
+                    """,
+                    (str(ur["blind_id"]), str(ur["real_name"])),
+                ).fetchall()
+                cur = conn.execute(
+                    """
+                    UPDATE domain_insights
+                    SET local_replication_status = ?, replication_notes = ?, updated_at = ?
+                    WHERE linked_blind_id = ? OR (linked_blind_id = '' AND external_ref_id = ?)
+                    """,
+                    (
+                        rep_status,
+                        notes_txt,
+                        now,
+                        str(ur["blind_id"]),
+                        str(ur["real_name"]),
+                    ),
+                )
+                for ins_row in matched_ins:
+                    refresh_domain_kb_fts(
+                        conn,
+                        str(ins_row["insight_id"]),
+                        "insight",
+                        str(ins_row["domain"]),
+                        " ".join(
+                            [
+                                str(ins_row["claim_text"]),
+                                str(ins_row["mechanism"]),
+                                str(ins_row["applicability_boundary"]),
+                                str(ins_row["confounder_risks"]),
+                                rep_status,
+                                notes_txt,
+                            ]
+                        ),
+                    )
+                kb_updated_count += cur.rowcount
+
         conn.commit()
     finally:
         conn.close()
@@ -763,6 +914,7 @@ def cmd_blind_unseal(args: argparse.Namespace) -> int:
             "unsealed_count": len(unsealed_rows),
             "validation_locked_cohorts_count": len(locked_cohorts),
             "verdict_counts": verdict_counts,
+            "kb_insights_updated": kb_updated_count,
             "out_tsv": str(out_p),
             "arena_ledger": str(ledger_path),
             "entry_sha256": unseal_entry["entry_sha256"],

@@ -2761,6 +2761,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eep.add_argument("--timestamp-anchor", default=None)
     p_eep.add_argument("--curated-modules-json", default=None)
     p_eep.add_argument("--superseded-identifiers-json", default=None)
+    p_eep.add_argument("--domain-kb-json", default=None, help="Optional domain_knowledge_context JSON from domain_kb.py export-context")
     p_eep.add_argument("--no-auto-detect-nulls", action="store_true")
     p_eep.add_argument("--output", required=True)
 
