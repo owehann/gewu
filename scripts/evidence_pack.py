@@ -91,14 +91,142 @@ DEFAULT_OVERCLAIM_TERMS: Dict[str, List[str]] = {
 }
 
 _NEGATION_PREFIX_RE = re.compile(
-    r"(?:\b(?:not|non|no|cannot|can\s+not|without|never|neither|does\s+not|"
-    r"do\s+not|did\s+not|failed\s+to|unable\s+to|rather\s+than)\b[\s\-\w,;:()]{0,36}$|"
-    r"(?:未|并非|不能|无法|不可|绝不可|而非)[^\n。；;，,]{0,20}$)",
+    r"(?:\b(?:not|non|no|zero|cannot|can\s+not|without|never|neither|forbid(?:s|den)?|"
+    r"does\s+not|do\s+not|did\s+not|failed\s+to|unable\s+to|rather\s+than)\b[\s\-\w,;:()]{0,36}$|"
+    r"(?:未|并非|不能|无法|不可|绝不可|而非|严禁|禁止)[^\n。；;，,]{0,20}$)",
     re.IGNORECASE,
 )
 _CLAIM_TOKEN_RE = re.compile(r"\{\{CLAIM:([A-Za-z0-9_.-]+)(?::[^}]+)?\}\}")
 _REF_HEADING_RE = re.compile(r"(?im)^#{1,3}\s+(?:references|bibliography|参考文献)\b")
 _NULL_ALPHA_THRESHOLD = 0.05
+
+_CURATED_PROVENANCE_TYPES = {"custom_literature_curated", "platform_builtin"}
+_SUPERSEDED_CONTEXT_RE = re.compile(
+    r"(?:\b(?:superseded|replaced|deprecated|legacy|formerly|withdrawn|retired)\b[\s\-\w,;:()]{0,36}$)",
+    re.IGNORECASE,
+)
+
+PUBLIC_JARGON_RULES: List[Tuple[str, re.Pattern[str]]] = [
+    ("HONEST_PAREN", re.compile(r"\(Honest\)", re.IGNORECASE)),
+    ("HONEST_LIMITATIONS", re.compile(r"\bHonest\s+Limitations\b", re.IGNORECASE)),
+    ("SLIDE_FLOOR_HONESTY", re.compile(r"\bslide[- ]floor\s+honesty\b", re.IGNORECASE)),
+    ("KILL_SHOT", re.compile(r"\bKill[- ]?Shot\b", re.IGNORECASE)),
+    ("PROSECUTOR", re.compile(r"\bProsecutor\b", re.IGNORECASE)),
+    ("ANTI_LENIENCY", re.compile(r"\bAnti[- ]?Leniency\b", re.IGNORECASE)),
+    ("CLEAN7", re.compile(r"\bClean7\b", re.IGNORECASE)),
+    ("ADMISSIBLE", re.compile(r"\bAdmissible\b", re.IGNORECASE)),
+    ("TRACK_NUM", re.compile(r"\bTrack[1-7]\b", re.IGNORECASE)),
+]
+
+
+def scan_public_jargon_lines(lines: Sequence[str], rel_label: str) -> List[Dict[str, Any]]:
+    """Detect internal Gewu/prosecutor governance tokens in public-facing text."""
+    hits: List[Dict[str, Any]] = []
+    for line_no, line in enumerate(lines, start=1):
+        for tag, rx in PUBLIC_JARGON_RULES:
+            for m in rx.finditer(line):
+                hits.append(
+                    {
+                        "file": rel_label,
+                        "line": line_no,
+                        "rule": "PUBLIC_INTERNAL_JARGON_LEAK",
+                        "severity": "HIGH",
+                        "token_tag": tag,
+                        "match": m.group(0),
+                    }
+                )
+    return hits
+
+
+def _validate_curated_modules_provenance(items: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    defects: List[Dict[str, Any]] = []
+    cleaned: List[Dict[str, Any]] = []
+    if not isinstance(items, list):
+        defects.append(
+            {
+                "rule": "INVALID_CURATED_MODULE_PROVENANCE",
+                "severity": "HIGH",
+                "detail": "curated_modules_provenance must be a JSON array",
+            }
+        )
+        return cleaned, defects
+    for idx, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            defects.append(
+                {
+                    "rule": "INVALID_CURATED_MODULE_PROVENANCE",
+                    "severity": "HIGH",
+                    "detail": f"curated_modules_provenance[{idx}] must be an object",
+                }
+            )
+            continue
+        mname = str(item.get("module_name") or "").strip()
+        stype = str(item.get("source_type") or item.get("provenance_type") or "").strip()
+        absent = item.get("absent_genes") or []
+        reason = str(
+            item.get("omission_reason")
+            or item.get("absent_genes_reason")
+            or item.get("biological_omission_reason")
+            or ""
+        ).strip()
+        if not mname:
+            defects.append(
+                {
+                    "rule": "INVALID_CURATED_MODULE_PROVENANCE",
+                    "severity": "HIGH",
+                    "detail": f"curated_modules_provenance[{idx}] missing non-empty module_name",
+                }
+            )
+        if stype not in _CURATED_PROVENANCE_TYPES:
+            defects.append(
+                {
+                    "rule": "INVALID_CURATED_MODULE_PROVENANCE",
+                    "severity": "HIGH",
+                    "detail": f"curated_modules_provenance[{idx}] ('{mname or idx}') invalid source_type '{stype}' (expected one of {sorted(_CURATED_PROVENANCE_TYPES)})",
+                }
+            )
+        if isinstance(absent, list) and len(absent) > 0 and not reason:
+            defects.append(
+                {
+                    "rule": "INVALID_CURATED_MODULE_PROVENANCE",
+                    "severity": "HIGH",
+                    "detail": f"curated_modules_provenance[{idx}] ('{mname or idx}') lists absent_genes without omission_reason",
+                }
+            )
+        cleaned.append(dict(item))
+    return cleaned, defects
+
+
+def _extract_superseded_ids(items: Any) -> Tuple[List[str], List[Dict[str, Any]]]:
+    defects: List[Dict[str, Any]] = []
+    ids: List[str] = []
+    if not isinstance(items, list):
+        defects.append(
+            {
+                "rule": "INVALID_SUPERSEDED_IDENTIFIERS",
+                "severity": "HIGH",
+                "detail": "superseded_identifiers must be a JSON array",
+            }
+        )
+        return ids, defects
+    for idx, item in enumerate(items, start=1):
+        if isinstance(item, str):
+            val = item.strip()
+        elif isinstance(item, dict):
+            val = str(item.get("old_id") or item.get("identifier") or item.get("superseded_id") or "").strip()
+        else:
+            val = ""
+        if not val:
+            defects.append(
+                {
+                    "rule": "INVALID_SUPERSEDED_IDENTIFIERS",
+                    "severity": "HIGH",
+                    "detail": f"superseded_identifiers[{idx}] missing non-empty identifier",
+                }
+            )
+            continue
+        ids.append(val)
+    return ids, defects
 
 
 def _utc_now_iso() -> str:
@@ -954,11 +1082,35 @@ def cmd_export_evidence_pack(
         if defect_tickets_obj is not None and db_p.exists():
             world_model.ingest_defect_tickets(db_p, defect_tickets_obj)
 
-    # Contract G: Optional v1.1 recompute_verification, multiverse_robustness, external_timestamp_anchor
+    # Contract G: Optional v1.1 recompute_verification, multiverse_robustness, external_timestamp_anchor,
+    # curated_modules_provenance, and superseded_identifiers
     recompute_arg = getattr(args, "recompute_report", None)
     anchor_arg = getattr(args, "timestamp_anchor", None)
-    has_v1_1 = bool(recompute_arg or anchor_arg)
+    curated_mod_arg = getattr(args, "curated_modules_json", None)
+    superseded_arg = getattr(args, "superseded_identifiers_json", None)
+    has_v1_1 = bool(recompute_arg or anchor_arg or curated_mod_arg or superseded_arg)
     schema_ver = SCHEMA_VERSION_V1_1 if has_v1_1 else SCHEMA_VERSION
+
+    curated_modules_block: Optional[List[Dict[str, Any]]] = None
+    if curated_mod_arg:
+        cm_raw = json.loads(Path(curated_mod_arg).read_text(encoding="utf-8"))
+        if isinstance(cm_raw, dict) and isinstance(cm_raw.get("curated_modules_provenance"), list):
+            cm_raw = cm_raw["curated_modules_provenance"]
+        curated_modules_block, cm_defects = _validate_curated_modules_provenance(cm_raw)
+        if cm_defects:
+            _write_json_out({"status": "EXPORT-FAILED", "error": cm_defects[0]["detail"], "defects": cm_defects}, None)
+            return 1
+
+    superseded_block: Optional[List[Any]] = None
+    if superseded_arg:
+        sup_raw = json.loads(Path(superseded_arg).read_text(encoding="utf-8"))
+        if isinstance(sup_raw, dict) and isinstance(sup_raw.get("superseded_identifiers"), list):
+            sup_raw = sup_raw["superseded_identifiers"]
+        _, sup_defects = _extract_superseded_ids(sup_raw)
+        if sup_defects:
+            _write_json_out({"status": "EXPORT-FAILED", "error": sup_defects[0]["detail"], "defects": sup_defects}, None)
+            return 1
+        superseded_block = list(sup_raw)
 
     recompute_block: Optional[Dict[str, Any]] = None
     multiverse_block: Optional[Dict[str, Any]] = None
@@ -1015,6 +1167,10 @@ def cmd_export_evidence_pack(
             payload["multiverse_robustness"] = multiverse_block
         if anchor_block is not None:
             payload["external_timestamp_anchor"] = anchor_block
+        if curated_modules_block is not None:
+            payload["curated_modules_provenance"] = curated_modules_block
+        if superseded_block is not None:
+            payload["superseded_identifiers"] = superseded_block
 
     payload["bundle_sha256"] = canonical_payload_sha256(payload, "bundle_sha256")
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -1111,6 +1267,16 @@ def cmd_verify_evidence_binding(
         eta = bundle.get("external_timestamp_anchor")
         if eta is not None and not isinstance(eta, dict):
             defects.append({"rule": "INVALID_V1_1_ANCHOR_BLOCK", "detail": "external_timestamp_anchor must be an object"})
+
+    curated_mods = bundle.get("curated_modules_provenance")
+    if curated_mods is not None:
+        _, cm_defects = _validate_curated_modules_provenance(curated_mods)
+        defects.extend(cm_defects)
+
+    superseded_ids: List[str] = []
+    if bundle.get("superseded_identifiers") is not None:
+        superseded_ids, sup_defects = _extract_superseded_ids(bundle.get("superseded_identifiers"))
+        defects.extend(sup_defects)
 
     defect_tickets_text = ""
     defect_tickets_arg = getattr(args, "defect_tickets", None)
@@ -1346,6 +1512,95 @@ def cmd_verify_evidence_binding(
                     "detail": f"{h['rule']}: {h['match']}",
                 }
             )
+
+    # Check 5: Public Display Vocabulary Firewall & Superseded Identifier Guard
+    public_targets: List[Tuple[str, str]] = []
+    if manifest_text:
+        public_targets.append(("wenshu_manifest.json", manifest_text))
+    if tmpl_text:
+        public_targets.append(("manuscript_template.md", tmpl_text))
+    if compiled_text:
+        public_targets.append(("manuscript_compiled.md", compiled_text))
+    fig_assets = bundle.get("figure_assets") or []
+    if isinstance(fig_assets, list) and fig_assets:
+        public_targets.append(("bundle.figure_assets", json.dumps(fig_assets, ensure_ascii=False)))
+    if isinstance(curated_mods, list) and curated_mods:
+        pub_mod_lines = [
+            " ".join(
+                str(m.get(k) or "")
+                for k in ("module_name", "display_label", "omission_reason", "absent_genes_reason", "biological_omission_reason")
+                if isinstance(m, dict)
+            )
+            for m in curated_mods
+        ]
+        public_targets.append(("bundle.curated_modules_provenance", "\n".join(pub_mod_lines)))
+
+    for label, content in public_targets:
+        for jh in scan_public_jargon_lines(content.splitlines(), label):
+            defects.append(
+                {
+                    "rule": "PUBLIC_INTERNAL_JARGON_LEAK",
+                    "severity": "HIGH",
+                    "file": label,
+                    "line": jh["line"],
+                    "detail": f"Internal audit token '{jh['match']}' ({jh['token_tag']}) leaked into public artifact",
+                }
+            )
+        if superseded_ids:
+            for sid in superseded_ids:
+                srx = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(sid)}(?![A-Za-z0-9_])")
+                for m in srx.finditer(content):
+                    prefix = content[max(0, m.start() - 48) : m.start()]
+                    if _SUPERSEDED_CONTEXT_RE.search(prefix) or _NEGATION_PREFIX_RE.search(prefix):
+                        continue
+                    line_no = content[: m.start()].count("\n") + 1
+                    defects.append(
+                        {
+                            "rule": "SUPERSEDED_IDENTIFIER_LEAK",
+                            "severity": "HIGH",
+                            "file": label,
+                            "line": line_no,
+                            "detail": f"Superseded identifier '{sid}' referenced in active public artifact",
+                        }
+                    )
+
+    emit_tickets_arg = getattr(args, "emit_defect_tickets", None)
+    if emit_tickets_arg and defects:
+        et_p = Path(emit_tickets_arg).resolve()
+        tickets_out: List[Dict[str, Any]] = []
+        now_utc = _utc_now_iso()
+        for idx, d in enumerate(defects, start=1):
+            rule_nm = str(d.get("rule") or "")
+            if "OVERCLAIM" in rule_nm:
+                cat = "OVERCLAIM"
+            elif "CITATION" in rule_nm or "RETRACTION" in rule_nm:
+                cat = "CITATION_ENTAILMENT"
+            else:
+                cat = "SOURCE_DATA_MISMATCH"
+            tickets_out.append(
+                {
+                    "ticket_id": f"TKT-{idx:03d}",
+                    "source_pillar": "gewu",
+                    "target_pillar": "wenshu",
+                    "severity": str(d.get("severity") or "HIGH"),
+                    "category": cat,
+                    "claim_id": None,
+                    "evidence_path": str(d.get("file") or _rel_label(bundle_p, root)),
+                    "blocking": True,
+                    "status": "OPEN",
+                    "created_at_utc": now_utc,
+                    "detail": str(d.get("detail") or rule_nm),
+                }
+            )
+        ticket_bundle: Dict[str, Any] = {
+            "schema_version": DEFECT_TICKET_SCHEMA,
+            "created_at_utc": now_utc,
+            "project_id": str(bundle.get("project_id") or root.name),
+            "tickets": tickets_out,
+        }
+        ticket_bundle["ticket_bundle_sha256"] = canonical_payload_sha256(ticket_bundle, "ticket_bundle_sha256")
+        et_p.parent.mkdir(parents=True, exist_ok=True)
+        et_p.write_text(json.dumps(ticket_bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     passed = len(defects) == 0
     report = {

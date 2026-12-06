@@ -10,9 +10,12 @@ Never mix stabilized primary analysis with speculative tuning in the same direct
 ## Track A: Mainline Pipeline (`results/` & `results_shadow/`)
 1. **Three-Stage Construction**:
    - *Stage 1 (Plan)*: Specify inputs, outputs, statistical unit (`# UNIT_OF_INFERENCE:`), and failure conditions in `00_governance/WORK_PACKAGES.tsv`.
-   - *Stage 2 (Interface Contract)*: Lock column schemas, coordinate/normalization units, and `1 Primary + 1 Orthogonal` methodology.
-   - *Stage 3 (Implementation)*: Write self-contained scripts and verify via `audit-code --strict` + `audit-tables` (`STATIC-CLEAN`).
-2. **Cryptographic Foundation Freeze**:
+   - *Stage 2 (Interface Contract)*: Lock column schemas, dimensional/normalization units, and `1 Primary + 1 Orthogonal` methodology with **non-circular benchmark criteria** (never rank or select methods using metrics derived from the target composite score or post-hoc labels).
+   - *Stage 3 (Implementation)*: Write self-contained scripts and verify via `audit-code --strict --r-parser auto` + `audit-tables` (`STATIC-CLEAN`), plus clean-room `verify-recompute` (differential recomputation, MNAR attrition, and multiverse LOO robustness).
+2. **Multi-Phase R/Python/GPU Cache Idempotency & `Tool_Status` Re-Sync**:
+   - **Cross-Phase Cache Safety**: Never delete cross-phase shared intermediates (e.g., serialized CV fold indices, frozen model/embedding caches, harmonized manifests) inside per-stage epilogue cleanup routines; make every phase idempotent on re-entry.
+   - **Post-Run `Tool_Status` Re-Sync**: After batch execution, re-sync `Tool_Status` reference tables from actual on-disk artifacts so `EXECUTED` vs `NOT_RUN` / `NOT_EVALUABLE` accurately matches executed libraries, and enforce **single-release homogeneity** (one canonical output tree; archive or register retired IDs in `superseded_identifiers[]`).
+3. **Cryptographic Foundation Freeze**:
    ```bash
    python3 scripts/gewu_cli.py freeze \
      --mode create \
@@ -20,7 +23,7 @@ Never mix stabilized primary analysis with speculative tuning in the same direct
      --paths results/L1_foundation data/reference_manifest.tsv
    ```
    Verify integrity at the start of every session with `--mode verify`.
-3. **Shadow-Diff Change Control**:
+4. **Shadow-Diff Change Control**:
    - Re-run candidate foundation fixes into `results_shadow/`, never overwriting `results/`.
    - Run `shadow-diff` against the frozen table:
      - If `decision == "PROMOTE_SKIP_DOWNSTREAM"` (`max_rel_drift <= 0.05`, zero sign flips, complete key parity), promote with investigator sign-off without cascading reruns.

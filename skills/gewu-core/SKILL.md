@@ -10,16 +10,16 @@ description: Master constitutional empirical verification OS (L0-L3 + Evidence P
 ## Lifecycle Architecture (`L0–L3` + Evidence Pack Handoff)
 
 1. **`L0` Grounded Literature & Memory (`gewu-ideate`, `gewu-evidence`)**:
-   - Read-only local Zotero SQLite retrieval and online Crossref/EuropePMC DOI retraction screening (`cite-check`), plus persistent dead-end memory (`00_governance/RESEARCH_WIKI.md`).
+   - Read-only local Zotero SQLite retrieval and online 3-source DOI cascade (`Crossref / OpenAlex -> NCBI PubMed -> DOI Handle` via `cite-check --dois-file`), plus persistent dead-end memory (`00_governance/RESEARCH_WIKI.md`).
 2. **`L1` Hypothesis Tournament & Day-0 Physics Gate (`gewu-ideate`)**:
    - Compete 3–5 hypotheses (`HYPOTHESIS_TOURNAMENT.tsv`), inspect raw experimental manifests (`DAY0_CONTRACT.md`), and lock `UNIT_OF_INFERENCE` + irreversible choices (`DECISIONS.md`) before writing analytical pipelines.
 3. **`L2` Dual-Track Execution & Blind Arena (`gewu-experiment`, `gewu-blind-arena`)**:
-   - **Track A (Mainline)**: Staged engineering (`Plan → Contract → Code`), SHA-256 foundation freeze (`freeze`), and shadow evaluation (`shadow-diff` `< 5%` drift gate).
+   - **Track A (Mainline)**: Staged engineering (`Plan → Contract → Code`), SHA-256 foundation freeze (`freeze`), multi-phase R/Python/GPU cache idempotency (preserve cross-phase CV fold indices across epilogue cleanups), non-circular benchmark criteria, and `shadow-diff` (`< 5%` drift gate).
    - **Track B (`exploratory/`)**: Fixed-budget scalar optimization (`sandbox-step`) with byte-exact auto-rollback and SQLite `blind-seal` -> 5 Kill-Shot Gates -> `blind-unseal`.
 4. **`L3` Adversarial Tribunal (`gewu-tribunal`)**:
-   - Strict separation of powers (`author != reviewer`). Every pipeline and verdict passes 10-rule AST/table forensics (`audit-code --strict`, `audit-tables`) and disk-grounded verification (`audit-verdict`).
+   - Strict separation of powers (`author != reviewer`). Every pipeline and output passes Python + R AST/table forensics (`audit-code --strict --r-parser auto|rscript|tree-sitter|fallback`, `audit-tables` empirical gates), clean-room differential recomputation (`verify-recompute`), post-run `Tool_Status` reference re-sync, and disk-grounded `audit-verdict`.
 5. **Signed Evidence Handoff (`gewu-evidence`)**:
-   - Exports signed `evidence_bundle.json` + verified `CLAIMS_LEDGER.tsv` + `CITATIONS_VERIFIED.bib` + `FROZEN_MANIFEST.tsv` via `export-evidence-pack` for downstream **丹青 (`danqing`)** (figures/tables) and **文枢 (`wenshu`)** (story drafting & `.docx`), and audits downstream deliverables via `verify-evidence-binding` + `audit-privacy`. Never drafts manuscript prose or renders figures inside `gewu`.
+   - Exports signed `evidence_bundle.json` (`v1.0` / `v1.1`, `RO-Crate 1.1`, `curated_modules_provenance[]`, `superseded_identifiers[]`, Contract E `--defect-tickets`) + `CLAIMS_LEDGER.tsv` + `CITATIONS_VERIFIED.bib` + `FROZEN_MANIFEST.tsv` for downstream **丹青 (`danqing`)** and **文枢 (`wenshu`)**. Enforces single-release homogeneity and audits deliverables via `verify-evidence-binding` (incl. `--emit-defect-tickets` & Public Display Vocabulary Firewall) + `audit-privacy` (`--check-public-jargon`). Never drafts prose or renders figures inside `gewu`.
 
 ## Kernel CLI Quick Reference (`scripts/gewu_cli.py`)
 
@@ -31,16 +31,17 @@ description: Master constitutional empirical verification OS (L0-L3 + Evidence P
 | `freeze` | `L1` | Create or verify SHA-256 + byte-size manifest (`FROZEN_MANIFEST.tsv`) |
 | `shadow-diff` | `L1–L2` | Compare `results/` vs `results_shadow/` for drift and sign stability |
 | `sandbox-step` | `L2` | Run bounded exploratory iteration with auto-revert & Wiki logging |
-| `audit-code` | `L3` | Dual-language Python + R AST forensic scan (`--r-parser auto\|rscript\|fallback`, `--design-audit`) |
-| `audit-tables` | `L3` | Scan CSV/TSV outputs for constant metrics, `NaN/Inf`, and scale collapses |
+| `audit-code` | `L3` | Dual-language Python + R AST forensic scan (`--r-parser auto\|rscript\|tree-sitter\|fallback`, `--design-audit`) |
+| `audit-tables` | `L3` | Scan CSV/TSV outputs for `NaN/Inf`, constant metrics, empty-stratum `p=1.0`, prior collapse & floor/ceiling defects |
 | `audit-verdict` | `L3` | Verify markdown review citations, disk grounding, `author != reviewer`, non-bare verdicts |
 | `audit-transcript` | `L3` | Audit execution JSONL transcripts (`antigravity` / `generic-jsonl`) |
 | `audit-endpoint-drift` | `L3` | Flag unregistered post-hoc endpoints between `DAY0_CONTRACT.md` & `CLAIMS_LEDGER.tsv` |
+| `verify-recompute` | `L3` | Clean-room differential recomputation, MNAR attrition audit & multiverse LOO robustness |
 | `run-calibration` | `L3` | Lock/verify external held-out vault (`CALIBRATION-VERIFIED`) vs in-repo smoke (`SMOKE-TEST-CLEAN`) |
-| `cite-check` | `L0` | Read-only local Zotero SQLite search + Crossref/EuropePMC retraction check |
-| `export-evidence-pack` | `Evidence` | Export SHA-256 signed `evidence_bundle.json` (`gewu.evidence_bundle.v1.0`) |
-| `verify-evidence-binding` | `Evidence` | Surgical gate: provenance SHA-256, scope lock, null non-omission, privacy |
-| `audit-privacy` | `Release` | Scan for local home paths, private IPs, secrets/tokens, and personal emails |
+| `cite-check` | `L0` | Read-only Zotero SQLite search + batch/3-source DOI cascade (`--dois-file`) retraction check |
+| `export-evidence-pack` | `Evidence` | Export signed `evidence_bundle.json` (`v1.0`/`v1.1`, `RO-Crate 1.1`, `curated_modules_provenance[]`, `superseded_identifiers[]`, `--defect-tickets`) |
+| `verify-evidence-binding` | `Evidence` | Surgical gate: SHA-256 provenance, scope lock, null non-omission, public jargon firewall, `--emit-defect-tickets`, privacy |
+| `audit-privacy` | `Release` | Scan for local home paths, private IPs, tokens, personal emails (`--check-public-jargon` optional) |
 | `world-init` / `world-register-cohort` | `L0–L1` | Initialize `research_world.sqlite` and lock cohorts |
 | `blind-seal` / `blind-unseal` | `L2` | Cryptographically blind prior vs candidate signatures prior to falsification |
 | `design-power` / `lock-assay` | `L2–L3` | Compute prospective sample sizes and SHA-256 pre-assay model locks |

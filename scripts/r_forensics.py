@@ -144,6 +144,115 @@ _CELL_CONSTRUCT_TOKENS = {
     "Idents",
 }
 _SUBJECT_UNIT_RE = re.compile(r"(?:subject|patient|mouse|mice|donor|animal|sample|slice|cohort|individual|human)", re.IGNORECASE)
+_BT_LUMA_WEIGHT_SETS: Tuple[Tuple[float, float, float], ...] = (
+    (0.114, 0.299, 0.587),
+    (0.0722, 0.2126, 0.7152),
+)
+_R_INFRA_DEFAULT_VARS = {
+    "n_cores",
+    "ncores",
+    "threads",
+    "n_threads",
+    "n_jobs",
+    "njobs",
+    "workers",
+    "n_workers",
+    "seed",
+    "dpi",
+    "width",
+    "height",
+}
+_RANK_SCORER_FUNCS = {
+    "ScoreSignatures_UCell",
+    "AddModuleScore_UCell",
+    "AUCell_calcAUC",
+    "gsva",
+}
+_DIR_PVAL_ARG_RE = re.compile(
+    r"\b(?:p|pval|p_val|pvalue|perm_p)[._-]?(?:pos|neg|up|down|left|right|greater|less|hi|lo|high|low|plus|minus|[12])\b",
+    re.IGNORECASE,
+)
+
+
+def _is_bt_luma_weights(weights: Sequence[float]) -> bool:
+    if len(weights) != 3:
+        return False
+    sw = sorted(weights)
+    return any(all(abs(a - b) <= 1e-4 for a, b in zip(sw, ref)) for ref in _BT_LUMA_WEIGHT_SETS)
+
+
+def _is_infra_var_tokens(toks: Sequence["RToken"], target_name: str = "") -> bool:
+    if target_name:
+        tail = target_name.strip().lower().split("$")[-1].split("@")[-1]
+        if tail in _R_INFRA_DEFAULT_VARS:
+            return True
+    for t in toks:
+        if t.kind == "IDENT":
+            tail = t.text.strip().lower().split("$")[-1].split("@")[-1]
+            if tail in _R_INFRA_DEFAULT_VARS:
+                return True
+    return False
+
+
+def _is_r_row_subset_tokens(toks: Sequence["RToken"]) -> bool:
+    """Detect row/feature subsetting `mat[rows, ]` (excluding column-only `mat[, cols]`)."""
+    i = 0
+    n = len(toks)
+    while i < n:
+        if toks[i].kind == "LBRACKET":
+            depth = 1
+            j = i + 1
+            before_comma: List[RToken] = []
+            saw_comma = False
+            while j < n and depth > 0:
+                tk = toks[j]
+                if tk.kind == "LBRACKET":
+                    depth += 1
+                elif tk.kind == "RBRACKET":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                elif depth == 1 and tk.kind == "COMMA" and not saw_comma:
+                    saw_comma = True
+                elif not saw_comma:
+                    before_comma.append(tk)
+                j += 1
+            if saw_comma and before_comma:
+                return True
+            i = j + 1
+        else:
+            i += 1
+    return False
+
+
+def _has_two_multiplier_for_pmin(stmts: Sequence[Sequence["RToken"]], call_line: int) -> bool:
+    """Check whether `pmin(...)` at call_line is directly multiplied by `2` in its statement."""
+    for stmt in stmts:
+        for idx, tok in enumerate(stmt):
+            if tok.line == call_line and tok.kind == "FUNC_CALL" and tok.text == "pmin":
+                # Check prefix: `2 * pmin(` or `2 * pkg::pmin(`
+                back = idx - 1
+                if back >= 1 and stmt[back].kind == "NS_GET":
+                    back -= 2
+                if back >= 1 and stmt[back].kind == "OP" and stmt[back].text == "*":
+                    num_val = _try_number(stmt[back - 1].text) if stmt[back - 1].kind == "NUMBER" else None
+                    if num_val is not None and abs(num_val - 2.0) < 1e-9:
+                        return True
+                # Check suffix: `pmin(...) * 2`
+                if idx + 1 < len(stmt) and stmt[idx + 1].kind == "LPAREN":
+                    depth = 1
+                    k = idx + 2
+                    while k < len(stmt) and depth > 0:
+                        if stmt[k].kind == "LPAREN":
+                            depth += 1
+                        elif stmt[k].kind == "RPAREN":
+                            depth -= 1
+                        k += 1
+                    if k + 1 < len(stmt) and stmt[k].kind == "OP" and stmt[k].text == "*":
+                        num_val = _try_number(stmt[k + 1].text) if stmt[k + 1].kind == "NUMBER" else None
+                        if num_val is not None and abs(num_val - 2.0) < 1e-9:
+                            return True
+    return False
 
 
 @dataclass
@@ -842,7 +951,10 @@ def scan_r_file(
                         }
                     )
 
-    # Core Rules on Calls: RANDOM, MISSING_UNIT_OF_INFERENCE, SILENT_FALLBACK, HARDCODED_PVALUE_OR_CLIP
+    assign_target_by_line: Dict[int, str] = {a.line: a.target for a in assigns}
+    has_rank_bg_ok = "# RANK_BACKGROUND_OK:" in comment_text
+
+    # Core Rules on Calls: RANDOM, MISSING_UNIT_OF_INFERENCE, SILENT_FALLBACK, HARDCODED_PVALUE_OR_CLIP, ONE_SIDED_PVAL_COMBINATION_BUG
     for c in calls:
         if not has_sim_only and c.name in _RANDOM_R_FUNCS:
             findings.append(
@@ -870,10 +982,14 @@ def scan_r_file(
                 check_toks = c.args[1]
             elif c.name in {"ifelse", "if_else"} and len(c.args) >= 2 and any(t.text == "is.na" for t in c.args[0]):
                 check_toks = c.args[1]
+            lhs_name = assign_target_by_line.get(c.line, "")
+            is_infra = _is_infra_var_tokens(c.args[0] if c.args else (), lhs_name)
             for rt in check_toks:
                 if rt.kind == "NUMBER":
                     nv = _try_number(rt.text)
                     if nv is not None and abs(nv) > 0.0:
+                        if is_infra and abs(nv - round(nv)) < 1e-9:
+                            break
                         findings.append(
                             {
                                 "file": str(path),
@@ -886,7 +1002,17 @@ def scan_r_file(
                         break
         if c.name in {"pmin", "pmax"}:
             arg_txt = _tokens_text(c.raw_tokens).lower()
-            if any(k in arg_txt for k in ("pval", "p_val", "pvalue", "fdr", "padj")):
+            has_num_clip = False
+            for a_toks in c.args:
+                for t in a_toks:
+                    if t.kind == "NUMBER":
+                        tv = _try_number(t.text)
+                        if tv is not None and tv < 1.0:
+                            has_num_clip = True
+                            break
+                if has_num_clip:
+                    break
+            if has_num_clip and any(k in arg_txt for k in ("pval", "p_val", "pvalue", "fdr", "padj")):
                 findings.append(
                     {
                         "file": str(path),
@@ -896,18 +1022,43 @@ def scan_r_file(
                         "detail": f"Artificial p-value/FDR clamping via '{c.name}()'",
                     }
                 )
+        if c.name == "pmin" and len(c.args) >= 2:
+            a0 = _tokens_text(c.args[0]).strip()
+            a1 = _tokens_text(c.args[1]).strip()
+            if (
+                _try_number(a0) is None
+                and _try_number(a1) is None
+                and (_DIR_PVAL_ARG_RE.search(a0) or _DIR_PVAL_ARG_RE.search(a1))
+                and not _has_two_multiplier_for_pmin(stmts, c.line)
+            ):
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": c.line,
+                        "rule": "ONE_SIDED_PVAL_COMBINATION_BUG",
+                        "severity": "HIGH",
+                        "detail": f"Two-sided p-value combination 'pmin({a0}, {a1})' lacks '2 *' Bonferroni multiplier",
+                    }
+                )
 
     # Assignment-level rules: HARDCODED_PVALUE_OR_CLIP & SCORE_DILUTION_BLEND & WITHIN_UNIT_ZSCORE
     z_vars: Set[str] = set()
+    row_subset_vars: Set[str] = set()
     for a in assigns:
         rhs_txt = _tokens_text(a.rhs_tokens)
         rhs_low = rhs_txt.lower()
         t_low = a.target.lower()
+        if _is_r_row_subset_tokens(a.rhs_tokens) or (
+            any(t.kind == "FUNC_CALL" and t.text == "subset" for t in a.rhs_tokens)
+            and any(t.kind == "IDENT" and t.text == "features" for t in a.rhs_tokens)
+        ):
+            row_subset_vars.add(a.target)
         # SILENT_FALLBACK_CONSTANT via [is.na(x)] <- non_zero_number
         if not has_fallback_ok and "is.na" in _tokens_text(a.target_tokens):
             if len(a.rhs_tokens) == 1 and a.rhs_tokens[0].kind == "NUMBER":
                 nv = _try_number(a.rhs_tokens[0].text)
-                if nv is not None and abs(nv) > 0.0:
+                is_infra_tgt = _is_infra_var_tokens(a.target_tokens, a.target)
+                if nv is not None and abs(nv) > 0.0 and not (is_infra_tgt and abs(nv - round(nv)) < 1e-9):
                     findings.append(
                         {
                             "file": str(path),
@@ -933,7 +1084,7 @@ def scan_r_file(
         # SCORE_DILUTION_BLEND
         if not has_prereg_weights:
             weights = [float(m.group(1)) for m in re.finditer(r"\b(0\.\d+)\s*\*", rhs_txt) if 0.0 < float(m.group(1)) < 1.0]
-            if len(weights) >= 2 and abs(sum(weights) - 1.0) <= 0.05 and "+" in rhs_txt:
+            if len(weights) >= 2 and abs(sum(weights) - 1.0) <= 0.05 and "+" in rhs_txt and not _is_bt_luma_weights(weights):
                 if len(weights) >= 3 or any(k in rhs_low for k in ("mean", "avg", "tool", "pred", "score")):
                     findings.append(
                         {
@@ -944,6 +1095,55 @@ def scan_r_file(
                             "detail": f"Hardcoded convex weight blend {weights} without '# PREREGISTERED_WEIGHTS:'",
                         }
                     )
+        # Track within-sample z-score variables: (x - mean(x)) / sd(x) or scale(x)
+        has_mean_sub = ("mean" in rhs_low or "rowmeans" in rhs_low) and "-" in rhs_txt
+        has_sd_div = ("sd" in rhs_low or "rowsds" in rhs_low) and "/" in rhs_txt
+        if (has_mean_sub and has_sd_div) or any(t.kind == "FUNC_CALL" and t.text == "scale" for t in a.rhs_tokens):
+            if not any(t.kind == "IDENT" and ("train" in t.text.lower() or "pooled" in t.text.lower()) for t in a.rhs_tokens):
+                z_vars.add(a.target)
+
+    # RANK_SCORER_SUBSET_BACKGROUND_TRAP
+    if not has_rank_bg_ok:
+        for c in calls:
+            if c.name not in _RANK_SCORER_FUNCS:
+                continue
+            mr_toks = c.kwargs.get("maxRank") or c.kwargs.get("aucMaxRank") or []
+            flagged_rank = False
+            if len(mr_toks) == 1 and mr_toks[0].kind == "NUMBER":
+                nv = _try_number(mr_toks[0].text)
+                if nv is not None and 0.0 < nv <= 250.0:
+                    flagged_rank = True
+            elif mr_toks and any(t.kind == "FUNC_CALL" and t.text in {"nrow", "length"} for t in mr_toks):
+                mr_idents = {t.text for t in mr_toks if t.kind == "IDENT"}
+                if (
+                    _is_r_row_subset_tokens(mr_toks)
+                    or bool(mr_idents & row_subset_vars)
+                    or any(k in tok.lower() for tok in mr_idents for k in ("sub", "panel", "sig", "small"))
+                ):
+                    flagged_rank = True
+            if c.name == "AUCell_calcAUC":
+                in_toks = c.kwargs.get("rankings") or c.kwargs.get("exprMat") or (c.args[1] if len(c.args) >= 2 else c.pipe_lhs)
+            else:
+                in_toks = c.kwargs.get("obj") or c.kwargs.get("expr") or (c.args[0] if c.args else c.pipe_lhs)
+            in_idents = {t.text for t in in_toks if t.kind == "IDENT"}
+            flagged_input = (
+                _is_r_row_subset_tokens(in_toks)
+                or bool(in_idents & row_subset_vars)
+                or (
+                    any(t.kind == "FUNC_CALL" and t.text == "subset" for t in in_toks)
+                    and any(t.kind == "IDENT" and t.text == "features" for t in in_toks)
+                )
+            )
+            if flagged_rank or flagged_input:
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": c.line,
+                        "rule": "RANK_SCORER_SUBSET_BACKGROUND_TRAP",
+                        "severity": "HIGH",
+                        "detail": f"Rank scorer '{c.name}()' invoked on row-subsetted feature matrix or small maxRank bound",
+                    }
+                )
         # Track within-sample z-score variables: (x - mean(x)) / sd(x) or scale(x)
         has_mean_sub = ("mean" in rhs_low or "rowmeans" in rhs_low) and "-" in rhs_txt
         has_sd_div = ("sd" in rhs_low or "rowsds" in rhs_low) and "/" in rhs_txt

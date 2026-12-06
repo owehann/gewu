@@ -13,39 +13,44 @@ Per `SUITE_INTEROP_CONTRACT_v1`, **`gewu` does NOT write manuscript prose or ren
 ## Core Handoff Workflow
 
 1. **Upstream Prior-Literature & Retraction Audit (`cite-check`)**:
-   - Search local personal Zotero databases safely without acquiring write locks (`mode=ro&immutable=1`):
+   - Search local personal Zotero databases safely without acquiring write locks (`mode=ro&immutable=1`), or audit `.bib` / `--dois-file` (`.txt`/`.tsv`/`.csv`/`.json`) online via the **3-Source DOI Cascade** (`Crossref / OpenAlex -> NCBI PubMed E-Utilities -> doi.org/api/handles`) so recently minted (`<30`-day) DOIs resolve cleanly alongside retraction screening:
      ```bash
      python3 scripts/gewu_cli.py cite-check \
-       --zotero-db /path/to/zotero.sqlite \
-       --zotero-query "spatial transcriptomics" \
-       --output 00_governance/zotero_hits.json
+       --dois-file 00_governance/dois.tsv \
+       --provider auto \
+       --output 00_governance/cite_check.json
      ```
-   - Audit `.bib` / `.md` DOIs against Crossref and EuropePMC (`--verify-online`, rate-limited) to confirm existence and screen for retractions before exporting `CITATIONS_VERIFIED.bib`.
 
-2. **Signed Evidence Pack Export (`export-evidence-pack`, `gewu.evidence_bundle.v1.0`)**:
-   - Recompute and verify every row in the 9-column `CLAIMS_LEDGER.tsv`, attach locked `design_constraints` (`allowed_claim_scope` enum + `forbidden_overclaim_terms`), first-class `negative_and_null_findings[]` (`mandatory_disclosure: true`), `danqing.fidelity_certificate.v1.0` receipts, and sign canonical `bundle_sha256`:
+2. **Signed Evidence Pack Export (`export-evidence-pack`, `gewu.evidence_bundle.v1.0` / `v1.1` + `RO-Crate 1.1`)**:
+   - Recompute and verify `CLAIMS_LEDGER.tsv`, attach `design_constraints`, `negative_and_null_findings[]` (`mandatory_disclosure: true`), `danqing.fidelity_certificate.v1.0` receipts, optional `v1.1` blocks (`--recompute-report`, `--timestamp-anchor`, `--curated-modules-json` -> `curated_modules_provenance[]`, `--superseded-identifiers-json` -> `superseded_identifiers[]`), Contract E `--defect-tickets`, and `--ro-crate-out` (`RO-Crate 1.1` / `W3C PROV-O`), signing canonical `bundle_sha256`. Confirm post-run `Tool_Status` reference re-sync and single-release table homogeneity prior to export:
      ```bash
      python3 scripts/gewu_cli.py export-evidence-pack \
        --project-dir /path/to/project \
        --allowed-claim-scope ASSOCIATIVE \
        --strict-frozen \
+       --curated-modules-json 00_governance/curated_modules.json \
+       --superseded-identifiers-json 00_governance/superseded_ids.json \
+       --recompute-report results/recompute.json \
+       --ro-crate-out deliverables/ro_crate \
        --output 00_governance/evidence_bundle.json
      ```
 
 3. **Surgical Post-Writing Epistemic Gate (`verify-evidence-binding`)**:
-   - Audit compiled manuscripts and `*.wenshu_manifest.json` (`wenshu.compile_manifest.v1.0`) for cryptographic provenance, scope-overclaim prevention, mandatory null non-omission, and privacy leaks:
+   - Audit compiled manuscripts and `*.wenshu_manifest.json` (`wenshu.compile_manifest.v1.0`) for cryptographic provenance, scope-overclaim prevention (with negation-prefix guard), mandatory null non-omission, `curated_modules_provenance[]` & `superseded_identifiers[]` integrity, the **Public Display Vocabulary Firewall** (`PUBLIC_INTERNAL_JARGON_LEAK`), Contract E `--defect-tickets` / `--emit-defect-tickets` round-trip, and privacy leaks:
      ```bash
      python3 scripts/gewu_cli.py verify-evidence-binding \
        --bundle 00_governance/evidence_bundle.json \
        --repo-root /path/to/project \
        --manifest deliverables/manuscript.wenshu_manifest.json \
+       --emit-defect-tickets 00_governance/defect_tickets.json \
        --output 00_governance/binding_report.json
      ```
 
-4. **Pre-Release Privacy Leak Scan (`audit-privacy`)**:
+4. **Pre-Release Privacy & Public-Vocabulary Scan (`audit-privacy`)**:
    ```bash
    python3 scripts/gewu_cli.py audit-privacy \
      --target-dir /path/to/repo \
+     --check-public-jargon \
      --output /tmp/privacy_audit.json
    ```
-   Confirm `0` leaked local home paths, private IPs, tokens, or personal emails before releasing skill bundles or handing artifacts externally.
+   Confirm `0` leaked local home paths, private IPs, tokens, or personal emails (and `0` internal-audit jargon leaks when `--check-public-jargon` is enabled on public deliverables).

@@ -898,6 +898,94 @@ def cmd_sandbox_step(args: argparse.Namespace) -> int:
 # 6. audit-code (10-Rule AST + Forensic Scanner)
 # ---------------------------------------------------------------------------
 _TMP_SUBPATH_RE = re.compile(r"^/tmp/[A-Za-z0-9_.-]+")
+_BT_LUMA_WEIGHT_SETS: Tuple[Tuple[float, float, float], ...] = (
+    (0.114, 0.299, 0.587),
+    (0.0722, 0.2126, 0.7152),
+)
+_INTERVAL_CONSTANT_NAME_RE = re.compile(r"(?:_BANDS|_SHELLS|_BINS|_EDGES)(?:_|$)", re.IGNORECASE)
+_WEIGHT_ARRAY_NAME_RE = re.compile(
+    r"^(?:W_[A-Za-z0-9_]*|.*_weights[A-Za-z0-9_]*|.*_prob[A-Za-z0-9_]*|weights)$",
+    re.IGNORECASE,
+)
+
+
+def _is_bt_luma_weights(weights: Sequence[float]) -> bool:
+    if len(weights) != 3:
+        return False
+    sw = sorted(weights)
+    return any(all(abs(a - b) <= 1e-4 for a, b in zip(sw, ref)) for ref in _BT_LUMA_WEIGHT_SETS)
+
+
+def _is_exempt_monotonic_interval(name: str, node: ast.AST) -> bool:
+    """Exempt monotonic interval tuple/list constants (*_BANDS, *_SHELLS*, *_BINS*, *_EDGES*) from HARDCODED_RESULT_TABLE."""
+    if not _INTERVAL_CONSTANT_NAME_RE.search(name or ""):
+        return False
+    if not isinstance(node, (ast.Tuple, ast.List)) or len(node.elts) < 2:
+        return False
+    vals = [_num_literal_value(el) for el in node.elts]
+    if any(v is None for v in vals):
+        return False
+    num_vals = [float(v) for v in vals if v is not None]
+    return all(num_vals[i] <= num_vals[i + 1] for i in range(len(num_vals) - 1))
+
+
+def _ast_call_name(call_node: ast.Call) -> str:
+    if isinstance(call_node.func, ast.Name):
+        return call_node.func.id
+    if isinstance(call_node.func, ast.Attribute):
+        return call_node.func.attr
+    return ""
+
+
+def _root_var_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Subscript):
+        return _root_var_name(node.value)
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
+def _is_nan_to_zero_call(node: ast.AST) -> Optional[str]:
+    if not isinstance(node, ast.Call) or _ast_call_name(node) != "nan_to_num":
+        return None
+    if not node.args:
+        return None
+    for kw in node.keywords:
+        if kw.arg == "nan":
+            nv = _num_literal_value(kw.value)
+            if nv is None or abs(nv) > 0.0:
+                return None
+    return _root_var_name(node.args[0])
+
+
+def _is_dtype_match(node: ast.AST, targets: Set[str]) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value.strip().lower() in targets
+    if isinstance(node, ast.Name):
+        return node.id.lower() in targets
+    if isinstance(node, ast.Attribute):
+        return node.attr.lower() in targets
+    return False
+
+
+def _creates_float32_array(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    cname = _ast_call_name(node)
+    f32 = {"float32", "f4"}
+    if cname == "astype":
+        if node.args and _is_dtype_match(node.args[0], f32):
+            return True
+        for kw in node.keywords:
+            if kw.arg == "dtype" and _is_dtype_match(kw.value, f32):
+                return True
+        return False
+    for kw in node.keywords:
+        if kw.arg == "dtype" and _is_dtype_match(kw.value, f32):
+            return True
+    return False
 
 
 def _num_literal_value(node: ast.AST) -> Optional[float]:
@@ -1009,7 +1097,7 @@ def _scan_python_ast(path: Path, text: str, strict: bool) -> List[Dict[str, Any]
                         w = lw if lw is not None else rw
                         if w is not None and 0.0 < w < 1.0:
                             weights.append(w)
-                if len(weights) == len(terms) and abs(sum(weights) - 1.0) <= 0.05:
+                if len(weights) == len(terms) and abs(sum(weights) - 1.0) <= 0.05 and not _is_bt_luma_weights(weights):
                     if len(weights) >= 3 or (
                         len(weights) == 2
                         and any(tok in ast.dump(node).lower() for tok in ("mean", "avg", "tool", "pred", "score"))
@@ -1271,6 +1359,126 @@ def _scan_python_ast(path: Path, text: str, strict: bool) -> List[Dict[str, Any]
                         }
                     )
 
+    # Rule 12: SILENT_COLUMN_ZERO_FALLBACK (<df>[<col>] if <col> in <df>.columns else np.zeros(...) / 0.0 / True)
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.IfExp)
+            and isinstance(node.test, ast.Compare)
+            and len(node.test.ops) == 1
+            and isinstance(node.test.ops[0], ast.In)
+            and len(node.test.comparators) == 1
+            and isinstance(node.body, ast.Subscript)
+        ):
+            comp_target = node.test.comparators[0]
+            if (
+                isinstance(comp_target, ast.Attribute)
+                and comp_target.attr == "columns"
+                and ast.dump(node.body.value, include_attributes=False) == ast.dump(comp_target.value, include_attributes=False)
+                and ast.dump(node.body.slice, include_attributes=False) == ast.dump(node.test.left, include_attributes=False)
+            ):
+                orelse_zero = _num_literal_value(node.orelse) == 0.0
+                orelse_true = isinstance(node.orelse, ast.Constant) and node.orelse.value is True
+                orelse_zeros_call = isinstance(node.orelse, ast.Call) and _ast_call_name(node.orelse) in {"zeros", "zeros_like"}
+                if orelse_zero or orelse_true or orelse_zeros_call:
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": node.lineno,
+                            "rule": "SILENT_COLUMN_ZERO_FALLBACK",
+                            "severity": "HIGH",
+                            "detail": "Conditional DataFrame column fallback silently fabricates zero/True constant when column is absent",
+                        }
+                    )
+
+    # Rule 13 & 14: NAN_TO_ZERO_MEAN_DILUTION & FLOAT32_PSEUDOBULK_ACCUMULATOR
+    nan_zeroed_weight_vars: Set[str] = set()
+    float32_vars: Set[str] = set()
+    f64_or_i64 = {"float64", "int64", "float", "f8", "i8"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            src_weight_var = _is_nan_to_zero_call(node.value)
+            if src_weight_var is not None:
+                for tgt_id in targets:
+                    if _WEIGHT_ARRAY_NAME_RE.match(src_weight_var) or _WEIGHT_ARRAY_NAME_RE.match(tgt_id):
+                        nan_zeroed_weight_vars.add(tgt_id)
+            if _creates_float32_array(node.value):
+                float32_vars.update(targets)
+            else:
+                for tgt_id in targets:
+                    if tgt_id in float32_vars and isinstance(node.value, ast.Call):
+                        for kw in node.value.keywords:
+                            if kw.arg == "dtype" and _is_dtype_match(kw.value, f64_or_i64):
+                                float32_vars.discard(tgt_id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            tgt_id = node.target.id
+            src_weight_var = _is_nan_to_zero_call(node.value)
+            if src_weight_var is not None and (_WEIGHT_ARRAY_NAME_RE.match(src_weight_var) or _WEIGHT_ARRAY_NAME_RE.match(tgt_id)):
+                nan_zeroed_weight_vars.add(tgt_id)
+            if _creates_float32_array(node.value):
+                float32_vars.add(tgt_id)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        cname = _ast_call_name(node)
+        # NAN_TO_ZERO_MEAN_DILUTION: np.mean(np.nan_to_num(W, nan=0.0))
+        if cname == "mean":
+            mean_arg: Optional[ast.AST] = node.args[0] if node.args else None
+            if mean_arg is None:
+                for kw in node.keywords:
+                    if kw.arg == "a":
+                        mean_arg = kw.value
+                        break
+            is_diluted = False
+            if mean_arg is not None:
+                inline_src = _is_nan_to_zero_call(mean_arg)
+                if inline_src is not None and _WEIGHT_ARRAY_NAME_RE.match(inline_src):
+                    is_diluted = True
+                elif _root_var_name(mean_arg) in nan_zeroed_weight_vars:
+                    is_diluted = True
+            elif isinstance(node.func, ast.Attribute) and _root_var_name(node.func.value) in nan_zeroed_weight_vars:
+                is_diluted = True
+            if is_diluted:
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": node.lineno,
+                        "rule": "NAN_TO_ZERO_MEAN_DILUTION",
+                        "severity": "HIGH",
+                        "detail": "Weight/proportion array zero-filled via nan_to_num(..., nan=0.0) and averaged with mean() instead of nanmean()",
+                    }
+                )
+
+        # FLOAT32_PSEUDOBULK_ACCUMULATOR: float32_mat.sum(axis=0) without dtype=np.float64
+        if cname == "sum":
+            has_safe_dtype = any(
+                kw.arg == "dtype" and _is_dtype_match(kw.value, f64_or_i64)
+                for kw in node.keywords
+            )
+            if not has_safe_dtype:
+                axis_zero = any(kw.arg == "axis" and _num_literal_value(kw.value) == 0.0 for kw in node.keywords)
+                target_arr: Optional[ast.AST] = None
+                if isinstance(node.func, ast.Attribute) and _root_var_name(node.func.value) not in {"np", "numpy"}:
+                    target_arr = node.func.value
+                    if not axis_zero and node.args and _num_literal_value(node.args[0]) == 0.0:
+                        axis_zero = True
+                elif node.args:
+                    target_arr = node.args[0]
+                    if not axis_zero and len(node.args) >= 2 and _num_literal_value(node.args[1]) == 0.0:
+                        axis_zero = True
+                if axis_zero and target_arr is not None:
+                    if _creates_float32_array(target_arr) or _root_var_name(target_arr) in float32_vars:
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": node.lineno,
+                                "rule": "FLOAT32_PSEUDOBULK_ACCUMULATOR",
+                                "severity": "HIGH",
+                                "detail": "Pseudobulk .sum(axis=0) on explicit float32 matrix risks catastrophic accumulation drift; cast or specify dtype=np.float64",
+                            }
+                        )
+
     return findings
 
 
@@ -1437,12 +1645,192 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                         }
                     )
 
+        # Empirical P5 Table Gates
+        col_low_map = {c.lower(): c for c in cols}
+
+        # 1. EMPTY_STRATUM_P1_DILUTION: count == 0 yet p-value/FDR == 1.0 instead of NaN
+        count_cols = [c for c in cols if c.lower() in {"n_cells", "n_units", "n_samples", "n_domain_genes", "n_eval_genes"}]
+        pval_cols = [
+            c
+            for c in cols
+            if any(tok in c.lower() for tok in ("pval", "p_val", "pvalue", "p_value", "exact_p", "adj_p", "padj", "p_val_adj", "fdr", "qval", "q_val", "qvalue"))
+        ]
+        for ccol in count_cols:
+            for pcol in pval_cols:
+                p1_hits = 0
+                for r in rows:
+                    cv = _to_float(r.get(ccol))
+                    pv = _to_float(r.get(pcol))
+                    if cv is not None and pv is not None and abs(cv) <= 1e-12 and abs(pv - 1.0) <= 1e-12:
+                        p1_hits += 1
+                if p1_hits > 0:
+                    findings.append(
+                        {
+                            "table": str(tbl),
+                            "column": pcol,
+                            "rule": "EMPTY_STRATUM_P1_DILUTION",
+                            "severity": "HIGH",
+                            "detail": f"{p1_hits} row(s) have {ccol}==0 yet {pcol}==1.0 instead of NaN",
+                        }
+                    )
+
+        # 2. VARIATIONAL_POSTERIOR_PRIOR_COLLAPSE: K>=10 states with share/pct collapsing to 1/K (CV<0.20 & max<2/K)
+        def _detect_share_collapse(vals: Sequence[float]) -> Optional[Tuple[int, float, float]]:
+            k = len(vals)
+            if k < 10 or any(v < 0.0 for v in vals):
+                return None
+            total = sum(vals)
+            if not (0.95 <= total <= 1.05 or 95.0 <= total <= 105.0):
+                return None
+            norm = [v / total for v in vals]
+            mean_v = 1.0 / k
+            cv = statistics.stdev(norm) / mean_v
+            max_share = max(norm)
+            if cv < 0.20 and max_share < (2.0 / k):
+                return k, cv, max_share
+            return None
+
+        share_cols = [
+            c
+            for c in cols
+            if any(tok in c.lower() for tok in ("share", "prop", "pct", "percent", "frac", "weight", "freq"))
+        ]
+        unit_cols = [
+            c
+            for c in cols
+            if c.lower()
+            in {
+                "sample",
+                "sample_id",
+                "unit",
+                "unit_id",
+                "mouse",
+                "mouse_id",
+                "patient",
+                "patient_id",
+                "subject",
+                "subject_id",
+                "donor",
+                "slice",
+                "roi",
+                "roi_id",
+            }
+        ]
+        method_cols = [c for c in cols if c.lower() in {"method", "tool", "model", "algorithm"}]
+        if len(share_cols) >= 10:
+            collapsed_rows: List[Tuple[int, int, float, float]] = []
+            for r_idx, r in enumerate(rows, start=1):
+                wvals = [_to_float(r.get(sc)) for sc in share_cols]
+                if all(v is not None for v in wvals):
+                    res = _detect_share_collapse([float(v) for v in wvals if v is not None])
+                    if res is not None:
+                        collapsed_rows.append((r_idx, res[0], res[1], res[2]))
+            if collapsed_rows:
+                _, k_val, cv_val, max_val = collapsed_rows[0]
+                findings.append(
+                    {
+                        "table": str(tbl),
+                        "column": ",".join(share_cols[:3]) + "...",
+                        "rule": "VARIATIONAL_POSTERIOR_PRIOR_COLLAPSE",
+                        "severity": "CRITICAL",
+                        "detail": (
+                            f"{len(collapsed_rows)} row(s) collapsed toward 1/K={1.0/k_val:.3f} uniform prior "
+                            f"(K={k_val}, CV={cv_val:.3f}<0.20, max_share={max_val:.4f}<{2.0/k_val:.4f})"
+                        ),
+                    }
+                )
+        else:
+            for scol in share_cols:
+                groups: Dict[Tuple[str, ...], List[float]] = {}
+                key_cols = ([unit_cols[0]] if unit_cols else []) + ([method_cols[0]] if method_cols else [])
+                for r in rows:
+                    fv = _to_float(r.get(scol))
+                    if fv is None:
+                        continue
+                    gkey = tuple(str(r.get(kc) or "") for kc in key_cols) if key_cols else ("_ALL_",)
+                    groups.setdefault(gkey, []).append(fv)
+                collapsed_groups: List[Tuple[Tuple[str, ...], int, float, float]] = []
+                for gkey, gvals in groups.items():
+                    res = _detect_share_collapse(gvals)
+                    if res is not None:
+                        collapsed_groups.append((gkey, res[0], res[1], res[2]))
+                if collapsed_groups:
+                    gk0, k_val, cv_val, max_val = collapsed_groups[0]
+                    findings.append(
+                        {
+                            "table": str(tbl),
+                            "column": scol,
+                            "rule": "VARIATIONAL_POSTERIOR_PRIOR_COLLAPSE",
+                            "severity": "CRITICAL",
+                            "detail": (
+                                f"{len(collapsed_groups)} group(s) (e.g. {gk0}) collapsed toward 1/K={1.0/k_val:.3f} uniform prior "
+                                f"(K={k_val}, CV={cv_val:.3f}<0.20, max_share={max_val:.4f}<{2.0/k_val:.4f})"
+                            ),
+                        }
+                    )
+
+        # 3. HOST_FLOOR_EXCEEDS_NONHOST_DELTA
+        if {"delta_host", "delta_nonhost", "floor_status"}.issubset(col_low_map.keys()):
+            dh_col = col_low_map["delta_host"]
+            dnh_col = col_low_map["delta_nonhost"]
+            fs_col = col_low_map["floor_status"]
+            floor_hits = 0
+            for r in rows:
+                if "ABOVE" in str(r.get(fs_col) or "").upper():
+                    dh = _to_float(r.get(dh_col))
+                    dnh = _to_float(r.get(dnh_col))
+                    if dh is not None and dnh is not None and abs(dh) > abs(dnh):
+                        floor_hits += 1
+            if floor_hits > 0:
+                findings.append(
+                    {
+                        "table": str(tbl),
+                        "column": fs_col,
+                        "rule": "HOST_FLOOR_EXCEEDS_NONHOST_DELTA",
+                        "severity": "HIGH",
+                        "detail": f"{floor_hits} row(s) marked ABOVE floor while abs(delta_host) > abs(delta_nonhost)",
+                    }
+                )
+
+        # 4. SELF_CENTERED_CEILING_COLLAPSE: tech_ceiling < 0.35 * negctrl
+        tc_cols = [c for c in cols if "tech_ceiling" in c.lower()]
+        nc_cols = [c for c in cols if "negctrl" in c.lower()]
+        if tc_cols and nc_cols:
+            pairs: List[Tuple[str, str]] = []
+            if len(tc_cols) == 1 and len(nc_cols) == 1:
+                pairs = [(tc_cols[0], nc_cols[0])]
+            else:
+                for tc in tc_cols:
+                    tc_pref = re.sub(r"tech_ceiling.*", "", tc.lower()).strip("_")
+                    matched_nc = [nc for nc in nc_cols if re.sub(r"negctrl.*", "", nc.lower()).strip("_") == tc_pref]
+                    for nc in (matched_nc or nc_cols):
+                        pairs.append((tc, nc))
+            for tc, nc in pairs:
+                ceil_hits = 0
+                for r in rows:
+                    tv = _to_float(r.get(tc))
+                    nv = _to_float(r.get(nc))
+                    if tv is not None and nv is not None and nv >= 0.0 and tv < 0.35 * nv:
+                        ceil_hits += 1
+                if ceil_hits > 0:
+                    findings.append(
+                        {
+                            "table": str(tbl),
+                            "column": tc,
+                            "rule": "SELF_CENTERED_CEILING_COLLAPSE",
+                            "severity": "HIGH",
+                            "detail": f"{ceil_hits} row(s) have {tc} < 0.35 * {nc}",
+                        }
+                    )
+
     critical = [f for f in findings if f["severity"] == "CRITICAL"]
+    high = [f for f in findings if f["severity"] == "HIGH"]
     report = {
         "status": "TABLES-CLEAN" if len(critical) == 0 else "TABLES-FLAGGED",
         "results_dir": str(res_dir),
         "tables_scanned": len(tables),
         "critical_count": len(critical),
+        "high_count": len(high),
         "findings": findings,
     }
     _write_json_out(report, args.output)
@@ -1791,6 +2179,102 @@ def _verify_dois_openalex_batch(dois: Sequence[str]) -> Dict[str, Dict[str, Any]
     return results_map
 
 
+def _verify_doi_pubmed(doi: str) -> Optional[Dict[str, Any]]:
+    """Query NCBI PubMed E-Utilities (esearch -> esummary) for DOI resolution & retraction screening."""
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "Gewu-Research-OS/0.1 (mailto:maintainer@example.org)",
+    }
+    term = urllib_parse.quote(f"{doi}[DOI]", safe="")
+    esearch_url = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term={term}&retmode=json"
+    try:
+        req = urllib_request.Request(esearch_url, headers=headers)
+        with urllib_request.urlopen(req, timeout=15) as resp:
+            search_payload = json.loads(resp.read().decode("utf-8"))
+        idlist = (search_payload.get("esearchresult") or {}).get("idlist") or []
+        if not idlist:
+            return None
+        pmid = str(idlist[0])
+        title: Optional[str] = None
+        pub_year: Optional[int] = None
+        retracted = False
+        pub_type = "pubmed_article"
+        try:
+            esum_url = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?db=pubmed&id={urllib_parse.quote(pmid, safe='')}&retmode=json"
+            sreq = urllib_request.Request(esum_url, headers=headers)
+            with urllib_request.urlopen(sreq, timeout=15) as sresp:
+                sum_payload = json.loads(sresp.read().decode("utf-8"))
+            doc = (sum_payload.get("result") or {}).get(pmid) or {}
+            title = doc.get("title") or None
+            pdate = str(doc.get("pubdate") or "")
+            ym = re.match(r"(\d{4})", pdate)
+            if ym:
+                pub_year = int(ym.group(1))
+            ptypes = doc.get("pubtype") or []
+            if isinstance(ptypes, list) and ptypes:
+                pub_type = str(ptypes[0])
+                retracted = any("retract" in str(pt).lower() for pt in ptypes)
+        except Exception:
+            pass
+        return {
+            "doi": doi,
+            "provider": "pubmed",
+            "registry": "pubmed",
+            "exists": True,
+            "pmid": pmid,
+            "is_retracted": retracted,
+            "retracted": retracted,
+            "title": title,
+            "publication_year": pub_year,
+            "type": pub_type,
+        }
+    except Exception:
+        return None
+
+
+def _verify_doi_handle(doi: str) -> Optional[Dict[str, Any]]:
+    """Query doi.org/api/handles as final 3rd-source cascade for newly minted (<30-day) DOIs."""
+    encoded = urllib_parse.quote(doi, safe="/")
+    h_url = f"https://doi.org/api/handles/{encoded}"
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "Gewu-Research-OS/0.1 (mailto:maintainer@example.org)",
+    }
+    try:
+        req = urllib_request.Request(h_url, headers=headers)
+        with urllib_request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if int(payload.get("responseCode", 0)) == 1 and isinstance(payload.get("values"), list) and len(payload["values"]) > 0:
+            return {
+                "doi": doi,
+                "provider": "doi_handle",
+                "registry": "doi.org",
+                "exists": True,
+                "is_retracted": False,
+                "retracted": False,
+                "title": None,
+                "publication_year": None,
+                "type": "doi_handle",
+            }
+    except Exception:
+        return None
+    return None
+
+
+def _verify_doi_cascade(doi: str) -> Dict[str, Any]:
+    """3-source cascade after OpenAlex miss: Crossref/DataCite -> NCBI PubMed -> DOI Handle."""
+    cr_res = _verify_doi_crossref(doi)
+    if cr_res.get("exists"):
+        return cr_res
+    pm_res = _verify_doi_pubmed(doi)
+    if pm_res is not None and pm_res.get("exists"):
+        return pm_res
+    hd_res = _verify_doi_handle(doi)
+    if hd_res is not None and hd_res.get("exists"):
+        return hd_res
+    return cr_res
+
+
 def cmd_cite_check(args: argparse.Namespace) -> int:
     zotero_hits: List[Dict[str, Any]] = []
     if args.zotero_db:
@@ -1834,7 +2318,7 @@ def cmd_cite_check(args: argparse.Namespace) -> int:
                 elif provider == "auto":
                     if idx > 0:
                         time.sleep(0.2)
-                    online_checks.append(_verify_doi_crossref(doi))
+                    online_checks.append(_verify_doi_cascade(doi))
                 else:
                     online_checks.append(
                         {
@@ -2096,6 +2580,7 @@ def cmd_audit_privacy(args: argparse.Namespace) -> int:
             if p_clean:
                 extra_rules.append((f"CUSTOM_PATTERN_{idx}", re.compile(p_clean, flags=re.IGNORECASE)))
 
+    check_jargon = bool(getattr(args, "check_public_jargon", False))
     findings: List[Dict[str, Any]] = []
     scanned = 0
     for f in sorted(target.rglob("*")):
@@ -2104,8 +2589,11 @@ def cmd_audit_privacy(args: argparse.Namespace) -> int:
         if any(part in {".git", "__pycache__", ".venv", ".snapshots"} for part in f.parts):
             continue
         scanned += 1
+        rel_lbl = f.relative_to(target).as_posix()
         lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
-        findings.extend(_scan_privacy_lines(lines, f.relative_to(target).as_posix(), extra_rules))
+        findings.extend(_scan_privacy_lines(lines, rel_lbl, extra_rules))
+        if check_jargon:
+            findings.extend(evidence_pack.scan_public_jargon_lines(lines, rel_lbl))
 
     report = {
         "status": "PRIVACY-CLEAN" if len(findings) == 0 else "PRIVACY-LEAK-DETECTED",
@@ -2271,6 +2759,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_eep.add_argument("--ro-crate-out", default=None)
     p_eep.add_argument("--recompute-report", default=None)
     p_eep.add_argument("--timestamp-anchor", default=None)
+    p_eep.add_argument("--curated-modules-json", default=None)
+    p_eep.add_argument("--superseded-identifiers-json", default=None)
     p_eep.add_argument("--no-auto-detect-nulls", action="store_true")
     p_eep.add_argument("--output", required=True)
 
@@ -2282,11 +2772,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_veb.add_argument("--template", default=None)
     p_veb.add_argument("--compiled", default=None)
     p_veb.add_argument("--defect-tickets", default=None)
+    p_veb.add_argument("--emit-defect-tickets", default=None)
     p_veb.add_argument("--output", default=None)
 
     p_ap = sub.add_parser("audit-privacy", help="Pre-release scan for local paths, tokens, and PII")
     p_ap.add_argument("--target-dir", required=True)
     p_ap.add_argument("--extra-patterns", default=None)
+    p_ap.add_argument("--check-public-jargon", action="store_true")
     p_ap.add_argument("--output", default=None)
 
     p_wi = sub.add_parser("world-init", help="Initialize SQLite Structured World Model")
