@@ -254,7 +254,8 @@ CREATE TABLE IF NOT EXISTS defect_tickets (
         'EQUATOR_OMISSION',
         'STEALTH_FILLER',
         'OVERCLAIM',
-        'RETRACTION_ALERT'
+        'RETRACTION_ALERT',
+        'REBUTTAL_EXPERIMENT_REQUIRED'
     )),
     claim_id TEXT,
     evidence_path TEXT NOT NULL,
@@ -263,7 +264,8 @@ CREATE TABLE IF NOT EXISTS defect_tickets (
     created_at_utc TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT '',
     ticket_bundle_sha256 TEXT NOT NULL DEFAULT '',
-    ingested_at TEXT NOT NULL
+    ingested_at TEXT NOT NULL,
+    rebuttal_spec_json TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS domain_problems (
@@ -322,6 +324,83 @@ CREATE VIRTUAL TABLE IF NOT EXISTS domain_kb_fts USING fts5(
 """
 
 
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    """Initialize schema and migrate legacy defect_tickets DDL if lacking P6 constraints/columns."""
+    conn.executescript(SCHEMA_SQL)
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='defect_tickets'"
+    ).fetchone()
+    if row is None:
+        return
+    ddl = str(row[0] or "")
+    existing_cols = [str(r[1]) for r in conn.execute("PRAGMA table_info(defect_tickets)").fetchall()]
+    needs_migration = (
+        "REBUTTAL_EXPERIMENT_REQUIRED" not in ddl
+        or "rebuttal_spec_json" not in existing_cols
+    )
+    if not needs_migration:
+        return
+
+    target_cols = [
+        "ticket_id",
+        "project_id",
+        "source_pillar",
+        "target_pillar",
+        "severity",
+        "category",
+        "claim_id",
+        "evidence_path",
+        "blocking",
+        "status",
+        "created_at_utc",
+        "detail",
+        "ticket_bundle_sha256",
+        "ingested_at",
+        "rebuttal_spec_json",
+    ]
+    shared_cols = [c for c in target_cols if c in existing_cols]
+    cols_csv = ", ".join(shared_cols)
+    with conn:
+        conn.execute("DROP TABLE IF EXISTS defect_tickets_migrated_tmp")
+        conn.execute(
+            """
+            CREATE TABLE defect_tickets_migrated_tmp (
+                ticket_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                source_pillar TEXT NOT NULL CHECK (source_pillar IN ('gewu', 'danqing', 'wenshu', 'steward')),
+                target_pillar TEXT NOT NULL CHECK (target_pillar IN ('gewu', 'danqing', 'wenshu', 'research_world')),
+                severity TEXT NOT NULL CHECK (severity IN ('CRITICAL', 'HIGH', 'WARNING')),
+                category TEXT NOT NULL CHECK (category IN (
+                    'EXECUTION_DRIFT',
+                    'IMAGE_DUPLICATION',
+                    'SOURCE_DATA_MISMATCH',
+                    'CITATION_ENTAILMENT',
+                    'EQUATOR_OMISSION',
+                    'STEALTH_FILLER',
+                    'OVERCLAIM',
+                    'RETRACTION_ALERT',
+                    'REBUTTAL_EXPERIMENT_REQUIRED'
+                )),
+                claim_id TEXT,
+                evidence_path TEXT NOT NULL,
+                blocking INTEGER NOT NULL CHECK (blocking IN (0, 1)),
+                status TEXT NOT NULL CHECK (status IN ('OPEN', 'MITIGATED', 'CLOSED_VERIFIED', 'WONTFIX_DISCLOSED')),
+                created_at_utc TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                ticket_bundle_sha256 TEXT NOT NULL DEFAULT '',
+                ingested_at TEXT NOT NULL,
+                rebuttal_spec_json TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        if shared_cols:
+            conn.execute(
+                f"INSERT INTO defect_tickets_migrated_tmp ({cols_csv}) SELECT {cols_csv} FROM defect_tickets"
+            )
+        conn.execute("DROP TABLE defect_tickets")
+        conn.execute("ALTER TABLE defect_tickets_migrated_tmp RENAME TO defect_tickets")
+
+
 def ingest_defect_tickets(db_path: Path, ticket_bundle: Dict[str, Any]) -> int:
     """Persist validated suite.defect_ticket.v1.1 records into SQLite World Model."""
     tickets = list(ticket_bundle.get("tickets") or [])
@@ -330,15 +409,22 @@ def ingest_defect_tickets(db_path: Path, ticket_bundle: Dict[str, Any]) -> int:
     now = _utc_now_iso()
     conn = _connect(db_path)
     try:
-        conn.executescript(SCHEMA_SQL)
+        ensure_schema(conn)
         for t in tickets:
+            rebuttal_spec = t.get("rebuttal_spec")
+            rebuttal_spec_json = (
+                json.dumps(rebuttal_spec, ensure_ascii=False, sort_keys=True)
+                if isinstance(rebuttal_spec, dict)
+                else ""
+            )
             conn.execute(
                 """
                 INSERT INTO defect_tickets (
                     ticket_id, project_id, source_pillar, target_pillar, severity,
                     category, claim_id, evidence_path, blocking, status,
-                    created_at_utc, detail, ticket_bundle_sha256, ingested_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at_utc, detail, ticket_bundle_sha256, ingested_at,
+                    rebuttal_spec_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(ticket_id) DO UPDATE SET
                     project_id=excluded.project_id,
                     source_pillar=excluded.source_pillar,
@@ -352,7 +438,8 @@ def ingest_defect_tickets(db_path: Path, ticket_bundle: Dict[str, Any]) -> int:
                     created_at_utc=excluded.created_at_utc,
                     detail=excluded.detail,
                     ticket_bundle_sha256=excluded.ticket_bundle_sha256,
-                    ingested_at=excluded.ingested_at
+                    ingested_at=excluded.ingested_at,
+                    rebuttal_spec_json=excluded.rebuttal_spec_json
                 """,
                 (
                     str(t["ticket_id"]),
@@ -369,6 +456,7 @@ def ingest_defect_tickets(db_path: Path, ticket_bundle: Dict[str, Any]) -> int:
                     str(t.get("detail") or ""),
                     bundle_sha,
                     now,
+                    rebuttal_spec_json,
                 ),
             )
         conn.commit()
@@ -470,7 +558,7 @@ def cmd_world_init(args: argparse.Namespace) -> int:
     db_path = Path(args.db).resolve()
     conn = _connect(db_path)
     try:
-        conn.executescript(SCHEMA_SQL)
+        ensure_schema(conn)
         conn.commit()
         tables = [
             r["name"]
@@ -494,7 +582,7 @@ def cmd_world_register_cohort(args: argparse.Namespace) -> int:
     db_path = Path(args.db).resolve()
     conn = _connect(db_path)
     try:
-        conn.executescript(SCHEMA_SQL)
+        ensure_schema(conn)
         now = _utc_now_iso()
         conn.execute(
             """
@@ -609,7 +697,7 @@ def cmd_blind_seal(args: argparse.Namespace) -> int:
 
     conn = _connect(db_path)
     try:
-        conn.executescript(SCHEMA_SQL)
+        ensure_schema(conn)
         conn.execute("DELETE FROM arena_verdicts")
         conn.execute("DELETE FROM blind_registry")
         for idx, (digest, item) in enumerate(keyed, start=1):
@@ -699,7 +787,7 @@ def cmd_blind_unseal(args: argparse.Namespace) -> int:
     unsealed_rows: List[Dict[str, Any]] = []
     now = _utc_now_iso()
     try:
-        conn.executescript(SCHEMA_SQL)
+        ensure_schema(conn)
         latest_run = conn.execute(
             "SELECT * FROM arena_runs ORDER BY rowid DESC LIMIT 1"
         ).fetchone()
@@ -1007,7 +1095,7 @@ def cmd_lock_assay(args: argparse.Namespace) -> int:
 
     conn = _connect(db_path)
     try:
-        conn.executescript(SCHEMA_SQL)
+        ensure_schema(conn)
         if args.mode == "create":
             conn.execute(
                 """

@@ -11,13 +11,13 @@ description: Master constitutional empirical verification OS (L0-L3 + Evidence P
 
 1. **`L0–L0.5` Grounded Literature, Knowledge Condensation & Memory (`gewu-ideate`, `gewu-evidence`, `scripts/domain_kb.py`)**:
    - Read-only local Zotero SQLite retrieval and online 3-source DOI cascade (`Crossref / OpenAlex -> NCBI PubMed -> DOI Handle` via `cite-check --dois-file`), single-context `L0.5` problem-insight condensation (`CONDENSED_DOMAIN_KB.json` + optional read-only `GEWU_INSIGHTPRO_DB` adapter via `scripts/domain_kb.py`), and persistent falsification/dead-end write-back (`00_governance/RESEARCH_WIKI.md`).
-2. **`L1` Hypothesis Tournament & Day-0 Physics Gate (`gewu-ideate`)**:
-   - Compete 3–5 hypotheses (`HYPOTHESIS_TOURNAMENT.tsv`), inspect raw experimental manifests (`DAY0_CONTRACT.md`), and lock `UNIT_OF_INFERENCE` + irreversible choices (`DECISIONS.md`) before writing analytical pipelines.
-3. **`L2` Dual-Track Execution & Blind Arena (`gewu-experiment`, `gewu-blind-arena`)**:
-   - **Track A (Mainline)**: Staged engineering (`Plan → Contract → Code`), SHA-256 foundation freeze (`freeze`), multi-phase R/Python/GPU cache idempotency (preserve cross-phase CV fold indices across epilogue cleanups), non-circular benchmark criteria, and `shadow-diff` (`< 5%` drift gate).
+2. **`L1` Hypothesis Tournament & Day-0 Physics Gate (`gewu-ideate`, `gewu-method-forge`)**:
+   - Compete 3–5 hypotheses (`HYPOTHESIS_TOURNAMENT.tsv`), inspect raw experimental manifests (`DAY0_CONTRACT.md`), and lock `UNIT_OF_INFERENCE` (e.g., `donor_or_patient_or_slide` for CompBio/ML splits) + irreversible choices (`DECISIONS.md`) before writing analytical pipelines.
+3. **`L2` Dual-Track Execution, Method Forge & Blind Arena (`gewu-experiment`, `gewu-method-forge`, `gewu-blind-arena`)**:
+   - **Track A (Mainline)**: Staged engineering (`Plan → Contract → Code`), SHA-256 foundation freeze (`freeze`), multi-phase R/Python/GPU cache idempotency (preserve cross-phase CV fold indices across epilogue cleanups), non-circular benchmark criteria, matched tuning budgets, 3-tier CompBio/ML validation, and `shadow-diff` (`< 5%` drift gate).
    - **Track B (`exploratory/`)**: Fixed-budget scalar optimization (`sandbox-step`) with byte-exact auto-rollback and SQLite `blind-seal` -> 5 Kill-Shot Gates -> `blind-unseal`.
 4. **`L3` Adversarial Tribunal (`gewu-tribunal`)**:
-   - Strict separation of powers (`author != reviewer`). Every pipeline and output passes Python + R AST/table forensics (`audit-code --strict --r-parser auto|rscript|tree-sitter|fallback`, `audit-tables` empirical gates), clean-room differential recomputation (`verify-recompute`), post-run `Tool_Status` reference re-sync, and disk-grounded `audit-verdict`.
+   - Strict separation of powers (`author != reviewer`). Every pipeline and output passes Python + R AST/table forensics (`audit-code --strict --r-parser auto|rscript|tree-sitter|fallback`, `audit-tables` empirical gates), clean-room differential recomputation (`verify-recompute`, incl. `--ablation-table` `PRUNE_COMPONENT` & `--label-shuffle-metrics` `LABEL_SHUFFLE_LEAKAGE`), post-run `Tool_Status` reference re-sync, and disk-grounded `audit-verdict`.
 5. **Signed Evidence Handoff (`gewu-evidence`)**:
    - Exports signed `evidence_bundle.json` (`v1.0` / `v1.1`, `RO-Crate 1.1`, `curated_modules_provenance[]`, `superseded_identifiers[]`, Contract E `--defect-tickets`) + `CLAIMS_LEDGER.tsv` + `CITATIONS_VERIFIED.bib` + `FROZEN_MANIFEST.tsv` for downstream **丹青 (`danqing`)** and **文枢 (`wenshu`)**. Enforces single-release homogeneity and audits deliverables via `verify-evidence-binding` (incl. `--emit-defect-tickets` & Public Display Vocabulary Firewall) + `audit-privacy` (`--check-public-jargon`). Never drafts prose or renders figures inside `gewu`.
 
@@ -36,7 +36,7 @@ description: Master constitutional empirical verification OS (L0-L3 + Evidence P
 | `audit-verdict` | `L3` | Verify markdown review citations, disk grounding, `author != reviewer`, non-bare verdicts |
 | `audit-transcript` | `L3` | Audit execution JSONL transcripts (`antigravity` / `generic-jsonl`) |
 | `audit-endpoint-drift` | `L3` | Flag unregistered post-hoc endpoints between `DAY0_CONTRACT.md` & `CLAIMS_LEDGER.tsv` |
-| `verify-recompute` | `L3` | Clean-room differential recomputation, MNAR attrition audit & multiverse LOO robustness |
+| `verify-recompute` | `L3` | Clean-room differential recomputation, MNAR attrition, multiverse LOO, ablation pruning & label-shuffle leakage |
 | `run-calibration` | `L3` | Lock/verify external held-out vault (`CALIBRATION-VERIFIED`) vs in-repo smoke (`SMOKE-TEST-CLEAN`) |
 | `cite-check` | `L0` | Read-only Zotero SQLite search + batch/3-source DOI cascade (`--dois-file`) retraction check |
 | `export-evidence-pack` | `Evidence` | Export signed `evidence_bundle.json` (`v1.0`/`v1.1`, `RO-Crate 1.1`, `curated_modules_provenance[]`, `superseded_identifiers[]`, `--defect-tickets`) |

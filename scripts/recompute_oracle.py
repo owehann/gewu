@@ -280,6 +280,388 @@ def _run_cross_lang_r(
     return val, "EXECUTED", None
 
 
+def _get_ci_field(row: Dict[str, Any], candidates: Sequence[str]) -> Any:
+    """Case-insensitive field lookup returning None if absent."""
+    lower_map = {str(k).strip().lower(): k for k in row.keys()}
+    for cand in candidates:
+        actual = lower_map.get(cand.lower())
+        if actual is not None:
+            return row[actual]
+    return None
+
+
+def _is_full_ablation_row(row: Dict[str, Any]) -> bool:
+    flag = _get_ci_field(row, ("is_full_model",))
+    if flag is not None and str(flag).strip() != "":
+        return str(flag).strip().lower() in ("1", "true", "yes", "y")
+    variant = str(_get_ci_field(row, ("variant",)) or "").strip().lower()
+    comp = str(_get_ci_field(row, ("component_removed",)) or "").strip().lower()
+    return variant == "full" or comp in ("", "none")
+
+
+def evaluate_ablation_table(
+    ablation_path: Path,
+    min_delta: float = 0.005,
+    direction: str = "maximize",
+    strict_ablation: bool = False,
+) -> Dict[str, Any]:
+    """Audit leave-one-component-out ablation table for dead-weight or harmful modules."""
+    findings: List[Dict[str, Any]] = []
+    if direction not in ("maximize", "minimize"):
+        findings.append(
+            {
+                "rule": "INVALID_ABLATION_DIRECTION",
+                "severity": "CRITICAL",
+                "detail": f"Unsupported ablation direction '{direction}'",
+            }
+        )
+        return {
+            "status": "REJECTED",
+            "full_variant": None,
+            "full_metric": None,
+            "min_delta": min_delta,
+            "direction": direction,
+            "strict_ablation": strict_ablation,
+            "components_evaluated": 0,
+            "prune_candidates": [],
+            "components": [],
+            "findings": findings,
+        }
+
+    if not ablation_path.exists():
+        findings.append(
+            {
+                "rule": "ABLATION_TABLE_MISSING",
+                "severity": "CRITICAL",
+                "detail": str(ablation_path),
+            }
+        )
+        return {
+            "status": "REJECTED",
+            "full_variant": None,
+            "full_metric": None,
+            "min_delta": min_delta,
+            "direction": direction,
+            "strict_ablation": strict_ablation,
+            "components_evaluated": 0,
+            "prune_candidates": [],
+            "components": [],
+            "findings": findings,
+        }
+
+    headers, rows = _read_table_rows(ablation_path)
+    norm_headers = {h.strip().lower() for h in headers}
+    required_cols = {"variant", "component_removed", "metric_value"}
+    missing = sorted(c for c in required_cols if c not in norm_headers)
+    if missing or not rows:
+        detail = (
+            f"Ablation table missing required columns {missing}"
+            if missing
+            else f"Ablation table '{ablation_path.name}' contains no rows"
+        )
+        findings.append(
+            {
+                "rule": "INVALID_ABLATION_TABLE",
+                "severity": "CRITICAL",
+                "detail": detail,
+            }
+        )
+        return {
+            "status": "REJECTED",
+            "full_variant": None,
+            "full_metric": None,
+            "min_delta": min_delta,
+            "direction": direction,
+            "strict_ablation": strict_ablation,
+            "components_evaluated": 0,
+            "prune_candidates": [],
+            "components": [],
+            "findings": findings,
+        }
+
+    full_row: Optional[Dict[str, str]] = None
+    ablated_rows: List[Dict[str, str]] = []
+    for row in rows:
+        if _is_full_ablation_row(row):
+            if full_row is None:
+                full_row = row
+        else:
+            ablated_rows.append(row)
+
+    full_metric = _to_float(_get_ci_field(full_row, ("metric_value",))) if full_row else None
+    full_variant = str(_get_ci_field(full_row, ("variant",)) or "full").strip() if full_row else None
+    if full_row is None or full_metric is None:
+        findings.append(
+            {
+                "rule": "ABLATION_FULL_MODEL_MISSING",
+                "severity": "CRITICAL",
+                "detail": f"No valid full-model baseline row found in '{ablation_path.name}'",
+            }
+        )
+        return {
+            "status": "REJECTED",
+            "full_variant": full_variant,
+            "full_metric": None,
+            "min_delta": min_delta,
+            "direction": direction,
+            "strict_ablation": strict_ablation,
+            "components_evaluated": 0,
+            "prune_candidates": [],
+            "components": [],
+            "findings": findings,
+        }
+
+    components: List[Dict[str, Any]] = []
+    prune_candidates: List[str] = []
+    for row in ablated_rows:
+        variant_name = str(_get_ci_field(row, ("variant",)) or "").strip()
+        comp_name = str(_get_ci_field(row, ("component_removed",)) or "").strip() or variant_name
+        ablated_val = _to_float(_get_ci_field(row, ("metric_value",)))
+        if ablated_val is None:
+            findings.append(
+                {
+                    "rule": "INVALID_ABLATION_VALUE",
+                    "severity": "CRITICAL",
+                    "component": comp_name,
+                    "detail": f"Non-numeric metric_value for variant '{variant_name or comp_name}'",
+                }
+            )
+            continue
+
+        contribution = (full_metric - ablated_val) if direction == "maximize" else (ablated_val - full_metric)
+        if contribution < 0.0:
+            decision = "NEGATIVE_CONTRIBUTION"
+            findings.append(
+                {
+                    "rule": "NEGATIVE_CONTRIBUTION",
+                    "severity": "HIGH",
+                    "component": comp_name,
+                    "variant": variant_name,
+                    "detail": (
+                        f"Removing '{comp_name}' improved metric from {full_metric:.6g} "
+                        f"to {ablated_val:.6g} (contribution={contribution:.6g} < 0)"
+                    ),
+                }
+            )
+            prune_candidates.append(comp_name)
+        elif contribution < min_delta - 1e-12:
+            decision = "PRUNE_COMPONENT"
+            sev = "HIGH" if strict_ablation else "WARNING"
+            findings.append(
+                {
+                    "rule": "PRUNE_COMPONENT",
+                    "severity": sev,
+                    "component": comp_name,
+                    "variant": variant_name,
+                    "detail": (
+                        f"Component '{comp_name}' contribution {contribution:.6g} "
+                        f"< min_delta={min_delta:.6g}; prune candidate"
+                    ),
+                }
+            )
+            prune_candidates.append(comp_name)
+        else:
+            decision = "KEEP"
+
+        comp_rec: Dict[str, Any] = {
+            "variant": variant_name,
+            "component_removed": comp_name,
+            "metric_value": round(ablated_val, 8),
+            "contribution": round(contribution, 8),
+            "decision": decision,
+        }
+        rt_val = _to_float(_get_ci_field(row, ("runtime_sec",)))
+        mem_val = _to_float(_get_ci_field(row, ("memory_mb",)))
+        if rt_val is not None:
+            comp_rec["runtime_sec"] = round(rt_val, 6)
+        if mem_val is not None:
+            comp_rec["memory_mb"] = round(mem_val, 6)
+        components.append(comp_rec)
+
+    has_crit = any(f["severity"] == "CRITICAL" for f in findings)
+    has_high = any(f["severity"] == "HIGH" for f in findings)
+    if has_crit or (strict_ablation and has_high):
+        status = "REJECTED"
+    elif prune_candidates:
+        status = "PRUNE_RECOMMENDED"
+    else:
+        status = "ABLATION-CLEAN"
+
+    return {
+        "status": status,
+        "full_variant": full_variant,
+        "full_metric": round(full_metric, 8),
+        "min_delta": min_delta,
+        "direction": direction,
+        "strict_ablation": strict_ablation,
+        "components_evaluated": len(components),
+        "prune_candidates": prune_candidates,
+        "components": components,
+        "findings": findings,
+    }
+
+
+def evaluate_label_shuffle_null(
+    shuffle_path: Path,
+    max_auroc: float = 0.58,
+    max_abs_r: float = 0.15,
+) -> Dict[str, Any]:
+    """Verify shuffled-label permutation null runs collapse to chance."""
+    findings: List[Dict[str, Any]] = []
+    if not shuffle_path.exists():
+        findings.append(
+            {
+                "rule": "LABEL_SHUFFLE_FILE_MISSING",
+                "severity": "CRITICAL",
+                "detail": str(shuffle_path),
+            }
+        )
+        return {
+            "status": "REJECTED",
+            "max_auroc": max_auroc,
+            "max_abs_r": max_abs_r,
+            "runs_evaluated": 0,
+            "leakage_detected": False,
+            "runs": [],
+            "findings": findings,
+        }
+
+    rows: List[Dict[str, Any]] = []
+    name_low = shuffle_path.name.lower()
+    if name_low.endswith(".json"):
+        try:
+            raw_obj = json.loads(shuffle_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            findings.append(
+                {
+                    "rule": "INVALID_LABEL_SHUFFLE_JSON",
+                    "severity": "CRITICAL",
+                    "detail": str(exc),
+                }
+            )
+            return {
+                "status": "REJECTED",
+                "max_auroc": max_auroc,
+                "max_abs_r": max_abs_r,
+                "runs_evaluated": 0,
+                "leakage_detected": False,
+                "runs": [],
+                "findings": findings,
+            }
+        if isinstance(raw_obj, list):
+            rows = [r for r in raw_obj if isinstance(r, dict)]
+        elif isinstance(raw_obj, dict):
+            for key in ("runs", "results", "metrics"):
+                if isinstance(raw_obj.get(key), list):
+                    rows = [r for r in raw_obj[key] if isinstance(r, dict)]
+                    break
+            else:
+                if _get_ci_field(raw_obj, ("metric_type", "metric", "metric_name")) is not None:
+                    rows = [raw_obj]
+    else:
+        _, tbl_rows = _read_table_rows(shuffle_path)
+        rows = list(tbl_rows)
+
+    if not rows:
+        findings.append(
+            {
+                "rule": "EMPTY_LABEL_SHUFFLE_METRICS",
+                "severity": "CRITICAL",
+                "detail": f"No permutation-null runs found in '{shuffle_path.name}'",
+            }
+        )
+        return {
+            "status": "REJECTED",
+            "max_auroc": max_auroc,
+            "max_abs_r": max_abs_r,
+            "runs_evaluated": 0,
+            "leakage_detected": False,
+            "runs": [],
+            "findings": findings,
+        }
+
+    runs: List[Dict[str, Any]] = []
+    leakage_detected = False
+    for idx, row in enumerate(rows, start=1):
+        mtype = str(_get_ci_field(row, ("metric_type", "metric", "metric_name")) or "").strip().lower()
+        obs = _to_float(_get_ci_field(row, ("observed_null_value", "null_value", "observed_value", "value", "metric_value")))
+        seed_raw = _get_ci_field(row, ("seed", "permutation_seed"))
+        baseline = _to_float(_get_ci_field(row, ("baseline_prevalence", "baseline_random", "random_baseline", "prevalence")))
+        if not mtype or obs is None:
+            findings.append(
+                {
+                    "rule": "INVALID_LABEL_SHUFFLE_ROW",
+                    "severity": "CRITICAL",
+                    "detail": f"Run #{idx} missing valid metric_type or observed_null_value",
+                }
+            )
+            continue
+
+        leaked = False
+        threshold_desc = ""
+        if mtype in ("auroc", "roc_auc", "auc"):
+            threshold_desc = f"<= {max_auroc}"
+            if obs > max_auroc:
+                leaked = True
+        elif mtype in ("pearson_r", "spearman_r", "r2"):
+            threshold_desc = f"|val| <= {max_abs_r}"
+            if abs(obs) > max_abs_r:
+                leaked = True
+        elif mtype == "auprc":
+            if baseline is not None:
+                threshold_desc = f"<= baseline({baseline:.4g}) + {max_abs_r}"
+                if (obs - baseline) > max_abs_r:
+                    leaked = True
+            else:
+                threshold_desc = "baseline_prevalence/baseline_random not provided"
+        else:
+            findings.append(
+                {
+                    "rule": "UNRECOGNIZED_SHUFFLE_METRIC",
+                    "severity": "WARNING",
+                    "detail": f"Run #{idx}: unrecognized metric_type '{mtype}'",
+                }
+            )
+
+        if leaked:
+            leakage_detected = True
+            findings.append(
+                {
+                    "rule": "LABEL_SHUFFLE_LEAKAGE",
+                    "severity": "CRITICAL",
+                    "metric_type": mtype,
+                    "observed_null_value": round(obs, 8),
+                    "seed": seed_raw,
+                    "detail": (
+                        f"Permutation-null {mtype}={obs:.6g} exceeds chance gate ({threshold_desc}); "
+                        f"target or preprocessing leakage suspected"
+                    ),
+                }
+            )
+
+        run_rec: Dict[str, Any] = {
+            "metric_type": mtype,
+            "observed_null_value": round(obs, 8),
+            "leakage": leaked,
+        }
+        if seed_raw is not None and str(seed_raw).strip() != "":
+            run_rec["seed"] = seed_raw
+        if baseline is not None:
+            run_rec["baseline_random"] = round(baseline, 8)
+        runs.append(run_rec)
+
+    has_crit = any(f["severity"] == "CRITICAL" for f in findings)
+    return {
+        "status": "SHUFFLE-NULL-CLEAN" if not has_crit else "REJECTED",
+        "max_auroc": max_auroc,
+        "max_abs_r": max_abs_r,
+        "runs_evaluated": len(runs),
+        "leakage_detected": leakage_detected,
+        "runs": runs,
+        "findings": findings,
+    }
+
+
 def _is_sign_flipped(effect: float, reference: float) -> bool:
     if abs(reference) <= 1e-9:
         return False
@@ -301,6 +683,13 @@ def run_recompute_verification(
     missing_warn: float = 0.15,
     missing_crit: float = 0.20,
     cross_lang_r: bool = False,
+    ablation_table: Optional[Path] = None,
+    ablation_min_delta: float = 0.005,
+    ablation_direction: str = "maximize",
+    strict_ablation: bool = False,
+    label_shuffle_metrics: Optional[Path] = None,
+    shuffle_max_auroc: float = 0.58,
+    shuffle_max_abs_r: float = 0.15,
 ) -> Dict[str, Any]:
     if not raw_data.exists():
         return {
@@ -627,9 +1016,34 @@ def run_recompute_verification(
             }
         )
 
+    ablation_audit: Optional[Dict[str, Any]] = None
+    if ablation_table is not None:
+        ablation_audit = evaluate_ablation_table(
+            ablation_table,
+            min_delta=ablation_min_delta,
+            direction=ablation_direction,
+            strict_ablation=strict_ablation,
+        )
+        findings.extend(ablation_audit["findings"])
+
+    label_shuffle_audit: Optional[Dict[str, Any]] = None
+    if label_shuffle_metrics is not None:
+        label_shuffle_audit = evaluate_label_shuffle_null(
+            label_shuffle_metrics,
+            max_auroc=shuffle_max_auroc,
+            max_abs_r=shuffle_max_abs_r,
+        )
+        findings.extend(label_shuffle_audit["findings"])
+
     critical_count = sum(1 for f in findings if f["severity"] == "CRITICAL")
+    high_count = sum(1 for f in findings if f["severity"] == "HIGH")
     warning_count = sum(1 for f in findings if f["severity"] == "WARNING")
-    status = "RECOMPUTE-VERIFIED" if critical_count == 0 else "REJECTED"
+    strict_ablation_failed = bool(
+        strict_ablation
+        and ablation_audit is not None
+        and any(f.get("severity") in ("CRITICAL", "HIGH") for f in ablation_audit.get("findings", []))
+    )
+    status = "RECOMPUTE-VERIFIED" if (critical_count == 0 and not strict_ablation_failed) else "REJECTED"
 
     runner_label = (
         "cross-language-py-vs-r"
@@ -639,7 +1053,7 @@ def run_recompute_verification(
     diffs_for_max = [d for d in (rel_diff, cross_r_rel_diff) if d is not None]
     max_rel_diff = round(max(diffs_for_max), 8) if diffs_for_max else None
 
-    return {
+    result: Dict[str, Any] = {
         "status": status,
         "raw_data": raw_data.name,
         "unit_col": unit_col or "__row_index__",
@@ -650,7 +1064,7 @@ def run_recompute_verification(
         "cross_lang_r_status": cross_r_status,
         "cross_lang_r_effect": round(cross_r_eff, 8) if cross_r_eff is not None else None,
         "cross_lang_rel_diff": round(cross_r_rel_diff, 8) if cross_r_rel_diff is not None else None,
-        "dual_impl_verified": bool(critical_count == 0 and (cross_r_eff is not None or eff_reported is not None)),
+        "dual_impl_verified": bool(status == "RECOMPUTE-VERIFIED" and (cross_r_eff is not None or eff_reported is not None)),
         "clean_room_runner": runner_label,
         "max_rel_diff": max_rel_diff,
         "n_claims_recomputed": 1,
@@ -672,13 +1086,21 @@ def run_recompute_verification(
             "missingness_bounds": miss_bounds,
         },
         "critical_count": critical_count,
+        "high_count": high_count,
         "warning_count": warning_count,
         "findings": findings,
     }
+    if ablation_audit is not None:
+        result["ablation_audit"] = ablation_audit
+    if label_shuffle_audit is not None:
+        result["label_shuffle_audit"] = label_shuffle_audit
+    return result
 
 
 def cmd_verify_recompute(args: argparse.Namespace) -> int:
     covs = [c.strip() for c in str(args.covariate_cols or "").split(",") if c.strip()]
+    ablation_raw = getattr(args, "ablation_table", None)
+    shuffle_raw = getattr(args, "label_shuffle_metrics", None)
     report = run_recompute_verification(
         raw_data=Path(args.raw_data).resolve(),
         group_col=args.group_col,
@@ -693,6 +1115,13 @@ def cmd_verify_recompute(args: argparse.Namespace) -> int:
         missing_warn=float(args.missing_warn),
         missing_crit=float(args.missing_crit),
         cross_lang_r=bool(args.cross_lang_r),
+        ablation_table=Path(ablation_raw).resolve() if ablation_raw else None,
+        ablation_min_delta=float(getattr(args, "ablation_min_delta", 0.005)),
+        ablation_direction=str(getattr(args, "ablation_direction", "maximize")),
+        strict_ablation=bool(getattr(args, "strict_ablation", False)),
+        label_shuffle_metrics=Path(shuffle_raw).resolve() if shuffle_raw else None,
+        shuffle_max_auroc=float(getattr(args, "shuffle_max_auroc", 0.58)),
+        shuffle_max_abs_r=float(getattr(args, "shuffle_max_abs_r", 0.15)),
     )
     _write_json_out(report, args.output)
     return 0 if report["status"] == "RECOMPUTE-VERIFIED" else 1

@@ -49,6 +49,7 @@ _TICKET_CATEGORIES = {
     "STEALTH_FILLER",
     "OVERCLAIM",
     "RETRACTION_ALERT",
+    "REBUTTAL_EXPERIMENT_REQUIRED",
 }
 _TICKET_STATUSES = {"OPEN", "MITIGATED", "CLOSED_VERIFIED", "WONTFIX_DISCLOSED"}
 
@@ -105,6 +106,148 @@ _SUPERSEDED_CONTEXT_RE = re.compile(
     r"(?:\b(?:superseded|replaced|deprecated|legacy|formerly|withdrawn|retired)\b[\s\-\w,;:()]{0,36}$)",
     re.IGNORECASE,
 )
+
+_PREREGISTERED_CLAIM_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:pre[- ]?registered|Day[- ]?0\s+primary)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_REBUTTAL_NEGATION_RE = re.compile(
+    r"(?:\b(?:not|non|no|never|without|unlike|neither|instead\s+of|rather\s+than|distinct\s+from|not\s+a)\b[\s\-\w,;:()]{0,36}$|"
+    r"(?:未|并非|而非|不同于|不是)[^\n。；;，,]{0,20}$)",
+    re.IGNORECASE,
+)
+_POST_HOC_DISCLOSURE_RE = re.compile(
+    r"(?:\b(?:post[- ]?hoc|rebuttal|exploratory|sensitivity\s+analysis|unregistered)\b|事后|补充实验|审稿回复)",
+    re.IGNORECASE,
+)
+_HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+(.+)$")
+_SENTENCE_SPLIT_RE = re.compile(r"\.(?!\d)|[!?。；;]")
+
+
+def _has_non_negated_preregistered(span: str) -> Optional[re.Match[str]]:
+    for m in _PREREGISTERED_CLAIM_RE.finditer(span):
+        prefix = span[max(0, m.start() - 48) : m.start()]
+        if _NEGATION_PREFIX_RE.search(prefix) or _REBUTTAL_NEGATION_RE.search(prefix):
+            continue
+        return m
+    return None
+
+
+def _iter_sentences_with_headings(body_text: str) -> List[Tuple[int, str, str]]:
+    out: List[Tuple[int, str, str]] = []
+    current_heading = ""
+    for line_no, raw_line in enumerate(body_text.splitlines(), start=1):
+        hm = _HEADING_LINE_RE.match(raw_line)
+        if hm:
+            current_heading = hm.group(1).strip()
+            continue
+        for sent in _SENTENCE_SPLIT_RE.split(raw_line):
+            cleaned = sent.strip()
+            if cleaned:
+                out.append((line_no, current_heading, cleaned))
+    return out
+
+
+def _candidate_claim_value_tokens(claim: Dict[str, Any], extra_formats: Sequence[str]) -> List[str]:
+    tokens: List[str] = []
+    seen: Set[str] = set()
+    for raw_val in (claim.get("value"), claim.get("expected_value")):
+        if not isinstance(raw_val, (int, float)) or isinstance(raw_val, bool):
+            continue
+        fval = float(raw_val)
+        cands = [f"{fval:.4g}", str(fval), f"{fval:.2f}", f"{fval:.3f}"]
+        if fval.is_integer():
+            cands.append(str(int(fval)))
+        for fmt in extra_formats:
+            try:
+                if fmt.endswith("d"):
+                    cands.append(format(int(round(fval)), fmt))
+                else:
+                    cands.append(format(fval, fmt))
+            except Exception:
+                pass
+        for c in cands:
+            if c and c not in seen:
+                seen.add(c)
+                tokens.append(c)
+    return tokens
+
+
+def _check_post_hoc_rebuttal_disguise(
+    claims: Sequence[Dict[str, Any]],
+    tmpl_text: str,
+    compiled_text: str,
+) -> List[Dict[str, Any]]:
+    rebuttal_claims = [c for c in claims if isinstance(c, dict) and bool(c.get("post_hoc_rebuttal"))]
+    if not rebuttal_claims or (not tmpl_text and not compiled_text):
+        return []
+
+    defects: List[Dict[str, Any]] = []
+    seen_keys: Set[Tuple[str, str, int]] = set()
+    tmpl_body = _strip_references_section(tmpl_text) if tmpl_text else ""
+    compiled_body = _strip_references_section(compiled_text) if compiled_text else ""
+    tmpl_sentences = _iter_sentences_with_headings(tmpl_body) if tmpl_body else []
+    compiled_sentences = _iter_sentences_with_headings(compiled_body) if compiled_body else []
+
+    for claim in rebuttal_claims:
+        cid = str(claim.get("claim_id") or "").strip()
+        if not cid:
+            continue
+        token_rx = re.compile(rf"\{{\{{CLAIM:{re.escape(cid)}(?::([^}}]+))?\}}\}}")
+        fmt_specs = [m.group(1).strip() for m in token_rx.finditer(tmpl_body) if m.group(1)]
+
+        for line_no, heading, sent in tmpl_sentences:
+            if not token_rx.search(sent):
+                continue
+            m = _has_non_negated_preregistered(sent)
+            if m is None and heading and not _POST_HOC_DISCLOSURE_RE.search(sent):
+                m = _has_non_negated_preregistered(heading)
+            if m is not None:
+                key = (cid, m.group(0).lower(), line_no)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    defects.append(
+                        {
+                            "rule": "POST_HOC_DISGUISED_AS_PREREGISTERED",
+                            "severity": "CRITICAL",
+                            "category": "OVERCLAIM",
+                            "claim_id": cid,
+                            "line": line_no,
+                            "detail": (
+                                f"Post-hoc rebuttal claim '{cid}' described as '{m.group(0)}' "
+                                "without negation or post-hoc disclosure"
+                            ),
+                        }
+                    )
+
+        val_tokens = _candidate_claim_value_tokens(claim, fmt_specs)
+        ref_parts = [re.escape(cid)] + [re.escape(tok) for tok in val_tokens]
+        compiled_ref_rx = re.compile(rf"(?<![A-Za-z0-9_.])(?:{'|'.join(ref_parts)})(?!\.[0-9]|[A-Za-z0-9_])")
+        for line_no, heading, sent in compiled_sentences:
+            if not compiled_ref_rx.search(sent):
+                continue
+            m = _has_non_negated_preregistered(sent)
+            if m is None and heading and not _POST_HOC_DISCLOSURE_RE.search(sent):
+                m = _has_non_negated_preregistered(heading)
+            if m is not None:
+                key = (cid, m.group(0).lower(), line_no)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    defects.append(
+                        {
+                            "rule": "POST_HOC_DISGUISED_AS_PREREGISTERED",
+                            "severity": "CRITICAL",
+                            "category": "OVERCLAIM",
+                            "claim_id": cid,
+                            "line": line_no,
+                            "detail": (
+                                f"Post-hoc rebuttal claim '{cid}' described as '{m.group(0)}' "
+                                "without negation or post-hoc disclosure"
+                            ),
+                        }
+                    )
+    return defects
+
 
 PUBLIC_JARGON_RULES: List[Tuple[str, re.Pattern[str]]] = [
     ("HONEST_PAREN", re.compile(r"\(Honest\)", re.IGNORECASE)),
@@ -500,6 +643,14 @@ def validate_defect_tickets(ticket_path: Path) -> Tuple[Optional[Dict[str, Any]]
             defects.append({"rule": "INVALID_DEFECT_TICKET_ITEM", "detail": f"{tid}: invalid status '{st}'"})
         if not ev_p:
             defects.append({"rule": "INVALID_DEFECT_TICKET_ITEM", "detail": f"{tid}: missing evidence_path"})
+        if "rebuttal_spec" in t and t["rebuttal_spec"] is not None and not isinstance(t["rebuttal_spec"], dict):
+            defects.append(
+                {
+                    "rule": "INVALID_DEFECT_TICKET_ITEM",
+                    "severity": "CRITICAL",
+                    "detail": f"{tid}: 'rebuttal_spec' must be a JSON object",
+                }
+            )
         if not isinstance(t.get("blocking"), bool):
             defects.append({"rule": "INVALID_DEFECT_TICKET_ITEM", "detail": f"{tid}: 'blocking' must be boolean"})
         elif t["blocking"] is True and st == "OPEN":
@@ -972,6 +1123,13 @@ def cmd_export_evidence_pack(
             rec["figure_panel_ids"] = [str(p) for p in extra["figure_panel_ids"]]
         if extra.get("table_ref"):
             rec["table_ref"] = str(extra["table_ref"])
+        if "post_hoc_rebuttal" in extra and extra["post_hoc_rebuttal"] is not None:
+            if not isinstance(extra["post_hoc_rebuttal"], bool):
+                claim_errors.append({"claim_id": cid, "error": "claim_meta post_hoc_rebuttal must be boolean"})
+                continue
+            rec["post_hoc_rebuttal"] = extra["post_hoc_rebuttal"]
+        if extra.get("rebuttal_ticket_id"):
+            rec["rebuttal_ticket_id"] = str(extra["rebuttal_ticket_id"]).strip()
         claims_out.append(rec)
 
     if claim_errors or not claims_out:
@@ -1553,6 +1711,8 @@ def cmd_verify_evidence_binding(
                     }
                 )
 
+    defects.extend(_check_post_hoc_rebuttal_disguise(bundle.get("claims") or [], tmpl_text, compiled_text))
+
     # Check 3: Mandatory Null / Negative-Result Non-Omission
     nulls = bundle.get("negative_and_null_findings") or []
     check_binding_presence = bool(tmpl_text or manifest is not None)
@@ -1663,7 +1823,7 @@ def cmd_verify_evidence_binding(
         now_utc = _utc_now_iso()
         for idx, d in enumerate(defects, start=1):
             rule_nm = str(d.get("rule") or "")
-            if "OVERCLAIM" in rule_nm:
+            if "OVERCLAIM" in rule_nm or str(d.get("category") or "") == "OVERCLAIM" or "DISGUISED" in rule_nm:
                 cat = "OVERCLAIM"
             elif "CITATION" in rule_nm or "RETRACTION" in rule_nm:
                 cat = "CITATION_ENTAILMENT"
@@ -1676,7 +1836,7 @@ def cmd_verify_evidence_binding(
                     "target_pillar": "wenshu",
                     "severity": str(d.get("severity") or "HIGH"),
                     "category": cat,
-                    "claim_id": None,
+                    "claim_id": d.get("claim_id"),
                     "evidence_path": str(d.get("file") or _rel_label(bundle_p, root)),
                     "blocking": True,
                     "status": "OPEN",

@@ -2883,6 +2883,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_vr.add_argument("--missing-warn", type=float, default=0.15)
     p_vr.add_argument("--missing-crit", type=float, default=0.20)
     p_vr.add_argument("--cross-lang-r", action="store_true")
+    p_vr.add_argument("--ablation-table", default=None)
+    p_vr.add_argument("--ablation-min-delta", type=float, default=0.005)
+    p_vr.add_argument("--ablation-direction", choices=["maximize", "minimize"], default="maximize")
+    p_vr.add_argument("--strict-ablation", action="store_true")
+    p_vr.add_argument("--label-shuffle-metrics", default=None)
+    p_vr.add_argument("--shuffle-max-auroc", type=float, default=0.58)
+    p_vr.add_argument("--shuffle-max-abs-r", type=float, default=0.15)
     p_vr.add_argument("--output", default=None)
 
     return p
