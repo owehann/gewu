@@ -1694,22 +1694,62 @@ def cmd_verify_evidence_binding(
 
     prose_to_scan = compiled_text if compiled_text else tmpl_text
     body_prose = _strip_references_section(prose_to_scan)
+
+    deck_files: List[Tuple[str, str]] = []
+    for raw_ddir in getattr(args, "deck_dirs", None) or []:
+        ddir = Path(raw_ddir).expanduser().resolve()
+        if not ddir.exists():
+            defects.append({"rule": "DECK_DIR_MISSING", "severity": "HIGH", "detail": str(ddir)})
+            continue
+        for fp in sorted(ddir.rglob("*")):
+            if not fp.is_file():
+                continue
+            nm = fp.name
+            is_deck_doc = (
+                bool(re.match(r"^slide_?\d+_notes\.txt$", nm, re.IGNORECASE))
+                or nm.endswith(".canvas.json")
+                or (nm.startswith("slide_titles") and nm.endswith(".json"))
+            )
+            if not is_deck_doc:
+                continue
+            try:
+                rel_lbl = f"deck/{fp.relative_to(ddir)}"
+            except ValueError:
+                rel_lbl = f"deck/{fp.name}"
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            if fp.name.endswith(".canvas.json"):
+                try:
+                    c_obj = json.loads(txt)
+                    if isinstance(c_obj, dict) and isinstance(c_obj.get("canvas_strings"), list):
+                        txt = "\n".join(str(x) for x in c_obj["canvas_strings"])
+                except Exception:
+                    pass
+            deck_files.append((rel_lbl, txt))
+
+    prose_blocks: List[Tuple[str, str]] = []
+    if body_prose:
+        prose_blocks.append(("manuscript", body_prose))
+    for dlbl, dtxt in deck_files:
+        prose_blocks.append((dlbl, _strip_references_section(dtxt)))
+
     forbidden_terms = [str(t).strip() for t in (dc.get("forbidden_overclaim_terms") or []) if str(t).strip()]
-    if body_prose and forbidden_terms:
-        for term in forbidden_terms:
-            rx = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])", flags=re.IGNORECASE)
-            for m in rx.finditer(body_prose):
-                prefix = body_prose[max(0, m.start() - 48) : m.start()]
-                if _NEGATION_PREFIX_RE.search(prefix):
-                    continue
-                line_no = body_prose[: m.start()].count("\n") + 1
-                defects.append(
-                    {
-                        "rule": "SCOPE_OVERCLAIM_VIOLATION",
-                        "line": line_no,
-                        "detail": f"Term '{m.group(0)}' violates allowed_claim_scope='{scope}'",
-                    }
-                )
+    if forbidden_terms and prose_blocks:
+        for blk_label, blk_text in prose_blocks:
+            for term in forbidden_terms:
+                rx = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])", flags=re.IGNORECASE)
+                for m in rx.finditer(blk_text):
+                    prefix = blk_text[max(0, m.start() - 48) : m.start()]
+                    if _NEGATION_PREFIX_RE.search(prefix):
+                        continue
+                    line_no = blk_text[: m.start()].count("\n") + 1
+                    defects.append(
+                        {
+                            "rule": "SCOPE_OVERCLAIM_VIOLATION",
+                            "file": blk_label,
+                            "line": line_no,
+                            "detail": f"[{blk_label}] Term '{m.group(0)}' violates allowed_claim_scope='{scope}'",
+                        }
+                    )
 
     defects.extend(_check_post_hoc_rebuttal_disguise(bundle.get("claims") or [], tmpl_text, compiled_text))
 
@@ -1753,6 +1793,7 @@ def cmd_verify_evidence_binding(
         privacy_targets.append(("manuscript_compiled.md", compiled_text))
     if defect_tickets_text:
         privacy_targets.append(("defect_tickets.json", defect_tickets_text))
+    privacy_targets.extend(deck_files)
     for label, content in privacy_targets:
         hits = scan_privacy_lines(content.splitlines(), label, None)
         for h in hits:
@@ -1786,6 +1827,7 @@ def cmd_verify_evidence_binding(
             for m in curated_mods
         ]
         public_targets.append(("bundle.curated_modules_provenance", "\n".join(pub_mod_lines)))
+    public_targets.extend(deck_files)
 
     for label, content in public_targets:
         for jh in scan_public_jargon_lines(content.splitlines(), label):

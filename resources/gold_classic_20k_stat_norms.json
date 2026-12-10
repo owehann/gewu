@@ -1,0 +1,984 @@
+{
+  "schema_version": "gewu.gold_classic_20k_stat_norms.v1.0",
+  "source_corpus": "GOLD_CLASSIC_20K (2010-2026, >=137 citations, 0 retracted)",
+  "total_papers": 19645,
+  "code_repo_papers": 1919,
+  "code_repo_rate": 0.0977,
+  "has_code_availability_papers": 4519,
+  "accession_papers": 2954,
+  "accession_rate": 0.1504,
+  "tcga_papers": 2894,
+  "min_citations": 137,
+  "median_citations": 443.0,
+  "tcga_summary": {
+    "n_papers": 2894,
+    "code_repo_papers": 414,
+    "median_citations": 322.0
+  },
+  "top_stat_packages": [
+    {
+      "name": "survival",
+      "count": 9122
+    },
+    {
+      "name": "Seurat",
+      "count": 632
+    },
+    {
+      "name": "DESeq2",
+      "count": 606
+    },
+    {
+      "name": "limma",
+      "count": 484
+    },
+    {
+      "name": "edgeR",
+      "count": 386
+    },
+    {
+      "name": "ggplot2",
+      "count": 376
+    },
+    {
+      "name": "scikit-learn",
+      "count": 199
+    },
+    {
+      "name": "scanpy",
+      "count": 143
+    },
+    {
+      "name": "matplotlib",
+      "count": 109
+    },
+    {
+      "name": "PyTorch",
+      "count": 104
+    },
+    {
+      "name": "igraph",
+      "count": 100
+    },
+    {
+      "name": "TensorFlow",
+      "count": 98
+    },
+    {
+      "name": "seaborn",
+      "count": 90
+    },
+    {
+      "name": "ComplexHeatmap",
+      "count": 83
+    },
+    {
+      "name": "lme4",
+      "count": 83
+    },
+    {
+      "name": "coxph",
+      "count": 70
+    },
+    {
+      "name": "statsmodels",
+      "count": 51
+    },
+    {
+      "name": "SingleR",
+      "count": 42
+    },
+    {
+      "name": "scvi-tools",
+      "count": 39
+    },
+    {
+      "name": "CellChat",
+      "count": 31
+    },
+    {
+      "name": "NicheNet",
+      "count": 24
+    },
+    {
+      "name": "cell2location",
+      "count": 19
+    },
+    {
+      "name": "RCTD",
+      "count": 16
+    },
+    {
+      "name": "COMMOT",
+      "count": 2
+    },
+    {
+      "name": "glmmTMB",
+      "count": 1
+    }
+  ],
+  "top_stat_models": [
+    {
+      "name": "ANOVA",
+      "count": 2597
+    },
+    {
+      "name": "FDR",
+      "count": 2267
+    },
+    {
+      "name": "Wilcoxon",
+      "count": 1830
+    },
+    {
+      "name": "Kaplan-Meier",
+      "count": 1434
+    },
+    {
+      "name": "Bonferroni",
+      "count": 1320
+    },
+    {
+      "name": "Logistic Regression",
+      "count": 1318
+    },
+    {
+      "name": "Mann-Whitney",
+      "count": 1174
+    },
+    {
+      "name": "Cox Proportional Hazards",
+      "count": 1086
+    },
+    {
+      "name": "Cross-Validation",
+      "count": 863
+    },
+    {
+      "name": "Benjamini-Hochberg",
+      "count": 757
+    },
+    {
+      "name": "DESeq2",
+      "count": 606
+    },
+    {
+      "name": "Bootstrap",
+      "count": 605
+    },
+    {
+      "name": "Kruskal-Wallis",
+      "count": 520
+    },
+    {
+      "name": "Linear Mixed Model",
+      "count": 402
+    },
+    {
+      "name": "edgeR",
+      "count": 386
+    },
+    {
+      "name": "Permutation Test",
+      "count": 335
+    },
+    {
+      "name": "Mixed-Effects",
+      "count": 137
+    },
+    {
+      "name": "GLMM",
+      "count": 17
+    },
+    {
+      "name": "QLF",
+      "count": 2
+    }
+  ],
+  "top_batch_tools": [
+    {
+      "name": "ComBat",
+      "count": 746
+    },
+    {
+      "name": "Harmony",
+      "count": 157
+    },
+    {
+      "name": "fastMNN",
+      "count": 41
+    },
+    {
+      "name": "scVI",
+      "count": 39
+    },
+    {
+      "name": "BBKNN",
+      "count": 25
+    },
+    {
+      "name": "limma::removeBatchEffect",
+      "count": 17
+    },
+    {
+      "name": "Seurat CCA",
+      "count": 2
+    }
+  ],
+  "by_archetype": {
+    "ARCH1_MECHANISTIC": {
+      "n_papers": 6989,
+      "code_repo_papers": 692,
+      "code_repo_rate": 0.099,
+      "accession_rate": 0.249,
+      "tcga_papers": 2004,
+      "min_citations": 137,
+      "median_citations": 370.0,
+      "top_packages": [
+        {
+          "name": "survival",
+          "count": 3360
+        },
+        {
+          "name": "Seurat",
+          "count": 372
+        },
+        {
+          "name": "DESeq2",
+          "count": 365
+        },
+        {
+          "name": "limma",
+          "count": 292
+        },
+        {
+          "name": "edgeR",
+          "count": 222
+        },
+        {
+          "name": "ggplot2",
+          "count": 207
+        },
+        {
+          "name": "scikit-learn",
+          "count": 56
+        },
+        {
+          "name": "ComplexHeatmap",
+          "count": 52
+        },
+        {
+          "name": "scanpy",
+          "count": 51
+        },
+        {
+          "name": "igraph",
+          "count": 47
+        },
+        {
+          "name": "matplotlib",
+          "count": 39
+        },
+        {
+          "name": "coxph",
+          "count": 37
+        }
+      ],
+      "top_models": [
+        {
+          "name": "ANOVA",
+          "count": 1770
+        },
+        {
+          "name": "FDR",
+          "count": 1287
+        },
+        {
+          "name": "Wilcoxon",
+          "count": 929
+        },
+        {
+          "name": "Mann-Whitney",
+          "count": 716
+        },
+        {
+          "name": "Kaplan-Meier",
+          "count": 652
+        },
+        {
+          "name": "Bonferroni",
+          "count": 624
+        },
+        {
+          "name": "Benjamini-Hochberg",
+          "count": 400
+        },
+        {
+          "name": "Cox Proportional Hazards",
+          "count": 385
+        },
+        {
+          "name": "DESeq2",
+          "count": 365
+        },
+        {
+          "name": "Logistic Regression",
+          "count": 348
+        },
+        {
+          "name": "Cross-Validation",
+          "count": 314
+        },
+        {
+          "name": "Kruskal-Wallis",
+          "count": 289
+        }
+      ],
+      "top_batch_tools": [
+        {
+          "name": "ComBat",
+          "count": 228
+        },
+        {
+          "name": "Harmony",
+          "count": 62
+        },
+        {
+          "name": "scVI",
+          "count": 10
+        },
+        {
+          "name": "fastMNN",
+          "count": 10
+        },
+        {
+          "name": "limma::removeBatchEffect",
+          "count": 8
+        },
+        {
+          "name": "BBKNN",
+          "count": 7
+        },
+        {
+          "name": "Seurat CCA",
+          "count": 1
+        }
+      ],
+      "expected_method_families": [
+        "PSEUDOBULK_QLF_DESEQ2",
+        "BH_FDR_CORRECTION",
+        "NONPARAMETRIC_RANK_TEST",
+        "MIXED_EFFECTS_GLMM"
+      ],
+      "high_risk_failure_modes": [
+        "Pseudoreplication by testing single cells/spots instead of animal/patient replicates",
+        "Regressing out Slide/Arm collinearity via Harmony or ComBat",
+        "Silent sample exclusion without preregistered QC criteria"
+      ],
+      "batch_collinearity_watch_tools": [
+        "Harmony",
+        "ComBat",
+        "limma::removeBatchEffect",
+        "IntegrateLayers"
+      ]
+    },
+    "ARCH2_METHOD": {
+      "n_papers": 2890,
+      "code_repo_papers": 760,
+      "code_repo_rate": 0.263,
+      "accession_rate": 0.2003,
+      "tcga_papers": 5,
+      "min_citations": 137,
+      "median_citations": 497.0,
+      "top_packages": [
+        {
+          "name": "survival",
+          "count": 302
+        },
+        {
+          "name": "Seurat",
+          "count": 104
+        },
+        {
+          "name": "scikit-learn",
+          "count": 83
+        },
+        {
+          "name": "limma",
+          "count": 82
+        },
+        {
+          "name": "edgeR",
+          "count": 80
+        },
+        {
+          "name": "DESeq2",
+          "count": 78
+        },
+        {
+          "name": "ggplot2",
+          "count": 64
+        },
+        {
+          "name": "matplotlib",
+          "count": 51
+        },
+        {
+          "name": "PyTorch",
+          "count": 48
+        },
+        {
+          "name": "scanpy",
+          "count": 43
+        },
+        {
+          "name": "TensorFlow",
+          "count": 42
+        },
+        {
+          "name": "seaborn",
+          "count": 31
+        }
+      ],
+      "top_models": [
+        {
+          "name": "FDR",
+          "count": 383
+        },
+        {
+          "name": "Wilcoxon",
+          "count": 263
+        },
+        {
+          "name": "Cross-Validation",
+          "count": 257
+        },
+        {
+          "name": "ANOVA",
+          "count": 218
+        },
+        {
+          "name": "Bonferroni",
+          "count": 183
+        },
+        {
+          "name": "Bootstrap",
+          "count": 174
+        },
+        {
+          "name": "Logistic Regression",
+          "count": 141
+        },
+        {
+          "name": "Benjamini-Hochberg",
+          "count": 125
+        },
+        {
+          "name": "Mann-Whitney",
+          "count": 117
+        },
+        {
+          "name": "edgeR",
+          "count": 80
+        },
+        {
+          "name": "DESeq2",
+          "count": 78
+        },
+        {
+          "name": "Permutation Test",
+          "count": 70
+        }
+      ],
+      "top_batch_tools": [
+        {
+          "name": "ComBat",
+          "count": 70
+        },
+        {
+          "name": "Harmony",
+          "count": 27
+        },
+        {
+          "name": "fastMNN",
+          "count": 18
+        },
+        {
+          "name": "scVI",
+          "count": 18
+        },
+        {
+          "name": "BBKNN",
+          "count": 8
+        },
+        {
+          "name": "limma::removeBatchEffect",
+          "count": 5
+        },
+        {
+          "name": "Seurat CCA",
+          "count": 1
+        }
+      ],
+      "expected_method_families": [
+        "CROSS_VALIDATION",
+        "PERMUTATION_BOOTSTRAP",
+        "NONPARAMETRIC_RANK_TEST",
+        "BH_FDR_CORRECTION"
+      ],
+      "high_risk_failure_modes": [
+        "Pre-split scaling/PCA/feature-selection leakage before train_test_split or CV",
+        "Evaluating ablation metrics on non-unit-aggregated observations",
+        "Silent NaN-to-zero dilution biasing failure strata"
+      ],
+      "batch_collinearity_watch_tools": [
+        "Harmony",
+        "ComBat",
+        "BBKNN",
+        "scVI"
+      ]
+    },
+    "ARCH3_CLINICAL": {
+      "n_papers": 4061,
+      "code_repo_papers": 203,
+      "code_repo_rate": 0.05,
+      "accession_rate": 0.0933,
+      "tcga_papers": 41,
+      "min_citations": 137,
+      "median_citations": 554.0,
+      "top_packages": [
+        {
+          "name": "survival",
+          "count": 2236
+        },
+        {
+          "name": "DESeq2",
+          "count": 108
+        },
+        {
+          "name": "Seurat",
+          "count": 91
+        },
+        {
+          "name": "limma",
+          "count": 68
+        },
+        {
+          "name": "ggplot2",
+          "count": 64
+        },
+        {
+          "name": "edgeR",
+          "count": 47
+        },
+        {
+          "name": "scanpy",
+          "count": 31
+        },
+        {
+          "name": "scikit-learn",
+          "count": 30
+        },
+        {
+          "name": "lme4",
+          "count": 25
+        },
+        {
+          "name": "coxph",
+          "count": 21
+        },
+        {
+          "name": "seaborn",
+          "count": 19
+        },
+        {
+          "name": "ComplexHeatmap",
+          "count": 17
+        }
+      ],
+      "top_models": [
+        {
+          "name": "Kaplan-Meier",
+          "count": 681
+        },
+        {
+          "name": "Cox Proportional Hazards",
+          "count": 567
+        },
+        {
+          "name": "Logistic Regression",
+          "count": 521
+        },
+        {
+          "name": "ANOVA",
+          "count": 516
+        },
+        {
+          "name": "Wilcoxon",
+          "count": 474
+        },
+        {
+          "name": "Mann-Whitney",
+          "count": 295
+        },
+        {
+          "name": "Bonferroni",
+          "count": 270
+        },
+        {
+          "name": "FDR",
+          "count": 267
+        },
+        {
+          "name": "Kruskal-Wallis",
+          "count": 157
+        },
+        {
+          "name": "Cross-Validation",
+          "count": 140
+        },
+        {
+          "name": "Linear Mixed Model",
+          "count": 139
+        },
+        {
+          "name": "Bootstrap",
+          "count": 131
+        }
+      ],
+      "top_batch_tools": [
+        {
+          "name": "ComBat",
+          "count": 81
+        },
+        {
+          "name": "Harmony",
+          "count": 34
+        },
+        {
+          "name": "BBKNN",
+          "count": 6
+        },
+        {
+          "name": "limma::removeBatchEffect",
+          "count": 3
+        },
+        {
+          "name": "fastMNN",
+          "count": 2
+        },
+        {
+          "name": "scVI",
+          "count": 1
+        }
+      ],
+      "expected_method_families": [
+        "SURVIVAL_COX_KM",
+        "LOGISTIC_REGRESSION",
+        "CROSS_VALIDATION",
+        "BH_FDR_CORRECTION"
+      ],
+      "high_risk_failure_modes": [
+        "Cox PH models fitted without proportional hazards verification (cox.zph / check_assumptions)",
+        "Retrospective patient exclusion or surrogate endpoint overfitting without GroupKFold/CV",
+        "Claimed cohort sample size N differing from code unit definition"
+      ],
+      "batch_collinearity_watch_tools": [
+        "ComBat",
+        "limma::removeBatchEffect"
+      ]
+    },
+    "ARCH4_ATLAS": {
+      "n_papers": 610,
+      "code_repo_papers": 173,
+      "code_repo_rate": 0.2836,
+      "accession_rate": 0.3098,
+      "tcga_papers": 81,
+      "min_citations": 137,
+      "median_citations": 558.5,
+      "top_packages": [
+        {
+          "name": "survival",
+          "count": 173
+        },
+        {
+          "name": "Seurat",
+          "count": 48
+        },
+        {
+          "name": "DESeq2",
+          "count": 38
+        },
+        {
+          "name": "ggplot2",
+          "count": 31
+        },
+        {
+          "name": "limma",
+          "count": 25
+        },
+        {
+          "name": "scikit-learn",
+          "count": 17
+        },
+        {
+          "name": "edgeR",
+          "count": 16
+        },
+        {
+          "name": "scanpy",
+          "count": 15
+        },
+        {
+          "name": "coxph",
+          "count": 8
+        },
+        {
+          "name": "scvi-tools",
+          "count": 8
+        },
+        {
+          "name": "lme4",
+          "count": 8
+        },
+        {
+          "name": "igraph",
+          "count": 7
+        }
+      ],
+      "top_models": [
+        {
+          "name": "FDR",
+          "count": 223
+        },
+        {
+          "name": "Bonferroni",
+          "count": 149
+        },
+        {
+          "name": "Wilcoxon",
+          "count": 118
+        },
+        {
+          "name": "Logistic Regression",
+          "count": 115
+        },
+        {
+          "name": "Benjamini-Hochberg",
+          "count": 83
+        },
+        {
+          "name": "Linear Mixed Model",
+          "count": 68
+        },
+        {
+          "name": "ANOVA",
+          "count": 65
+        },
+        {
+          "name": "Cross-Validation",
+          "count": 45
+        },
+        {
+          "name": "Cox Proportional Hazards",
+          "count": 44
+        },
+        {
+          "name": "Bootstrap",
+          "count": 41
+        },
+        {
+          "name": "Mann-Whitney",
+          "count": 39
+        },
+        {
+          "name": "DESeq2",
+          "count": 38
+        }
+      ],
+      "top_batch_tools": [
+        {
+          "name": "ComBat",
+          "count": 18
+        },
+        {
+          "name": "Harmony",
+          "count": 10
+        },
+        {
+          "name": "scVI",
+          "count": 8
+        },
+        {
+          "name": "fastMNN",
+          "count": 6
+        },
+        {
+          "name": "BBKNN",
+          "count": 4
+        },
+        {
+          "name": "limma::removeBatchEffect",
+          "count": 1
+        }
+      ],
+      "expected_method_families": [
+        "PSEUDOBULK_QLF_DESEQ2",
+        "MIXED_EFFECTS_GLMM",
+        "BH_FDR_CORRECTION",
+        "NONPARAMETRIC_RANK_TEST"
+      ],
+      "high_risk_failure_modes": [
+        "Batch integration across confounding disease/tissue conditions erasing biology",
+        "Spot/cell-level FindMarkers differential claims reported as patient-level effects",
+        "Unjustified zero-fill across empty tissue compartments"
+      ],
+      "batch_collinearity_watch_tools": [
+        "Harmony",
+        "scVI",
+        "fastMNN",
+        "BBKNN",
+        "Seurat CCA",
+        "IntegrateLayers"
+      ]
+    },
+    "ARCH5_REVIEW": {
+      "n_papers": 5095,
+      "code_repo_papers": 91,
+      "code_repo_rate": 0.0179,
+      "accession_rate": 0.0132,
+      "tcga_papers": 763,
+      "min_citations": 138,
+      "median_citations": 481.0,
+      "top_packages": [
+        {
+          "name": "survival",
+          "count": 3051
+        },
+        {
+          "name": "edgeR",
+          "count": 21
+        },
+        {
+          "name": "TensorFlow",
+          "count": 20
+        },
+        {
+          "name": "DESeq2",
+          "count": 17
+        },
+        {
+          "name": "Seurat",
+          "count": 17
+        },
+        {
+          "name": "limma",
+          "count": 17
+        },
+        {
+          "name": "PyTorch",
+          "count": 14
+        },
+        {
+          "name": "scikit-learn",
+          "count": 13
+        },
+        {
+          "name": "ggplot2",
+          "count": 10
+        },
+        {
+          "name": "lme4",
+          "count": 6
+        },
+        {
+          "name": "igraph",
+          "count": 6
+        },
+        {
+          "name": "scanpy",
+          "count": 3
+        }
+      ],
+      "top_models": [
+        {
+          "name": "Logistic Regression",
+          "count": 193
+        },
+        {
+          "name": "FDR",
+          "count": 107
+        },
+        {
+          "name": "Cross-Validation",
+          "count": 107
+        },
+        {
+          "name": "Bonferroni",
+          "count": 94
+        },
+        {
+          "name": "Cox Proportional Hazards",
+          "count": 77
+        },
+        {
+          "name": "Wilcoxon",
+          "count": 46
+        },
+        {
+          "name": "Kaplan-Meier",
+          "count": 45
+        },
+        {
+          "name": "Linear Mixed Model",
+          "count": 43
+        },
+        {
+          "name": "Bootstrap",
+          "count": 37
+        },
+        {
+          "name": "ANOVA",
+          "count": 28
+        },
+        {
+          "name": "edgeR",
+          "count": 21
+        },
+        {
+          "name": "Benjamini-Hochberg",
+          "count": 19
+        }
+      ],
+      "top_batch_tools": [
+        {
+          "name": "ComBat",
+          "count": 349
+        },
+        {
+          "name": "Harmony",
+          "count": 24
+        },
+        {
+          "name": "fastMNN",
+          "count": 5
+        },
+        {
+          "name": "scVI",
+          "count": 2
+        }
+      ],
+      "expected_method_families": [
+        "BH_FDR_CORRECTION",
+        "NONPARAMETRIC_RANK_TEST"
+      ],
+      "high_risk_failure_modes": [
+        "Asserting pooled meta-analytic FDR/regression claims without reproducible script backing",
+        "Unverified sample counts across summarized studies"
+      ],
+      "batch_collinearity_watch_tools": [
+        "ComBat"
+      ]
+    }
+  }
+}

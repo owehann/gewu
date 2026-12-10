@@ -44,6 +44,7 @@ import evidence_pack  # noqa: E402
 import forensics_ext  # noqa: E402
 import r_forensics  # noqa: E402
 import recompute_oracle  # noqa: E402
+import semantic_lineage  # noqa: E402
 import world_model  # noqa: E402
 
 BANNED_HYPE_PATTERNS = [
@@ -2772,6 +2773,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_veb.add_argument("--ledger", default=None)
     p_veb.add_argument("--template", default=None)
     p_veb.add_argument("--compiled", default=None)
+    p_veb.add_argument("--deck-dirs", nargs="*", default=[], help="Optional presentation deck directories (notes, .canvas.json, titles) to verify")
     p_veb.add_argument("--defect-tickets", default=None)
     p_veb.add_argument("--emit-defect-tickets", default=None)
     p_veb.add_argument("--output", default=None)
@@ -2892,6 +2894,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_vr.add_argument("--shuffle-max-abs-r", type=float, default=0.15)
     p_vr.add_argument("--output", default=None)
 
+    p_al = sub.add_parser("audit-lineage", help="Audit statistical method lineage across CLAIMS_LEDGER and .py/.R scripts")
+    p_al.add_argument("--scripts-dir", required=True)
+    p_al.add_argument("--ledger", default=None)
+    p_al.add_argument("--archetype", default=None, help="Optional paper archetype (e.g., ARCH1_MECHANISTIC, ARCH3_CLINICAL)")
+    p_al.add_argument("--output", default=None)
+
     return p
 
 
@@ -2924,6 +2932,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "run-calibration": cmd_run_calibration,
         "audit-endpoint-drift": cmd_audit_endpoint_drift,
         "verify-recompute": recompute_oracle.cmd_verify_recompute,
+        "audit-lineage": semantic_lineage.cmd_audit_lineage,
     }
     return int(dispatch[args.command](args))
 

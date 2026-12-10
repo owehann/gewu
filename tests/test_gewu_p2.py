@@ -43,7 +43,8 @@ class GewuP2TestSuite(unittest.TestCase):
         parser = gewu_cli.build_parser()
         sub_actions = [a for a in parser._actions if getattr(a, "choices", None) is not None and "verify-recompute" in a.choices]
         self.assertEqual(len(sub_actions), 1)
-        self.assertEqual(len(sub_actions[0].choices), 25)
+        self.assertEqual(len(sub_actions[0].choices), 26)
+        self.assertIn("audit-lineage", sub_actions[0].choices)
 
     def test_p2_02_verify_recompute_ols_unit_aggregation_and_failure_modes(self) -> None:
         # 1) Clean dataset with repeated sub-rows per unit + covariate (age)
