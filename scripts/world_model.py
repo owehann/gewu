@@ -321,6 +321,79 @@ CREATE VIRTUAL TABLE IF NOT EXISTS domain_kb_fts USING fts5(
     domain,
     content
 );
+
+CREATE TABLE IF NOT EXISTS hypothesis_candidates (
+    hypothesis_id TEXT PRIMARY KEY,
+    problem_id TEXT DEFAULT '',
+    domain TEXT NOT NULL,
+    round_index INTEGER NOT NULL DEFAULT 1,
+    category TEXT NOT NULL CHECK (category IN (
+        'MECHANISTIC_OR_METHOD',
+        'ARTIFACT_CONFOUNDER',
+        'CONSERVATIVE_NULL'
+    )),
+    title TEXT NOT NULL,
+    statement TEXT NOT NULL,
+    mechanism_tags_json TEXT NOT NULL DEFAULT '[]',
+    sub_assumptions_json TEXT NOT NULL DEFAULT '[]',
+    anomalies_explained_json TEXT NOT NULL DEFAULT '[]',
+    falsification_simulation TEXT NOT NULL DEFAULT '',
+    differentiation_note TEXT NOT NULL DEFAULT '',
+    falsified_prior_hit TEXT NOT NULL DEFAULT '',
+    reflection_status TEXT NOT NULL CHECK (reflection_status IN (
+        'ELIGIBLE',
+        'VETOED_SUB_ASSUMPTION',
+        'VETOED_FALSIFIED_PRIOR',
+        'REDUNDANT_CLUSTER_MERGED'
+    )),
+    cluster_id TEXT NOT NULL DEFAULT '',
+    elo_rating REAL NOT NULL DEFAULT 1200.0,
+    matches_played INTEGER NOT NULL DEFAULT 0,
+    wins INTEGER NOT NULL DEFAULT 0,
+    losses INTEGER NOT NULL DEFAULT 0,
+    draws INTEGER NOT NULL DEFAULT 0,
+    parent_ids_json TEXT NOT NULL DEFAULT '[]',
+    evolution_operator TEXT NOT NULL DEFAULT 'INITIAL' CHECK (evolution_operator IN (
+        'INITIAL',
+        'GROUNDING',
+        'COMBINATION',
+        'SIMPLIFICATION',
+        'OUT_OF_BOX'
+    )),
+    addressed_pitfalls_json TEXT NOT NULL DEFAULT '[]',
+    source_dois_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hypothesis_debates (
+    match_id TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    round_index INTEGER NOT NULL DEFAULT 1,
+    hypothesis_a TEXT NOT NULL,
+    hypothesis_b TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('A_WIN', 'B_WIN', 'DRAW')),
+    k_factor REAL NOT NULL,
+    elo_a_before REAL NOT NULL,
+    elo_a_after REAL NOT NULL,
+    elo_b_before REAL NOT NULL,
+    elo_b_after REAL NOT NULL,
+    failure_tags_json TEXT NOT NULL DEFAULT '[]',
+    rationale TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hypothesis_meta_reviews (
+    meta_id TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    round_index INTEGER NOT NULL DEFAULT 1,
+    top_hypothesis_ids_json TEXT NOT NULL DEFAULT '[]',
+    orthogonal_clusters_count INTEGER NOT NULL DEFAULT 0,
+    recurring_failure_modes_json TEXT NOT NULL DEFAULT '[]',
+    next_round_constraints_json TEXT NOT NULL DEFAULT '[]',
+    selected_primary_id TEXT NOT NULL DEFAULT '',
+    selected_control_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
 """
 
 

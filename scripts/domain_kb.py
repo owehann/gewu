@@ -7,6 +7,7 @@ InsightPro Adapter for Gewu (格物) Empirical Research OS (100% Python 3.9+ std
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
 import json
 import os
@@ -14,7 +15,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from urllib import parse as urllib_parse
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -51,6 +52,36 @@ REPLICATION_STATUSES: Tuple[str, ...] = (
     "FALSIFIED",
     "NOT_EVALUABLE",
 )
+HYPOTHESIS_CATEGORIES: Tuple[str, ...] = (
+    "MECHANISTIC_OR_METHOD",
+    "ARTIFACT_CONFOUNDER",
+    "CONSERVATIVE_NULL",
+)
+REFLECTION_STATUSES: Tuple[str, ...] = (
+    "ELIGIBLE",
+    "VETOED_SUB_ASSUMPTION",
+    "VETOED_FALSIFIED_PRIOR",
+    "REDUNDANT_CLUSTER_MERGED",
+)
+EVOLUTION_OPERATORS: Tuple[str, ...] = (
+    "INITIAL",
+    "GROUNDING",
+    "COMBINATION",
+    "SIMPLIFICATION",
+    "OUT_OF_BOX",
+)
+DEBATE_OUTCOMES: Tuple[str, ...] = ("A_WIN", "B_WIN", "DRAW")
+
+_SHORT_STOPWORDS: Set[str] = {
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "both", "but",
+    "by", "can", "could", "did", "do", "does", "for", "from", "had", "has",
+    "have", "how", "in", "into", "is", "it", "its", "may", "might", "more",
+    "most", "no", "nor", "not", "of", "on", "or", "our", "out", "over", "per",
+    "should", "so", "such", "than", "that", "the", "their", "them", "then",
+    "there", "these", "they", "this", "those", "through", "to", "under", "up",
+    "use", "used", "using", "via", "was", "we", "were", "what", "when",
+    "where", "which", "who", "will", "with", "within", "without", "would",
+}
 
 
 def _utc_now_iso() -> str:
@@ -91,7 +122,7 @@ def _parse_str_list(raw: Optional[str]) -> List[str]:
 
 
 def _ensure_kb_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(world_model.SCHEMA_SQL)
+    world_model.ensure_schema(conn)
 
 
 def _refresh_fts(
@@ -561,6 +592,89 @@ def _load_kb_rows(db_path: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, A
         conn.close()
 
 
+def _load_tournament_summary(db_path: Path) -> Optional[Dict[str, Any]]:
+    conn = world_model._connect(db_path)
+    try:
+        _ensure_kb_schema(conn)
+        cands = conn.execute(
+            "SELECT * FROM hypothesis_candidates ORDER BY domain, elo_rating DESC, wins DESC, hypothesis_id ASC"
+        ).fetchall()
+        if not cands:
+            return None
+        debates_count = int(conn.execute("SELECT COUNT(*) FROM hypothesis_debates").fetchone()[0])
+        meta_rows = conn.execute(
+            "SELECT * FROM hypothesis_meta_reviews ORDER BY domain, round_index DESC, created_at DESC, rowid DESC"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    latest_meta_by_domain: Dict[str, Dict[str, Any]] = {}
+    for mr in meta_rows:
+        dom = str(mr["domain"])
+        if dom not in latest_meta_by_domain:
+            latest_meta_by_domain[dom] = {
+                "meta_id": str(mr["meta_id"]),
+                "round_index": int(mr["round_index"]),
+                "orthogonal_clusters_count": int(mr["orthogonal_clusters_count"]),
+                "selected_primary_id": str(mr["selected_primary_id"]),
+                "selected_control_id": str(mr["selected_control_id"]),
+                "recurring_failure_modes": json.loads(mr["recurring_failure_modes_json"] or "[]"),
+                "next_round_constraints": json.loads(mr["next_round_constraints_json"] or "[]"),
+            }
+
+    domain_buckets: Dict[str, List[Dict[str, Any]]] = {}
+    eligible_total = 0
+    vetoed_total = 0
+    merged_total = 0
+    for r in cands:
+        dom = str(r["domain"])
+        rstatus = str(r["reflection_status"])
+        if rstatus == "ELIGIBLE":
+            eligible_total += 1
+        elif rstatus == "REDUNDANT_CLUSTER_MERGED":
+            merged_total += 1
+        else:
+            vetoed_total += 1
+        if dom not in domain_buckets:
+            domain_buckets[dom] = []
+        domain_buckets[dom].append(
+            {
+                "hypothesis_id": str(r["hypothesis_id"]),
+                "category": str(r["category"]),
+                "title": str(r["title"]),
+                "reflection_status": rstatus,
+                "cluster_id": str(r["cluster_id"]),
+                "elo_rating": round(float(r["elo_rating"]), 2),
+                "matches_played": int(r["matches_played"]),
+                "wins": int(r["wins"]),
+                "losses": int(r["losses"]),
+                "draws": int(r["draws"]),
+                "evolution_operator": str(r["evolution_operator"]),
+            }
+        )
+
+    domains_summary: Dict[str, Any] = {}
+    for dom in sorted(domain_buckets.keys()):
+        items = domain_buckets[dom]
+        elig_items = [x for x in items if x["reflection_status"] == "ELIGIBLE"]
+        domains_summary[dom] = {
+            "total_candidates": len(items),
+            "eligible_count": len(elig_items),
+            "top_candidates": elig_items[:5],
+            "latest_meta_review": latest_meta_by_domain.get(dom),
+        }
+
+    return {
+        "total_candidates": len(cands),
+        "eligible_count": eligible_total,
+        "vetoed_count": vetoed_total,
+        "merged_count": merged_total,
+        "debates_count": debates_count,
+        "meta_reviews_count": len(meta_rows),
+        "domains": domains_summary,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Subcommand: condense
 # ---------------------------------------------------------------------------
@@ -632,6 +746,9 @@ def cmd_condense(args: argparse.Namespace) -> int:
             "verified_doi_count": len(verified_dois),
         },
     }
+    tournament_summary = _load_tournament_summary(db_path)
+    if tournament_summary is not None:
+        payload["hypothesis_tournament_summary"] = tournament_summary
     payload["kb_sha256"] = evidence_pack.canonical_payload_sha256(payload, "kb_sha256")
 
     out_p = Path(args.output).resolve()
@@ -752,6 +869,9 @@ def cmd_export_context(args: argparse.Namespace) -> int:
         "verified_dois": verified_dois,
         "external_adapters_used": adapters_used,
     }
+    tournament_summary = _load_tournament_summary(db_path)
+    if tournament_summary is not None:
+        ctx["hypothesis_tournament_summary"] = tournament_summary
     ctx["kb_sha256"] = evidence_pack.canonical_payload_sha256(ctx, "kb_sha256")
 
     serialized = json.dumps(ctx, indent=2, ensure_ascii=False) + "\n"
@@ -1061,6 +1181,1150 @@ def cmd_import_insightpro(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Phase P8: 6-Role AI Co-Scientist Hypothesis Tournament Engine
+# ---------------------------------------------------------------------------
+def _parse_any_str_list(raw: Any) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        seen: Set[str] = set()
+        items: List[str] = []
+        for x in raw:
+            cleaned = str(x).strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                items.append(cleaned)
+        return items
+    return _parse_str_list(str(raw))
+
+
+def _load_json_payload(raw_arg: str) -> Any:
+    txt = str(raw_arg or "").strip()
+    if not txt:
+        return None
+    if txt.startswith("[") or txt.startswith("{"):
+        return json.loads(txt)
+    p = Path(txt).expanduser().resolve()
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _parse_sub_assumptions(raw_val: Any) -> List[Dict[str, str]]:
+    if raw_val is None:
+        return []
+    if isinstance(raw_val, str):
+        txt = raw_val.strip()
+        if not txt:
+            return []
+        parsed = _load_json_payload(txt)
+    else:
+        parsed = raw_val
+    if not isinstance(parsed, list):
+        raise ValueError("sub_assumptions must be a JSON list of objects")
+    allowed = {"VERIFIED", "UNTESTED", "FALSIFIED"}
+    cleaned: List[Dict[str, str]] = []
+    for idx, item in enumerate(parsed, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"sub_assumptions[{idx}] must be an object")
+        premise = str(item.get("premise") or "").strip()
+        status = str(item.get("status") or "UNTESTED").strip().upper()
+        if status not in allowed:
+            raise ValueError(f"sub_assumptions[{idx}] has invalid status '{status}'")
+        cleaned.append({"premise": premise, "status": status})
+    return cleaned
+
+
+def _content_word_tokens(text: str) -> Set[str]:
+    parts = re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", str(text or "").lower())
+    out: Set[str] = set()
+    for p in parts:
+        if re.search(r"[\u4e00-\u9fff]", p):
+            if len(p) == 1:
+                out.add(p)
+            else:
+                for i in range(len(p) - 1):
+                    out.add(p[i : i + 2])
+        else:
+            if len(p) <= 2 or p in _SHORT_STOPWORDS:
+                continue
+            out.add(p)
+    return out
+
+
+def _hypothesis_proximity_tokens(
+    title: str, statement: str, mechanism_tags: Sequence[str]
+) -> Set[str]:
+    toks = _content_word_tokens(f"{title} {statement}")
+    for tag in mechanism_tags:
+        t = str(tag or "").strip().lower()
+        if t:
+            toks.add(f"tag:{t}")
+    return toks
+
+
+def _jaccard_similarity(toks_a: Set[str], toks_b: Set[str]) -> float:
+    if not toks_a or not toks_b:
+        return 0.0
+    union = toks_a | toks_b
+    if not union:
+        return 0.0
+    return float(len(toks_a & toks_b)) / float(len(union))
+
+
+def _evaluate_reflection_3knife(
+    conn: sqlite3.Connection,
+    domain: str,
+    category: str,
+    title: str,
+    statement: str,
+    mechanism_tags: Sequence[str],
+    sub_assumptions: Sequence[Dict[str, str]],
+    falsification_simulation: str,
+    differentiation_note: str,
+    allow_incomplete: bool,
+) -> Tuple[bool, str, str, float, str]:
+    # Knife 3: Observation & Simulation Completeness
+    if category == "MECHANISTIC_OR_METHOD" and not falsification_simulation.strip() and not allow_incomplete:
+        return (
+            False,
+            "REJECTED",
+            "",
+            0.0,
+            "MECHANISTIC_OR_METHOD hypothesis requires non-empty falsification_simulation unless --allow-incomplete",
+        )
+
+    reflection_status = "ELIGIBLE"
+    # Knife 1: Deep Verification
+    if any(sa.get("status") == "FALSIFIED" for sa in sub_assumptions):
+        reflection_status = "VETOED_SUB_ASSUMPTION"
+
+    # Knife 2: Falsified-Prior Guard
+    cand_toks = _content_word_tokens(" ".join([title, statement] + list(mechanism_tags)))
+    falsified_rows = conn.execute(
+        "SELECT insight_id, claim_text, mechanism FROM domain_insights "
+        "WHERE domain = ? AND local_replication_status = 'FALSIFIED' ORDER BY insight_id ASC",
+        (domain,),
+    ).fetchall()
+    best_overlap = 0.0
+    best_insight_id = ""
+    for row in falsified_rows:
+        claim_txt = str(row["claim_text"] or "")
+        mech_txt = str(row["mechanism"] or "")
+        ov_claim = _jaccard_similarity(cand_toks, _content_word_tokens(claim_txt))
+        ov_both = _jaccard_similarity(cand_toks, _content_word_tokens(f"{claim_txt} {mech_txt}"))
+        ov = max(ov_claim, ov_both)
+        if ov > best_overlap:
+            best_overlap = ov
+            best_insight_id = str(row["insight_id"])
+
+    falsified_prior_hit = ""
+    if best_overlap >= 0.45 and not differentiation_note.strip():
+        falsified_prior_hit = best_insight_id
+        if reflection_status == "ELIGIBLE":
+            reflection_status = "VETOED_FALSIFIED_PRIOR"
+
+    return True, reflection_status, falsified_prior_hit, round(best_overlap, 6), ""
+
+
+def _insert_hypothesis_row(
+    conn: sqlite3.Connection,
+    *,
+    hypothesis_id: str,
+    problem_id: str,
+    domain: str,
+    round_index: int,
+    category: str,
+    title: str,
+    statement: str,
+    mechanism_tags: Sequence[str],
+    sub_assumptions: Sequence[Dict[str, str]],
+    anomalies_explained: Sequence[str],
+    falsification_simulation: str,
+    differentiation_note: str,
+    falsified_prior_hit: str,
+    reflection_status: str,
+    elo_rating: float,
+    parent_ids: Sequence[str],
+    evolution_operator: str,
+    addressed_pitfalls: Sequence[str],
+    source_dois: Sequence[str],
+    created_at: str,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO hypothesis_candidates (
+            hypothesis_id, problem_id, domain, round_index, category, title, statement,
+            mechanism_tags_json, sub_assumptions_json, anomalies_explained_json,
+            falsification_simulation, differentiation_note, falsified_prior_hit,
+            reflection_status, cluster_id, elo_rating, matches_played, wins, losses,
+            draws, parent_ids_json, evolution_operator, addressed_pitfalls_json,
+            source_dois_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 0, 0, 0, 0, ?, ?, ?, ?, ?)
+        ON CONFLICT(hypothesis_id) DO UPDATE SET
+            problem_id=excluded.problem_id,
+            domain=excluded.domain,
+            round_index=excluded.round_index,
+            category=excluded.category,
+            title=excluded.title,
+            statement=excluded.statement,
+            mechanism_tags_json=excluded.mechanism_tags_json,
+            sub_assumptions_json=excluded.sub_assumptions_json,
+            anomalies_explained_json=excluded.anomalies_explained_json,
+            falsification_simulation=excluded.falsification_simulation,
+            differentiation_note=excluded.differentiation_note,
+            falsified_prior_hit=excluded.falsified_prior_hit,
+            reflection_status=excluded.reflection_status,
+            cluster_id=excluded.cluster_id,
+            elo_rating=excluded.elo_rating,
+            matches_played=0,
+            wins=0,
+            losses=0,
+            draws=0,
+            parent_ids_json=excluded.parent_ids_json,
+            evolution_operator=excluded.evolution_operator,
+            addressed_pitfalls_json=excluded.addressed_pitfalls_json,
+            source_dois_json=excluded.source_dois_json,
+            created_at=excluded.created_at
+        """,
+        (
+            hypothesis_id,
+            problem_id,
+            domain,
+            int(round_index),
+            category,
+            title,
+            statement,
+            json.dumps(list(mechanism_tags), ensure_ascii=False),
+            json.dumps(list(sub_assumptions), ensure_ascii=False),
+            json.dumps(list(anomalies_explained), ensure_ascii=False),
+            falsification_simulation,
+            differentiation_note,
+            falsified_prior_hit,
+            reflection_status,
+            float(elo_rating),
+            json.dumps(list(parent_ids), ensure_ascii=False),
+            evolution_operator,
+            json.dumps(list(addressed_pitfalls), ensure_ascii=False),
+            json.dumps(list(source_dois), ensure_ascii=False),
+            created_at,
+        ),
+    )
+
+
+def cmd_register_hypothesis(args: argparse.Namespace) -> int:
+    raw_items: List[Dict[str, Any]] = []
+    if args.hypotheses_json:
+        try:
+            loaded = _load_json_payload(args.hypotheses_json)
+        except Exception as exc:
+            _write_json_out({"status": "REJECTED", "error": f"Invalid --hypotheses-json: {exc}"}, args.output)
+            return 1
+        if isinstance(loaded, dict) and isinstance(loaded.get("hypotheses"), list):
+            raw_items = list(loaded.get("hypotheses") or [])
+        elif isinstance(loaded, list):
+            raw_items = list(loaded)
+        else:
+            _write_json_out(
+                {"status": "REJECTED", "error": "--hypotheses-json must be a JSON array or {'hypotheses': [...]}"},
+                args.output,
+            )
+            return 1
+    else:
+        raw_items = [
+            {
+                "hypothesis_id": args.hypothesis_id,
+                "domain": args.domain,
+                "problem_id": args.problem_id,
+                "round_index": args.round,
+                "category": args.category,
+                "title": args.title,
+                "statement": args.statement,
+                "mechanism_tags": args.mechanism_tags,
+                "sub_assumptions": args.sub_assumptions_json,
+                "anomalies_explained": args.anomalies_explained,
+                "falsification_simulation": args.falsification_simulation,
+                "differentiation_note": args.differentiation_note,
+                "source_dois": args.source_dois,
+            }
+        ]
+
+    if not raw_items:
+        _write_json_out({"status": "REJECTED", "error": "No hypothesis items supplied"}, args.output)
+        return 1
+
+    db_path = Path(args.db).resolve()
+    now = _utc_now_iso()
+    conn = world_model._connect(db_path)
+    recorded: List[Dict[str, Any]] = []
+    try:
+        _ensure_kb_schema(conn)
+        with conn:
+            for idx, item in enumerate(raw_items, start=1):
+                if not isinstance(item, dict):
+                    _write_json_out(
+                        {"status": "REJECTED", "error": f"Item {idx} must be a JSON object"},
+                        args.output,
+                    )
+                    return 1
+                hid = str(item.get("hypothesis_id") or "").strip()
+                dom_val = item.get("domain")
+                if dom_val is None or not str(dom_val).strip():
+                    dom_val = args.domain
+                domain = str(dom_val or "").strip()
+                prob_val = item.get("problem_id")
+                if prob_val is None:
+                    prob_val = args.problem_id
+                problem_id = str(prob_val or "").strip()
+
+                round_val = item.get("round_index")
+                if round_val is None:
+                    round_val = item.get("round")
+                if round_val is None:
+                    round_val = args.round
+                round_index = int(round_val)
+
+                cat_val = item.get("category")
+                if cat_val is None:
+                    cat_val = args.category
+                category = str(cat_val or "").strip()
+                title = str(item.get("title") or "").strip()
+                statement = str(item.get("statement") or "").strip()
+
+                if not hid or not domain or not title or not statement:
+                    raise ValueError(
+                        f"Item {idx} requires non-empty hypothesis_id, domain, title, and statement"
+                    )
+                if category not in HYPOTHESIS_CATEGORIES:
+                    raise ValueError(
+                        f"Item '{hid}' has invalid category '{category}'; expected one of {HYPOTHESIS_CATEGORIES}"
+                    )
+
+                mech_tags = _parse_any_str_list(item.get("mechanism_tags"))
+                raw_sa = item.get("sub_assumptions")
+                if raw_sa is None:
+                    raw_sa = item.get("sub_assumptions_json")
+                sub_assumptions = _parse_sub_assumptions(raw_sa)
+                anomalies = _parse_any_str_list(item.get("anomalies_explained"))
+                falsif_sim = str(item.get("falsification_simulation") or "").strip()
+                diff_note = str(item.get("differentiation_note") or "").strip()
+                source_dois = _parse_any_str_list(item.get("source_dois"))
+
+                ok, refl_status, prior_hit, prior_overlap, err_msg = _evaluate_reflection_3knife(
+                    conn=conn,
+                    domain=domain,
+                    category=category,
+                    title=title,
+                    statement=statement,
+                    mechanism_tags=mech_tags,
+                    sub_assumptions=sub_assumptions,
+                    falsification_simulation=falsif_sim,
+                    differentiation_note=diff_note,
+                    allow_incomplete=bool(args.allow_incomplete),
+                )
+                if not ok:
+                    raise ValueError(err_msg)
+
+                _insert_hypothesis_row(
+                    conn,
+                    hypothesis_id=hid,
+                    problem_id=problem_id,
+                    domain=domain,
+                    round_index=round_index,
+                    category=category,
+                    title=title,
+                    statement=statement,
+                    mechanism_tags=mech_tags,
+                    sub_assumptions=sub_assumptions,
+                    anomalies_explained=anomalies,
+                    falsification_simulation=falsif_sim,
+                    differentiation_note=diff_note,
+                    falsified_prior_hit=prior_hit,
+                    reflection_status=refl_status,
+                    elo_rating=1200.0,
+                    parent_ids=[],
+                    evolution_operator="INITIAL",
+                    addressed_pitfalls=[],
+                    source_dois=source_dois,
+                    created_at=now,
+                )
+                recorded.append(
+                    {
+                        "hypothesis_id": hid,
+                        "domain": domain,
+                        "round_index": round_index,
+                        "category": category,
+                        "reflection_status": refl_status,
+                        "falsified_prior_hit": prior_hit,
+                        "falsified_prior_overlap": prior_overlap,
+                        "elo_rating": 1200.0,
+                    }
+                )
+    except Exception as exc:
+        _write_json_out({"status": "REJECTED", "error": str(exc)}, args.output)
+        return 1
+    finally:
+        conn.close()
+
+    out_payload: Dict[str, Any] = {
+        "status": "HYPOTHESIS_REGISTERED",
+        "registered_count": len(recorded),
+        "results": recorded,
+        "db": str(db_path),
+    }
+    if len(recorded) == 1:
+        out_payload.update(recorded[0])
+    _write_json_out(out_payload, args.output)
+    return 0
+
+
+def cmd_cluster_proximity(args: argparse.Namespace) -> int:
+    db_path = Path(args.db).resolve()
+    if not db_path.exists():
+        _write_json_out({"status": "DB_MISSING", "db": str(db_path)}, args.output)
+        return 1
+    domain = str(args.domain or "").strip()
+    if not domain:
+        _write_json_out({"status": "REJECTED", "error": "--domain must be non-empty"}, args.output)
+        return 1
+    sim_threshold = float(args.sim_threshold)
+    if not (0.0 <= sim_threshold <= 1.0):
+        _write_json_out({"status": "REJECTED", "error": "--sim-threshold must lie in [0, 1]"}, args.output)
+        return 1
+
+    conn = world_model._connect(db_path)
+    try:
+        _ensure_kb_schema(conn)
+        rows = conn.execute(
+            "SELECT * FROM hypothesis_candidates WHERE domain = ? AND reflection_status = 'ELIGIBLE' "
+            "ORDER BY hypothesis_id ASC",
+            (domain,),
+        ).fetchall()
+
+        items: List[Dict[str, Any]] = []
+        tok_map: Dict[str, Set[str]] = {}
+        for r in rows:
+            hid = str(r["hypothesis_id"])
+            tags = json.loads(r["mechanism_tags_json"] or "[]")
+            anoms = json.loads(r["anomalies_explained_json"] or "[]")
+            tok_map[hid] = _hypothesis_proximity_tokens(str(r["title"]), str(r["statement"]), tags)
+            items.append(
+                {
+                    "hypothesis_id": hid,
+                    "category": str(r["category"]),
+                    "elo_rating": float(r["elo_rating"]),
+                    "anomalies_count": len(anoms),
+                }
+            )
+
+        adj: Dict[str, Set[str]] = {it["hypothesis_id"]: set() for it in items}
+        pairwise: List[Dict[str, Any]] = []
+        for i in range(len(items)):
+            for j in range(i + 1, len(items)):
+                ha = items[i]["hypothesis_id"]
+                hb = items[j]["hypothesis_id"]
+                sim = _jaccard_similarity(tok_map[ha], tok_map[hb])
+                pairwise.append({"hypothesis_a": ha, "hypothesis_b": hb, "jaccard": round(sim, 6)})
+                if sim >= sim_threshold:
+                    adj[ha].add(hb)
+                    adj[hb].add(ha)
+
+        by_id = {it["hypothesis_id"]: it for it in items}
+        visited: Set[str] = set()
+        raw_components: List[List[Dict[str, Any]]] = []
+        for it in items:
+            start = it["hypothesis_id"]
+            if start in visited:
+                continue
+            stack = [start]
+            comp_ids: List[str] = []
+            visited.add(start)
+            while stack:
+                cur = stack.pop()
+                comp_ids.append(cur)
+                for nxt in sorted(adj[cur]):
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        stack.append(nxt)
+            comp_items = [by_id[cid] for cid in comp_ids]
+            comp_items.sort(key=lambda x: (-x["elo_rating"], -x["anomalies_count"], x["hypothesis_id"]))
+            raw_components.append(comp_items)
+
+        raw_components.sort(key=lambda comp: min(x["hypothesis_id"] for x in comp))
+
+        clusters_out: List[Dict[str, Any]] = []
+        merged_count = 0
+        with conn:
+            for idx, comp in enumerate(raw_components, start=1):
+                cid = f"CLUST_{idx:02d}"
+                rep = comp[0]
+                merged_ids: List[str] = []
+                for member in comp:
+                    mid = member["hypothesis_id"]
+                    conn.execute(
+                        "UPDATE hypothesis_candidates SET cluster_id = ? WHERE hypothesis_id = ?",
+                        (cid, mid),
+                    )
+                    if not args.no_merge and mid != rep["hypothesis_id"]:
+                        conn.execute(
+                            "UPDATE hypothesis_candidates SET reflection_status = 'REDUNDANT_CLUSTER_MERGED' "
+                            "WHERE hypothesis_id = ?",
+                            (mid,),
+                        )
+                        merged_ids.append(mid)
+                        merged_count += 1
+                clusters_out.append(
+                    {
+                        "cluster_id": cid,
+                        "representative_id": rep["hypothesis_id"],
+                        "representative_category": rep["category"],
+                        "member_ids": [m["hypothesis_id"] for m in comp],
+                        "merged_ids": merged_ids,
+                    }
+                )
+
+        surviving = conn.execute(
+            "SELECT hypothesis_id, category, cluster_id FROM hypothesis_candidates "
+            "WHERE domain = ? AND reflection_status = 'ELIGIBLE' ORDER BY hypothesis_id ASC",
+            (domain,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    distinct_clusters = sorted({str(r["cluster_id"]) for r in surviving if str(r["cluster_id"]).strip()})
+    orthogonal_clusters_count = len(distinct_clusters)
+    has_control = any(
+        str(r["category"]) in {"ARTIFACT_CONFOUNDER", "CONSERVATIVE_NULL"} for r in surviving
+    )
+    diversity_gate_passed = bool(orthogonal_clusters_count >= 2 and has_control)
+
+    _write_json_out(
+        {
+            "status": "PROXIMITY_CLUSTERED",
+            "domain": domain,
+            "sim_threshold": sim_threshold,
+            "merged_applied": not bool(args.no_merge),
+            "eligible_before": len(items),
+            "eligible_after": len(surviving),
+            "merged_count": merged_count,
+            "orthogonal_clusters_count": orthogonal_clusters_count,
+            "has_control_or_null": has_control,
+            "diversity_gate_passed": diversity_gate_passed,
+            "clusters": clusters_out,
+            "pairwise_similarities": pairwise,
+        },
+        args.output,
+    )
+    return 0
+
+
+def cmd_record_debate(args: argparse.Namespace) -> int:
+    db_path = Path(args.db).resolve()
+    if not db_path.exists():
+        _write_json_out({"status": "DB_MISSING", "db": str(db_path)}, args.output)
+        return 1
+
+    raw_matches: List[Dict[str, Any]] = []
+    if args.debates_json:
+        try:
+            loaded = _load_json_payload(args.debates_json)
+        except Exception as exc:
+            _write_json_out({"status": "REJECTED", "error": f"Invalid --debates-json: {exc}"}, args.output)
+            return 1
+        if isinstance(loaded, dict) and isinstance(loaded.get("debates"), list):
+            raw_matches = list(loaded.get("debates") or [])
+        elif isinstance(loaded, list):
+            raw_matches = list(loaded)
+        else:
+            _write_json_out(
+                {"status": "REJECTED", "error": "--debates-json must be a JSON array or {'debates': [...]}"},
+                args.output,
+            )
+            return 1
+    else:
+        raw_matches = [
+            {
+                "match_id": args.match_id,
+                "domain": args.domain,
+                "round_index": args.round,
+                "hypothesis_a": args.hypothesis_a,
+                "hypothesis_b": args.hypothesis_b,
+                "outcome": args.outcome,
+                "k_factor": args.k_factor,
+                "failure_tags": args.failure_tags,
+                "rationale": args.rationale,
+            }
+        ]
+
+    if not raw_matches:
+        _write_json_out({"status": "REJECTED", "error": "No debate matches supplied"}, args.output)
+        return 1
+
+    now = _utc_now_iso()
+    conn = world_model._connect(db_path)
+    recorded: List[Dict[str, Any]] = []
+    try:
+        _ensure_kb_schema(conn)
+        with conn:
+            for idx, m in enumerate(raw_matches, start=1):
+                if not isinstance(m, dict):
+                    raise ValueError(f"Debate item {idx} must be a JSON object")
+                mid = str(m.get("match_id") or "").strip()
+                dom_val = m.get("domain")
+                if dom_val is None or not str(dom_val).strip():
+                    dom_val = args.domain
+                domain = str(dom_val or "").strip()
+
+                round_val = m.get("round_index")
+                if round_val is None:
+                    round_val = m.get("round")
+                if round_val is None:
+                    round_val = args.round
+                round_index = int(round_val)
+
+                ha = str(m.get("hypothesis_a") or "").strip()
+                hb = str(m.get("hypothesis_b") or "").strip()
+                outcome = str(m.get("outcome") or "").strip()
+
+                k_val = m.get("k_factor")
+                if k_val is None:
+                    k_val = args.k_factor
+                k_factor = float(k_val)
+
+                failure_tags = _parse_any_str_list(m.get("failure_tags"))
+                rationale = str(m.get("rationale") or "").strip()
+
+                if not mid or not domain or not ha or not hb:
+                    raise ValueError(
+                        f"Debate item {idx} requires non-empty match_id, domain, hypothesis_a, and hypothesis_b"
+                    )
+                if ha == hb:
+                    raise ValueError(f"Self-debate forbidden for hypothesis '{ha}'")
+                if outcome not in DEBATE_OUTCOMES:
+                    raise ValueError(f"Invalid debate outcome '{outcome}'; expected {DEBATE_OUTCOMES}")
+                if k_factor <= 0.0:
+                    raise ValueError(f"k_factor must be > 0, got {k_factor}")
+
+                row_a = conn.execute(
+                    "SELECT * FROM hypothesis_candidates WHERE hypothesis_id = ?", (ha,)
+                ).fetchone()
+                row_b = conn.execute(
+                    "SELECT * FROM hypothesis_candidates WHERE hypothesis_id = ?", (hb,)
+                ).fetchone()
+                if row_a is None:
+                    raise ValueError(f"Hypothesis '{ha}' not found")
+                if row_b is None:
+                    raise ValueError(f"Hypothesis '{hb}' not found")
+                if str(row_a["domain"]) != domain or str(row_b["domain"]) != domain:
+                    raise ValueError(f"Both hypotheses '{ha}' and '{hb}' must belong to domain '{domain}'")
+                if str(row_a["reflection_status"]) != "ELIGIBLE":
+                    raise ValueError(
+                        f"Hypothesis '{ha}' is not ELIGIBLE (status={row_a['reflection_status']})"
+                    )
+                if str(row_b["reflection_status"]) != "ELIGIBLE":
+                    raise ValueError(
+                        f"Hypothesis '{hb}' is not ELIGIBLE (status={row_b['reflection_status']})"
+                    )
+
+                elo_a_before = float(row_a["elo_rating"])
+                elo_b_before = float(row_b["elo_rating"])
+                exp_a = 1.0 / (1.0 + 10.0 ** ((elo_b_before - elo_a_before) / 400.0))
+                exp_b = 1.0 - exp_a
+                if outcome == "A_WIN":
+                    score_a, score_b = 1.0, 0.0
+                    win_a, loss_a, draw_a = 1, 0, 0
+                    win_b, loss_b, draw_b = 0, 1, 0
+                elif outcome == "B_WIN":
+                    score_a, score_b = 0.0, 1.0
+                    win_a, loss_a, draw_a = 0, 1, 0
+                    win_b, loss_b, draw_b = 1, 0, 0
+                else:
+                    score_a, score_b = 0.5, 0.5
+                    win_a, loss_a, draw_a = 0, 0, 1
+                    win_b, loss_b, draw_b = 0, 0, 1
+
+                elo_a_after = elo_a_before + k_factor * (score_a - exp_a)
+                elo_b_after = elo_b_before + k_factor * (score_b - exp_b)
+
+                conn.execute(
+                    """
+                    UPDATE hypothesis_candidates
+                    SET elo_rating = ?, matches_played = matches_played + 1,
+                        wins = wins + ?, losses = losses + ?, draws = draws + ?
+                    WHERE hypothesis_id = ?
+                    """,
+                    (elo_a_after, win_a, loss_a, draw_a, ha),
+                )
+                conn.execute(
+                    """
+                    UPDATE hypothesis_candidates
+                    SET elo_rating = ?, matches_played = matches_played + 1,
+                        wins = wins + ?, losses = losses + ?, draws = draws + ?
+                    WHERE hypothesis_id = ?
+                    """,
+                    (elo_b_after, win_b, loss_b, draw_b, hb),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO hypothesis_debates (
+                        match_id, domain, round_index, hypothesis_a, hypothesis_b, outcome,
+                        k_factor, elo_a_before, elo_a_after, elo_b_before, elo_b_after,
+                        failure_tags_json, rationale, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mid,
+                        domain,
+                        round_index,
+                        ha,
+                        hb,
+                        outcome,
+                        k_factor,
+                        elo_a_before,
+                        elo_a_after,
+                        elo_b_before,
+                        elo_b_after,
+                        json.dumps(failure_tags, ensure_ascii=False),
+                        rationale,
+                        now,
+                    ),
+                )
+                recorded.append(
+                    {
+                        "match_id": mid,
+                        "domain": domain,
+                        "round_index": round_index,
+                        "hypothesis_a": ha,
+                        "hypothesis_b": hb,
+                        "outcome": outcome,
+                        "k_factor": k_factor,
+                        "elo_a_before": round(elo_a_before, 6),
+                        "elo_a_after": round(elo_a_after, 6),
+                        "elo_b_before": round(elo_b_before, 6),
+                        "elo_b_after": round(elo_b_after, 6),
+                        "failure_tags": failure_tags,
+                    }
+                )
+    except Exception as exc:
+        _write_json_out({"status": "REJECTED", "error": str(exc)}, args.output)
+        return 1
+    finally:
+        conn.close()
+
+    out_payload: Dict[str, Any] = {
+        "status": "DEBATE_RECORDED",
+        "matches_recorded": len(recorded),
+        "matches": recorded,
+        "db": str(db_path),
+    }
+    if len(recorded) == 1:
+        out_payload.update(recorded[0])
+    _write_json_out(out_payload, args.output)
+    return 0
+
+
+def cmd_evolve_hypothesis(args: argparse.Namespace) -> int:
+    db_path = Path(args.db).resolve()
+    if not db_path.exists():
+        _write_json_out({"status": "DB_MISSING", "db": str(db_path)}, args.output)
+        return 1
+
+    child_id = str(args.child_id or "").strip()
+    domain = str(args.domain or "").strip()
+    operator = str(args.operator or "").strip()
+    title = str(args.title or "").strip()
+    statement = str(args.statement or "").strip()
+    if not child_id or not domain or not title or not statement:
+        _write_json_out(
+            {"status": "REJECTED", "error": "child_id, domain, title, and statement must be non-empty"},
+            args.output,
+        )
+        return 1
+
+    parent_ids = _parse_any_str_list(args.parent_ids)
+    if child_id in parent_ids:
+        _write_json_out(
+            {"status": "REJECTED", "error": "child_id cannot match any parent_id (non-destructive lineage)"},
+            args.output,
+        )
+        return 1
+
+    if operator == "COMBINATION" and len(parent_ids) < 2:
+        _write_json_out(
+            {"status": "REJECTED", "error": "COMBINATION operator requires >= 2 distinct parent IDs"},
+            args.output,
+        )
+        return 1
+    if operator in {"GROUNDING", "SIMPLIFICATION"} and len(parent_ids) < 1:
+        _write_json_out(
+            {"status": "REJECTED", "error": f"{operator} operator requires >= 1 parent ID"},
+            args.output,
+        )
+        return 1
+
+    mech_tags = _parse_any_str_list(args.mechanism_tags)
+    anomalies = _parse_any_str_list(args.anomalies_explained)
+    addressed_pitfalls = _parse_any_str_list(args.addressed_pitfalls)
+    source_dois = _parse_any_str_list(args.source_dois)
+    falsif_sim = str(args.falsification_simulation or "").strip()
+    diff_note = str(args.differentiation_note or "").strip()
+
+    try:
+        sub_assumptions = _parse_sub_assumptions(args.sub_assumptions_json)
+    except Exception as exc:
+        _write_json_out({"status": "REJECTED", "error": str(exc)}, args.output)
+        return 1
+
+    now = _utc_now_iso()
+    conn = world_model._connect(db_path)
+    try:
+        _ensure_kb_schema(conn)
+        existing_child = conn.execute(
+            "SELECT hypothesis_id FROM hypothesis_candidates WHERE hypothesis_id = ?",
+            (child_id,),
+        ).fetchone()
+        if existing_child is not None:
+            _write_json_out(
+                {
+                    "status": "REJECTED",
+                    "error": f"CHILD_ID_ALREADY_EXISTS: '{child_id}' already exists (non-destructive lock)",
+                },
+                args.output,
+            )
+            return 1
+
+        parent_rows: List[sqlite3.Row] = []
+        for pid in parent_ids:
+            prow = conn.execute(
+                "SELECT * FROM hypothesis_candidates WHERE hypothesis_id = ? AND domain = ?",
+                (pid, domain),
+            ).fetchone()
+            if prow is None:
+                _write_json_out(
+                    {"status": "REJECTED", "error": f"Parent hypothesis '{pid}' not found in domain '{domain}'"},
+                    args.output,
+                )
+                return 1
+            parent_rows.append(prow)
+
+        latest_meta = conn.execute(
+            "SELECT * FROM hypothesis_meta_reviews WHERE domain = ? "
+            "ORDER BY round_index DESC, created_at DESC, rowid DESC LIMIT 1",
+            (domain,),
+        ).fetchone()
+        if latest_meta is not None and operator != "OUT_OF_BOX" and args.strict_meta_constraints:
+            prior_modes = json.loads(latest_meta["recurring_failure_modes_json"] or "[]")
+            if prior_modes and not addressed_pitfalls:
+                _write_json_out(
+                    {
+                        "status": "REJECTED",
+                        "error": "UNADDRESSED_META_REVIEW_PITFALL",
+                        "meta_id": str(latest_meta["meta_id"]),
+                        "recurring_failure_modes": prior_modes,
+                    },
+                    args.output,
+                )
+                return 1
+
+        if operator == "OUT_OF_BOX" or not parent_rows:
+            init_elo = 1200.0
+        else:
+            init_elo = sum(float(pr["elo_rating"]) for pr in parent_rows) / float(len(parent_rows))
+
+        if args.category:
+            category = args.category
+        elif parent_rows:
+            category = str(parent_rows[0]["category"])
+        else:
+            category = "MECHANISTIC_OR_METHOD"
+
+        ok, refl_status, prior_hit, prior_overlap, err_msg = _evaluate_reflection_3knife(
+            conn=conn,
+            domain=domain,
+            category=category,
+            title=title,
+            statement=statement,
+            mechanism_tags=mech_tags,
+            sub_assumptions=sub_assumptions,
+            falsification_simulation=falsif_sim,
+            differentiation_note=diff_note,
+            allow_incomplete=bool(args.allow_incomplete),
+        )
+        if not ok:
+            _write_json_out({"status": "REJECTED", "error": err_msg}, args.output)
+            return 1
+
+        with conn:
+            _insert_hypothesis_row(
+                conn,
+                hypothesis_id=child_id,
+                problem_id=str(parent_rows[0]["problem_id"]) if parent_rows else "",
+                domain=domain,
+                round_index=int(args.round),
+                category=category,
+                title=title,
+                statement=statement,
+                mechanism_tags=mech_tags,
+                sub_assumptions=sub_assumptions,
+                anomalies_explained=anomalies,
+                falsification_simulation=falsif_sim,
+                differentiation_note=diff_note,
+                falsified_prior_hit=prior_hit,
+                reflection_status=refl_status,
+                elo_rating=init_elo,
+                parent_ids=parent_ids,
+                evolution_operator=operator,
+                addressed_pitfalls=addressed_pitfalls,
+                source_dois=source_dois,
+                created_at=now,
+            )
+    finally:
+        conn.close()
+
+    _write_json_out(
+        {
+            "status": "HYPOTHESIS_EVOLVED",
+            "child_id": child_id,
+            "domain": domain,
+            "round_index": int(args.round),
+            "operator": operator,
+            "category": category,
+            "parent_ids": parent_ids,
+            "elo_rating": round(init_elo, 6),
+            "reflection_status": refl_status,
+            "falsified_prior_hit": prior_hit,
+            "falsified_prior_overlap": prior_overlap,
+            "addressed_pitfalls": addressed_pitfalls,
+            "db": str(db_path),
+        },
+        args.output,
+    )
+    return 0
+
+
+def cmd_meta_review(args: argparse.Namespace) -> int:
+    db_path = Path(args.db).resolve()
+    if not db_path.exists():
+        _write_json_out({"status": "DB_MISSING", "db": str(db_path)}, args.output)
+        return 1
+    domain = str(args.domain or "").strip()
+    if not domain:
+        _write_json_out({"status": "REJECTED", "error": "--domain must be non-empty"}, args.output)
+        return 1
+
+    round_index = int(args.round)
+    top_k = max(1, int(args.top_k))
+    meta_id = str(args.meta_id or "").strip() or f"META_{domain}_R{round_index}"
+    now = _utc_now_iso()
+
+    conn = world_model._connect(db_path)
+    try:
+        _ensure_kb_schema(conn)
+        cands = conn.execute(
+            "SELECT * FROM hypothesis_candidates WHERE domain = ? "
+            "ORDER BY elo_rating DESC, wins DESC, hypothesis_id ASC",
+            (domain,),
+        ).fetchall()
+        debates = conn.execute(
+            "SELECT * FROM hypothesis_debates WHERE domain = ? ORDER BY created_at ASC, match_id ASC",
+            (domain,),
+        ).fetchall()
+
+        eligible_rows = [r for r in cands if str(r["reflection_status"]) == "ELIGIBLE"]
+        top_ids = [str(r["hypothesis_id"]) for r in eligible_rows[:top_k]]
+        distinct_clusters = {
+            str(r["cluster_id"]) for r in eligible_rows if str(r["cluster_id"]).strip()
+        }
+        orthogonal_clusters_count = len(distinct_clusters)
+
+        primary_candidates = [
+            r for r in eligible_rows if str(r["category"]) == "MECHANISTIC_OR_METHOD"
+        ]
+        control_candidates = [
+            r
+            for r in eligible_rows
+            if str(r["category"]) in {"ARTIFACT_CONFOUNDER", "CONSERVATIVE_NULL"}
+        ]
+        selected_primary_id = str(primary_candidates[0]["hypothesis_id"]) if primary_candidates else ""
+        selected_control_id = str(control_candidates[0]["hypothesis_id"]) if control_candidates else ""
+
+        mode_counts: Dict[str, int] = {}
+        mode_sources: Dict[str, Set[str]] = {}
+        for drow in debates:
+            for tag in json.loads(drow["failure_tags_json"] or "[]"):
+                t = str(tag).strip()
+                if not t:
+                    continue
+                if t not in mode_counts:
+                    mode_counts[t] = 0
+                    mode_sources[t] = set()
+                mode_counts[t] += 1
+                mode_sources[t].add("debate_failure_tag")
+
+        for crow in cands:
+            rstat = str(crow["reflection_status"])
+            if rstat != "ELIGIBLE":
+                if rstat not in mode_counts:
+                    mode_counts[rstat] = 0
+                    mode_sources[rstat] = set()
+                mode_counts[rstat] += 1
+                mode_sources[rstat].add("reflection_veto")
+
+        recurring_failure_modes = [
+            {
+                "mode": mode,
+                "count": mode_counts[mode],
+                "sources": sorted(mode_sources[mode]),
+            }
+            for mode in sorted(mode_counts.keys(), key=lambda m: (-mode_counts[m], m))
+        ]
+
+        next_round_constraints: List[str] = [
+            f"Address recurring failure mode '{item['mode']}' (n={item['count']})"
+            for item in recurring_failure_modes
+        ]
+        if not selected_control_id:
+            next_round_constraints.append(
+                "Add at least one ELIGIBLE ARTIFACT_CONFOUNDER or CONSERVATIVE_NULL control hypothesis"
+            )
+        if orthogonal_clusters_count < 2:
+            next_round_constraints.append(
+                "Expand orthogonal mechanism diversity to >= 2 distinct proximity clusters"
+            )
+
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO hypothesis_meta_reviews (
+                    meta_id, domain, round_index, top_hypothesis_ids_json,
+                    orthogonal_clusters_count, recurring_failure_modes_json,
+                    next_round_constraints_json, selected_primary_id,
+                    selected_control_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(meta_id) DO UPDATE SET
+                    domain=excluded.domain,
+                    round_index=excluded.round_index,
+                    top_hypothesis_ids_json=excluded.top_hypothesis_ids_json,
+                    orthogonal_clusters_count=excluded.orthogonal_clusters_count,
+                    recurring_failure_modes_json=excluded.recurring_failure_modes_json,
+                    next_round_constraints_json=excluded.next_round_constraints_json,
+                    selected_primary_id=excluded.selected_primary_id,
+                    selected_control_id=excluded.selected_control_id,
+                    created_at=excluded.created_at
+                """,
+                (
+                    meta_id,
+                    domain,
+                    round_index,
+                    json.dumps(top_ids, ensure_ascii=False),
+                    orthogonal_clusters_count,
+                    json.dumps(recurring_failure_modes, ensure_ascii=False),
+                    json.dumps(next_round_constraints, ensure_ascii=False),
+                    selected_primary_id,
+                    selected_control_id,
+                    now,
+                ),
+            )
+    finally:
+        conn.close()
+
+    tsv_written = None
+    if args.tsv_out:
+        tsv_p = Path(args.tsv_out).resolve()
+        tsv_p.parent.mkdir(parents=True, exist_ok=True)
+        ordered_cands = sorted(
+            cands,
+            key=lambda r: (
+                0 if str(r["reflection_status"]) == "ELIGIBLE" else 1,
+                -float(r["elo_rating"]),
+                -int(r["wins"]),
+                str(r["hypothesis_id"]),
+            ),
+        )
+        fieldnames = [
+            "hypothesis_id",
+            "problem_id",
+            "domain",
+            "round_index",
+            "category",
+            "title",
+            "reflection_status",
+            "cluster_id",
+            "elo_rating",
+            "matches_played",
+            "wins",
+            "losses",
+            "draws",
+            "evolution_operator",
+            "parent_ids",
+            "selected_role",
+            "falsified_prior_hit",
+            "anomalies_explained_count",
+            "source_dois",
+        ]
+        with open(tsv_p, "w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames, delimiter="\t", lineterminator="\n")
+            writer.writeheader()
+            for r in ordered_cands:
+                hid = str(r["hypothesis_id"])
+                rstat = str(r["reflection_status"])
+                if hid == selected_primary_id:
+                    role = "PRIMARY"
+                elif hid == selected_control_id:
+                    role = "CONTROL"
+                elif rstat == "ELIGIBLE":
+                    role = "CANDIDATE"
+                else:
+                    role = rstat
+                parents = json.loads(r["parent_ids_json"] or "[]")
+                anoms = json.loads(r["anomalies_explained_json"] or "[]")
+                dois = json.loads(r["source_dois_json"] or "[]")
+                writer.writerow(
+                    {
+                        "hypothesis_id": hid,
+                        "problem_id": str(r["problem_id"] or ""),
+                        "domain": str(r["domain"]),
+                        "round_index": int(r["round_index"]),
+                        "category": str(r["category"]),
+                        "title": str(r["title"]),
+                        "reflection_status": rstat,
+                        "cluster_id": str(r["cluster_id"]),
+                        "elo_rating": f"{float(r['elo_rating']):.2f}",
+                        "matches_played": int(r["matches_played"]),
+                        "wins": int(r["wins"]),
+                        "losses": int(r["losses"]),
+                        "draws": int(r["draws"]),
+                        "evolution_operator": str(r["evolution_operator"]),
+                        "parent_ids": ",".join(str(p) for p in parents),
+                        "selected_role": role,
+                        "falsified_prior_hit": str(r["falsified_prior_hit"] or ""),
+                        "anomalies_explained_count": len(anoms),
+                        "source_dois": ",".join(str(d) for d in dois),
+                    }
+                )
+        tsv_written = str(tsv_p)
+
+    _write_json_out(
+        {
+            "status": "META_REVIEW_RECORDED",
+            "meta_id": meta_id,
+            "domain": domain,
+            "round_index": round_index,
+            "total_candidates": len(cands),
+            "eligible_count": len(eligible_rows),
+            "top_hypothesis_ids": top_ids,
+            "orthogonal_clusters_count": orthogonal_clusters_count,
+            "recurring_failure_modes": recurring_failure_modes,
+            "next_round_constraints": next_round_constraints,
+            "selected_primary_id": selected_primary_id,
+            "selected_control_id": selected_control_id,
+            "tsv_out": tsv_written,
+            "db": str(db_path),
+        },
+        args.output,
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Gewu L0.5 Empirical Knowledge Condensation & InsightPro Adapter")
     sub = p.add_subparsers(dest="command", required=True)
@@ -1141,6 +2405,76 @@ def build_parser() -> argparse.ArgumentParser:
     ii.add_argument("--domain-override", default=None)
     ii.add_argument("--output", default=None)
 
+    rh = sub.add_parser("register-hypothesis", help="Register hypothesis candidate(s) with 3-Knife Reflection gate")
+    rh.add_argument("--db", required=True)
+    rh.add_argument("--hypothesis-id", default=None)
+    rh.add_argument("--domain", default=None)
+    rh.add_argument("--problem-id", default="")
+    rh.add_argument("--round", type=int, default=1)
+    rh.add_argument("--category", choices=list(HYPOTHESIS_CATEGORIES), default=None)
+    rh.add_argument("--title", default="")
+    rh.add_argument("--statement", default="")
+    rh.add_argument("--mechanism-tags", default="")
+    rh.add_argument("--sub-assumptions-json", default="[]")
+    rh.add_argument("--anomalies-explained", default="")
+    rh.add_argument("--falsification-simulation", default="")
+    rh.add_argument("--differentiation-note", default="")
+    rh.add_argument("--source-dois", default="")
+    rh.add_argument("--allow-incomplete", action="store_true")
+    rh.add_argument("--hypotheses-json", default=None)
+    rh.add_argument("--output", default=None)
+
+    cp = sub.add_parser("cluster-proximity", help="Cluster eligible hypotheses by unweighted Jaccard similarity")
+    cp.add_argument("--db", required=True)
+    cp.add_argument("--domain", required=True)
+    cp.add_argument("--sim-threshold", type=float, default=0.60)
+    cp.add_argument("--no-merge", action="store_true")
+    cp.add_argument("--output", default=None)
+
+    rd = sub.add_parser("record-debate", help="Record pairwise scientific debate and update exact Elo ratings")
+    rd.add_argument("--db", required=True)
+    rd.add_argument("--match-id", default=None)
+    rd.add_argument("--domain", default=None)
+    rd.add_argument("--round", type=int, default=1)
+    rd.add_argument("--hypothesis-a", default=None)
+    rd.add_argument("--hypothesis-b", default=None)
+    rd.add_argument("--outcome", choices=list(DEBATE_OUTCOMES), default=None)
+    rd.add_argument("--k-factor", type=float, default=32.0)
+    rd.add_argument("--failure-tags", default="")
+    rd.add_argument("--rationale", default="")
+    rd.add_argument("--debates-json", default=None)
+    rd.add_argument("--output", default=None)
+
+    eh = sub.add_parser("evolve-hypothesis", help="Non-destructively evolve child hypothesis via 4 tournament operators")
+    eh.add_argument("--db", required=True)
+    eh.add_argument("--child-id", required=True)
+    eh.add_argument("--domain", required=True)
+    eh.add_argument("--round", type=int, default=2)
+    eh.add_argument("--operator", choices=["GROUNDING", "COMBINATION", "SIMPLIFICATION", "OUT_OF_BOX"], required=True)
+    eh.add_argument("--parent-ids", default="")
+    eh.add_argument("--category", choices=list(HYPOTHESIS_CATEGORIES), default=None)
+    eh.add_argument("--title", required=True)
+    eh.add_argument("--statement", required=True)
+    eh.add_argument("--mechanism-tags", default="")
+    eh.add_argument("--sub-assumptions-json", default="[]")
+    eh.add_argument("--anomalies-explained", default="")
+    eh.add_argument("--falsification-simulation", default="")
+    eh.add_argument("--differentiation-note", default="")
+    eh.add_argument("--addressed-pitfalls", default="")
+    eh.add_argument("--source-dois", default="")
+    eh.add_argument("--strict-meta-constraints", action="store_true")
+    eh.add_argument("--allow-incomplete", action="store_true")
+    eh.add_argument("--output", default=None)
+
+    mr = sub.add_parser("meta-review", help="Synthesize recurring failure modes, select primary/control, and export TSV")
+    mr.add_argument("--db", required=True)
+    mr.add_argument("--domain", required=True)
+    mr.add_argument("--round", type=int, default=1)
+    mr.add_argument("--meta-id", default=None)
+    mr.add_argument("--top-k", type=int, default=5)
+    mr.add_argument("--tsv-out", default=None)
+    mr.add_argument("--output", default=None)
+
     return p
 
 
@@ -1156,6 +2490,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "export-context": cmd_export_context,
         "query-insightpro": cmd_query_insightpro,
         "import-insightpro": cmd_import_insightpro,
+        "register-hypothesis": cmd_register_hypothesis,
+        "cluster-proximity": cmd_cluster_proximity,
+        "record-debate": cmd_record_debate,
+        "evolve-hypothesis": cmd_evolve_hypothesis,
+        "meta-review": cmd_meta_review,
     }
     return int(dispatch[args.command](args))
 

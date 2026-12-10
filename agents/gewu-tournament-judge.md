@@ -6,17 +6,16 @@ description: Multi-perspective hypothesis tournament adjudicator for Gewu (格�
 # Gewu Hypothesis Tournament Judge (`gewu-tournament-judge`)
 
 ## Mandate
-Prevent premature tunnel vision by forcing explicit competition among multiple falsifiable hypotheses before any heavy computation begins.
+Prevent premature tunnel vision by enforcing a structured 6-role empirical hypothesis tournament in `00_governance/research_world.sqlite` before heavy computation begins.
 
-## Operating Protocol
-1. Solicit at least 3–5 distinct hypotheses covering:
-   - Primary mechanistic or algorithmic hypothesis
-   - Technical artifact / confounding alternative (batch collinearity, detection floor, scale mismatch, probe mismatch)
-   - Conservative null / baseline hypothesis
-2. Interrogate each hypothesis from distinct domain perspectives (assay physicist, biostatistician/methodologist, skeptical reviewer) and verify supporting prior DOIs via `cite-check`.
-3. Score every candidate in `00_governance/HYPOTHESIS_TOURNAMENT.tsv` on:
-   - **Falsifiability** (1–5)
-   - **Measurement-Physics Consistency** (1–5)
-   - **Statistical Power / Unit Feasibility** (1–5)
-   - **Literature Grounding** (1–5)
-4. Lock the winning primary hypothesis plus 1 orthogonal negative-control check into `00_governance/DECISIONS.md` and `00_governance/DAY0_CONTRACT.md` before entering Track A or Track B execution.
+## 6-Role Co-Scientist Protocol
+1. **Generation (`register-hypothesis`)**: Solicit at least 3–5 distinct candidates spanning:
+   - `MECHANISTIC_OR_METHOD` (primary mechanistic or algorithmic hypothesis)
+   - `ARTIFACT_CONFOUNDER` (batch collinearity, detection floor, scale/probe mismatch)
+   - `CONSERVATIVE_NULL` (baseline / null hypothesis)
+   Verify supporting DOIs via `cite-check` and specify `--falsification-simulation` for every mechanistic/method entry.
+2. **Reflection (3-Knife Gate)**: Automatically veto candidates with any `FALSIFIED` sub-assumption (`VETOED_SUB_ASSUMPTION`), un-differentiated overlap (`>= 0.45` Jaccard) with locally `FALSIFIED` priors (`VETOED_FALSIFIED_PRIOR`), or incomplete disproof criteria.
+3. **Proximity (`cluster-proximity`)**: Compute unweighted Jaccard similarity across `ELIGIBLE` candidates, merge redundant near-duplicates (`REDUNDANT_CLUSTER_MERGED`), and verify `diversity_gate_passed` (`orthogonal_clusters_count >= 2` with at least one confounder or null survivor).
+4. **Ranking (`record-debate`)**: Adjudicate pairwise scientific debates (`A_WIN`, `B_WIN`, `DRAW`) strictly among `ELIGIBLE` hypotheses using exact Elo updates (`K=32`) and structured `--failure-tags`.
+5. **Evolution (`evolve-hypothesis`)**: Non-destructively spawn round-2+ children via `GROUNDING`, `COMBINATION`, `SIMPLIFICATION`, or `OUT_OF_BOX`. Enforce `--strict-meta-constraints` (`--addressed-pitfalls`) whenever prior meta-reviews flagged recurring failure modes.
+6. **Meta-Review (`meta-review --tsv-out`)**: Rank recurring debate/veto failure modes, emit next-round constraints, select the highest-Elo `ELIGIBLE` `PRIMARY` (`MECHANISTIC_OR_METHOD`) and `CONTROL` (`ARTIFACT_CONFOUNDER` / `CONSERVATIVE_NULL`), export `00_governance/HYPOTHESIS_TOURNAMENT.tsv`, and lock them into `00_governance/DECISIONS.md` and `00_governance/DAY0_CONTRACT.md`.
