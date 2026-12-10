@@ -2898,6 +2898,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_al.add_argument("--scripts-dir", required=True)
     p_al.add_argument("--ledger", default=None)
     p_al.add_argument("--archetype", default=None, help="Optional paper archetype (e.g., ARCH1_MECHANISTIC, ARCH3_CLINICAL)")
+    p_al.add_argument("--manuscript", default=None, help="Optional .md or .tex manuscript for Method-Code alignment audit")
     p_al.add_argument("--output", default=None)
 
     return p

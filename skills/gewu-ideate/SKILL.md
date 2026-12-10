@@ -35,6 +35,7 @@ description: Phase 0-1 ideation and Day-0 gating skill for Gewu (格物). Combin
      ```
 3. **Hypothesis Tournament (`00_governance/HYPOTHESIS_TOURNAMENT.tsv`)**:
    - Feed distilled `CONDENSED_DOMAIN_KB.json` gaps and boundaries into 3–5 competing hypotheses including at least one **technical artifact / batch-confounding alternative** and one **conservative null hypothesis**.
+   - Inject `L0.5 domain_kb.py` `falsified_priors[]` as negative experimental priors into Day-0 tournament ranking to prevent AI Co-Scientist-style literature-only blind spots from recycling locally disproven claims.
    - Score each on Falsifiability, Measurement-Physics Consistency, Power/Unit Feasibility, and Literature Grounding (1–5 scale).
    - Select 1 primary hypothesis and 1 orthogonal negative-control check. Link tested priors via `--linked-blind-id` so `blind-unseal` (or `domain_kb.py record-replication --wiki-md 00_governance/RESEARCH_WIKI.md`) automatically writes `FALSIFIED` / `REPLICATED` verdicts back into the Living Knowledge Base.
 4. **Day-0 Measurement-Physics & Automated Design Probe (`probe-design` -> `00_governance/DAY0_CONTRACT.md`)**:

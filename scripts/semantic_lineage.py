@@ -24,9 +24,10 @@ import argparse
 import ast
 import csv
 import json
+import math
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 _BENIGN_EXCLUSION_TOKENS = {
     "", "na", "nan", "null", "none", "fail", "failed", "unknown",
@@ -89,6 +90,105 @@ _METHOD_LINEAGE_SPECS: List[Tuple[str, re.Pattern[str], re.Pattern[str], str]] =
         "Permutation or bootstrap resampling call (permutation_test, bootstrap, resample, boot, replace=TRUE)",
     ),
 ]
+
+_ML_COMPBIO_LINEAGE_SPECS: List[Tuple[str, re.Pattern[str], re.Pattern[str], str]] = [
+    (
+        "CONTRASTIVE_INFONCE_LOSS",
+        re.compile(r"\b(?:InfoNCE|contrastive\s+loss|NT-Xent)\b", re.IGNORECASE),
+        re.compile(r"(?:InfoNCE|NTXent|contrastive_loss|log_softmax|cosine_similarity)"),
+        "Contrastive InfoNCE / NT-Xent loss (InfoNCE, NTXent, contrastive_loss, log_softmax, cosine_similarity)",
+    ),
+    (
+        "FOCAL_LOSS",
+        re.compile(r"\bfocal\s+loss\b", re.IGNORECASE),
+        re.compile(r"(?:FocalLoss|focal_loss|gamma.*alpha)"),
+        "Focal loss implementation (FocalLoss, focal_loss, gamma/alpha weighting)",
+    ),
+    (
+        "L1_LASSO_PENALTY",
+        re.compile(r"\b(?:L1\s+regularization|LASSO|L1\s+penalty)\b", re.IGNORECASE),
+        re.compile(r"(?:Lasso|l1_ratio|penalty\s*=\s*['\"]l1['\"]|alpha\s*=.*l1)"),
+        "L1 / LASSO regularization (Lasso, l1_ratio, penalty='l1', alpha=...l1)",
+    ),
+    (
+        "DROPOUT_REGULARIZATION",
+        re.compile(r"\bdropout\b", re.IGNORECASE),
+        re.compile(r"(?:Dropout|dropout)"),
+        "Dropout regularization (Dropout, dropout)",
+    ),
+    (
+        "SCT_OR_TMM_NORMALIZATION",
+        re.compile(r"\b(?:SCTransform|TMM\s+normalization|trimmed\s+mean\s+of\s+M)\b", re.IGNORECASE),
+        re.compile(r"(?:SCTransform|calcNormFactors|TMM)"),
+        "SCTransform or TMM normalization (SCTransform, calcNormFactors, TMM)",
+    ),
+    (
+        "SPATIAL_KNN_OR_DELAUNAY_GRAPH",
+        re.compile(r"\b(?:Delaunay\s+triangulation|k-nearest\s+neighbor(?:s)?\s+graph|spatial\s+kNN\s+graph)\b", re.IGNORECASE),
+        re.compile(r"(?:Delaunay|NearestNeighbors|kneighbors_graph|FindNeighbors|spatial_neighbors)"),
+        "Spatial kNN or Delaunay graph construction (Delaunay, NearestNeighbors, kneighbors_graph, FindNeighbors, spatial_neighbors)",
+    ),
+]
+
+_MANUSCRIPT_METHOD_SPECS: List[Tuple[str, re.Pattern[str], re.Pattern[str], str]] = (
+    _METHOD_LINEAGE_SPECS + _ML_COMPBIO_LINEAGE_SPECS
+)
+
+_NEGATED_SENTENCE_RE = re.compile(
+    r"\b(?:without|did\s+not|do\s+not|not\s+apply|rather\s+than|instead\s+of|excluded)\b",
+    re.IGNORECASE,
+)
+
+_HYPERPARAM_SPECS: List[Tuple[str, str, re.Pattern[str], re.Pattern[str], bool]] = [
+    (
+        "dropout_rate",
+        "dropout rate",
+        re.compile(
+            r"\bdropout\s*(?:rate|prob(?:ability)?)?\s*(?:\(\s*p\s*(?:of|=|:)\s*(0?\.\d+)\s*\)|(?:of|=|:)?\s*(0?\.\d+))",
+            re.IGNORECASE,
+        ),
+        re.compile(r"(?:\bdropout(?:_rate|_p)?\s*(?:=|<-)\s*(0?\.\d+)|\bDropout\(\s*(?:p\s*=\s*)?(0?\.\d+))"),
+        False,
+    ),
+    (
+        "learning_rate",
+        "learning rate",
+        re.compile(r"\blearning\s+rate\s*(?:of|=|:)?\s*([0-9]+(?:\.[0-9]+)?[eE]-?\d+|0?\.\d+)\b", re.IGNORECASE),
+        re.compile(r"\b(?:lr|learning_rate)\s*(?:=|<-)\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?|0?\.\d+)\b"),
+        False,
+    ),
+    (
+        "permutation_count",
+        "permutation count",
+        re.compile(r"\b(\d{2,6})\s*permutations\b", re.IGNORECASE),
+        re.compile(r"\b(?:n_perm|n_permutations|num_permutations|nperm)\s*(?:=|<-)\s*(\d+)\b", re.IGNORECASE),
+        True,
+    ),
+    (
+        "knn_k",
+        "kNN k",
+        re.compile(r"\bk\s*=\s*(\d+)\s*(?:nearest\s+neighbors?|neighbors?)\b", re.IGNORECASE),
+        re.compile(r"\b(?:n_neighbors|k_neighbors|k)\s*(?:=|<-)\s*(\d+)\b", re.IGNORECASE),
+        True,
+    ),
+]
+
+_MD_REFS_HEADING_RE = re.compile(
+    r"^\s{0,3}(#{1,6})\s*(?:References|Bibliography|Works\s+Cited)\b[^\n]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_TEX_REFS_HEADING_RE = re.compile(
+    r"(?:\\(?:sub)*section\*?\{\s*(?:References|Bibliography)\s*\}|\\begin\{thebibliography\}|\\bibliography\s*\{)",
+    re.IGNORECASE,
+)
+_MD_METHODS_HEADING_RE = re.compile(
+    r"^\s{0,3}(#{1,6})\s*(?:STAR\s+Methods|Materials\s+and\s+Methods|Experimental\s+Procedures|Methodology|Methods)\b[^\n]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_TEX_METHODS_HEADING_RE = re.compile(
+    r"\\((?:sub)*)section\*?\{\s*(?:STAR\s+Methods|Materials\s+and\s+Methods|Experimental\s+Procedures|Methodology|Methods)\s*\}",
+    re.IGNORECASE,
+)
 
 _PY_ZERO_FILL_RE = re.compile(r"(?:\.fillna\s*\(\s*0(?:\.0+)?\s*[,)]|\bnp\.nan_to_num\s*\()")
 _R_ZERO_FILL_RE = re.compile(
@@ -616,11 +716,216 @@ def _detect_packages_used(combined_corpus: str) -> List[str]:
     return [pkg for pkg, pat in _PKG_SCAN_PATTERNS if pat.search(combined_corpus)]
 
 
+def _strip_references_sections(text: str) -> str:
+    cleaned = text
+    m_tex = _TEX_REFS_HEADING_RE.search(cleaned)
+    if m_tex:
+        end_doc = re.search(r"\\end\{document\}", cleaned[m_tex.end() :])
+        if end_doc:
+            cleaned = cleaned[: m_tex.start()] + cleaned[m_tex.end() + end_doc.start() :]
+        else:
+            cleaned = cleaned[: m_tex.start()]
+    while True:
+        m_md = _MD_REFS_HEADING_RE.search(cleaned)
+        if not m_md:
+            break
+        lvl = len(m_md.group(1))
+        next_hd = re.search(rf"^\s{{0,3}}#{{1,{lvl}}}(?!#)\s+\S", cleaned[m_md.end() :], re.MULTILINE)
+        if next_hd:
+            cleaned = cleaned[: m_md.start()] + cleaned[m_md.end() + next_hd.start() :]
+        else:
+            cleaned = cleaned[: m_md.start()]
+    return cleaned
+
+
+def _extract_methods_section(raw_text: str, suffix: str = ".md") -> str:
+    text = raw_text
+    if suffix.lower() == ".tex":
+        text = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("%"))
+    cleaned = _strip_references_sections(text)
+
+    m_md = _MD_METHODS_HEADING_RE.search(cleaned)
+    if m_md:
+        lvl = len(m_md.group(1))
+        body_start = m_md.end()
+        next_hd = re.search(rf"^\s{{0,3}}#{{1,{lvl}}}(?!#)\s+\S", cleaned[body_start:], re.MULTILINE)
+        return cleaned[body_start : body_start + next_hd.start()].strip() if next_hd else cleaned[body_start:].strip()
+
+    m_tex = _TEX_METHODS_HEADING_RE.search(cleaned)
+    if m_tex:
+        sub_prefix = m_tex.group(1) or ""
+        body_start = m_tex.end()
+        if sub_prefix == "":
+            end_pat = re.compile(r"\\section\*?\{|\\end\{document\}")
+        elif sub_prefix == "sub":
+            end_pat = re.compile(r"\\(?:sub)?section\*?\{|\\end\{document\}")
+        else:
+            end_pat = re.compile(r"\\(?:sub)*section\*?\{|\\end\{document\}")
+        next_sec = end_pat.search(cleaned[body_start:])
+        return cleaned[body_start : body_start + next_sec.start()].strip() if next_sec else cleaned[body_start:].strip()
+
+    if suffix.lower() == ".tex":
+        beg = re.search(r"\\begin\{document\}", cleaned)
+        if beg:
+            sub = cleaned[beg.end() :]
+            end_d = re.search(r"\\end\{document\}", sub)
+            return sub[: end_d.start()].strip() if end_d else sub.strip()
+    return cleaned.strip()
+
+
+def _split_methods_sentences(methods_text: str) -> List[str]:
+    blocks = re.split(
+        r"\n\s*\n+|\n(?=\s*(?:[-*•]\s+|\d+\.\s+|#{1,6}\s+|\\(?:sub)*section))",
+        methods_text,
+    )
+    out: List[str] = []
+    for block in blocks:
+        norm = re.sub(r"\s*\n\s*", " ", block).strip()
+        if not norm:
+            continue
+        for sent in re.split(r"(?<=[.!?])\s+", norm):
+            s = sent.strip()
+            if s:
+                out.append(s)
+    return out
+
+
+def _first_nonempty_group(m: re.Match[str]) -> str:
+    for grp in m.groups():
+        if grp is not None and grp != "":
+            return grp
+    return ""
+
+
+def audit_manuscript_method_code_alignment(
+    manuscript_path: Path,
+    code_corpus: str,
+    script_paths: Sequence[Path],
+) -> Dict[str, Any]:
+    """Reconcile manuscript Methods prose and explicit hyperparameters against upstream code."""
+    mpath = Path(manuscript_path).expanduser().resolve()
+    if not mpath.is_file():
+        return {
+            "checked": False,
+            "manuscript_file": mpath.name,
+            "methods_chars": 0,
+            "matched_families": [],
+            "disconnected_families": [],
+            "hyperparam_drift_count": 0,
+            "findings": [
+                {
+                    "rule": "MANUSCRIPT_FILE_MISSING",
+                    "severity": "CRITICAL",
+                    "file": mpath.name,
+                    "line": 1,
+                    "detail": f"Manuscript file '{mpath.name}' not found for Method-Code alignment audit.",
+                }
+            ],
+        }
+
+    raw_text = mpath.read_text(encoding="utf-8", errors="replace")
+    methods_text = _extract_methods_section(raw_text, suffix=mpath.suffix)
+    sentences = _split_methods_sentences(methods_text)
+    active_sentences = [s for s in sentences if not _NEGATED_SENTENCE_RE.search(s)]
+
+    matched_families: List[str] = []
+    disconnected_families: List[str] = []
+    findings: List[Dict[str, Any]] = []
+
+    for spec_name, prose_pat, code_pat, expected_hint in _MANUSCRIPT_METHOD_SPECS:
+        claimed_sent = next((s for s in active_sentences if prose_pat.search(s)), None)
+        if claimed_sent is None:
+            continue
+        if code_pat.search(code_corpus):
+            matched_families.append(spec_name)
+        else:
+            disconnected_families.append(spec_name)
+            findings.append(
+                {
+                    "rule": "MANUSCRIPT_METHOD_CODE_DISCONNECT",
+                    "severity": "CRITICAL",
+                    "file": mpath.name,
+                    "line": 1,
+                    "method_family": spec_name,
+                    "detail": (
+                        f"Manuscript Methods asserts {spec_name} (e.g. '{claimed_sent[:120]}'), "
+                        f"but upstream scripts ({len(script_paths)} scanned) lack matching implementation ({expected_hint})."
+                    ),
+                }
+            )
+
+    active_prose = "\n".join(active_sentences)
+    hyperparam_drift_count = 0
+    for param_key, label, prose_pat, code_pat, is_int in _HYPERPARAM_SPECS:
+        code_vals: List[Tuple[str, float]] = []
+        for cm in code_pat.finditer(code_corpus):
+            raw_c = _first_nonempty_group(cm)
+            if not raw_c:
+                continue
+            try:
+                code_vals.append((raw_c, float(raw_c)))
+            except ValueError:
+                continue
+        if not code_vals:
+            continue
+
+        seen_prose_vals: List[float] = []
+        for pm in prose_pat.finditer(active_prose):
+            raw_p = _first_nonempty_group(pm)
+            if not raw_p:
+                continue
+            try:
+                p_num = float(raw_p)
+            except ValueError:
+                continue
+            already_checked = any(
+                (int(round(p_num)) == int(round(prev)) if is_int else math.isclose(p_num, prev, rel_tol=1e-9, abs_tol=1e-12))
+                for prev in seen_prose_vals
+            )
+            if already_checked:
+                continue
+            seen_prose_vals.append(p_num)
+
+            has_match = any(
+                (int(round(p_num)) == int(round(c_num)) if is_int else math.isclose(p_num, c_num, rel_tol=1e-9, abs_tol=1e-12))
+                for _, c_num in code_vals
+            )
+            if not has_match:
+                hyperparam_drift_count += 1
+                observed_code = sorted({c_raw for c_raw, _ in code_vals})
+                findings.append(
+                    {
+                        "rule": "HYPERPARAM_PROSE_CODE_DRIFT",
+                        "severity": "HIGH",
+                        "file": mpath.name,
+                        "line": 1,
+                        "parameter": param_key,
+                        "prose_value": raw_p,
+                        "code_values": observed_code,
+                        "detail": (
+                            f"Methods prose reports {label}={raw_p}, whereas upstream code specifies "
+                            f"{observed_code} with zero matching value in code_corpus."
+                        ),
+                    }
+                )
+
+    return {
+        "checked": True,
+        "manuscript_file": mpath.name,
+        "methods_chars": len(methods_text),
+        "matched_families": sorted(matched_families),
+        "disconnected_families": sorted(disconnected_families),
+        "hyperparam_drift_count": hyperparam_drift_count,
+        "findings": findings,
+    }
+
+
 def audit_claim_code_lineage(
     *,
     scripts_dir: str | Path,
     ledger_path: str | Path | None = None,
     archetype: str | None = None,
+    manuscript_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Audit statistical method & AST/dataflow lineage between CLAIMS_LEDGER and .py/.R scripts."""
     sdir = Path(scripts_dir).expanduser().resolve()
@@ -718,11 +1023,28 @@ def audit_claim_code_lineage(
     if archetype and isinstance(norms.get("by_archetype"), dict):
         arch_profile = norms["by_archetype"].get(archetype, {})
 
+    manuscript_summary: Optional[Dict[str, Any]] = None
+    if manuscript_path is not None:
+        m_res = audit_manuscript_method_code_alignment(
+            Path(manuscript_path).expanduser().resolve(),
+            combined_corpus,
+            script_paths,
+        )
+        findings.extend(m_res.get("findings", []))
+        manuscript_summary = {
+            "checked": m_res["checked"],
+            "manuscript_file": m_res["manuscript_file"],
+            "methods_chars": m_res["methods_chars"],
+            "matched_families": m_res["matched_families"],
+            "disconnected_families": m_res["disconnected_families"],
+            "hyperparam_drift_count": m_res["hyperparam_drift_count"],
+        }
+
     crit = sum(1 for f in findings if f.get("severity") == "CRITICAL")
     high = sum(1 for f in findings if f.get("severity") == "HIGH")
     med = sum(1 for f in findings if f.get("severity") == "MEDIUM")
     verdict = "REJECTED" if (crit > 0 or high > 0) else "STATIC-CLEAN"
-    return {
+    report: Dict[str, Any] = {
         "schema_version": "gewu.semantic_lineage.v2.0",
         "verdict": verdict,
         "scripts_scanned": len(script_paths),
@@ -742,6 +1064,9 @@ def audit_claim_code_lineage(
         },
         "findings": findings,
     }
+    if manuscript_summary is not None:
+        report["manuscript_method_alignment"] = manuscript_summary
+    return report
 
 
 def cmd_audit_lineage(args: argparse.Namespace) -> int:
@@ -749,6 +1074,7 @@ def cmd_audit_lineage(args: argparse.Namespace) -> int:
         scripts_dir=args.scripts_dir,
         ledger_path=args.ledger,
         archetype=getattr(args, "archetype", None),
+        manuscript_path=getattr(args, "manuscript", None),
     )
     payload = json.dumps(rep, ensure_ascii=False, indent=2) + "\n"
     if getattr(args, "output", None):

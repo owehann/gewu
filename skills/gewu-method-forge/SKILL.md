@@ -49,6 +49,7 @@ python3 scripts/gewu_cli.py verify-recompute \
 ```
 - Any run exceeding `AUROC > 0.58`, `|r| > 0.15` (`pearson_r`, `spearman_r`, `r2`), or `AUPRC - baseline > 0.15` raises `CRITICAL` `LABEL_SHUFFLE_LEAKAGE` (`REJECTED`).
 
-## 5. Reproducible Packaging & Rebuttal Loop
-- Enforce deterministic RNG seeds, pinned dependencies (`pyproject.toml` / lockfile), zero-hardcoded-path CLI/API entrypoints, and clean `audit-privacy`.
-- **Rebuttal Ticket Loop (Contract E)**: When reviewers request post-hoc experiments via `REBUTTAL_EXPERIMENT_REQUIRED` tickets (with optional `rebuttal_spec`), ingest into `research_world.sqlite`, mark new claims with `post_hoc_rebuttal: true` + `rebuttal_ticket_id` in `claim_meta`, and disclose them explicitly as post-hoc rebuttal analyses (`verify-evidence-binding` rejects disguised `"preregistered"` / `"Day-0 primary"` claims as `CRITICAL` `POST_HOC_DISGUISED_AS_PREREGISTERED`).
+## 5. Method–Code Alignment, Packaging & Rebuttal Loop
+- **Manuscript Method–Code Alignment**: Before manuscript export, run `python3 scripts/gewu_cli.py audit-lineage --scripts-dir scripts/ --manuscript manuscript.md` to enforce ScientistTwo-style `Method–Code Alignment` and hyperparameter drift checks (`MANUSCRIPT_METHOD_CODE_DISCONNECT`, `HYPERPARAM_PROSE_CODE_DRIFT`).
+- Enforce deterministic RNG seeds, pinned dependencies (`pyproject.toml`/lockfile), zero-hardcoded-path entrypoints, and clean `audit-privacy`.
+- **Rebuttal Ticket Loop (Contract E)**: Ingest `REBUTTAL_EXPERIMENT_REQUIRED` tickets (with optional `rebuttal_spec`) into `research_world.sqlite`, tag claims with `post_hoc_rebuttal: true` + `rebuttal_ticket_id`, and disclose post-hoc rebuttal analyses (`verify-evidence-binding` rejects disguised `"preregistered"` / `"Day-0 primary"` claims as `CRITICAL` `POST_HOC_DISGUISED_AS_PREREGISTERED`).
