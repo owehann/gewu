@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gewu"
-version = "0.1.0"
+version = "1.5.0"
 description = "Gewu (格物) — Zero-dependency constitutional operating system and deterministic forensic verification kernel (L0-L3 + Evidence Pack) for empirical scientific discovery."
 readme = "README.md"
 license = { file = "LICENSE" }

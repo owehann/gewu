@@ -12,15 +12,37 @@ Contract G (`gewu.evidence_bundle.v1.1`), and Section 6 (`verify-evidence-bindin
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-import world_model
+
+def _set_safe_csv_field_limit() -> None:
+    """Safely raise csv.field_size_limit so wide bioinformatics TSVs (>128 KB) never crash."""
+    max_int = sys.maxsize
+    while True:
+        try:
+            csv.field_size_limit(max_int)
+            break
+        except OverflowError:
+            max_int //= 10
+
+
+_set_safe_csv_field_limit()
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import recompute_oracle  # noqa: E402
+import world_model  # noqa: E402
 
 try:
     from rocrate.rocrate import ROCrate  # type: ignore
@@ -31,11 +53,18 @@ except ImportError:
 
 SCHEMA_VERSION = "gewu.evidence_bundle.v1.0"
 SCHEMA_VERSION_V1_1 = "gewu.evidence_bundle.v1.1"
-SUPPORTED_BUNDLE_SCHEMAS: Tuple[str, ...] = (SCHEMA_VERSION, SCHEMA_VERSION_V1_1)
+SCHEMA_VERSION_V2_0 = "gewu.evidence_bundle.v2.0"
+SUPPORTED_BUNDLE_SCHEMAS: Tuple[str, ...] = (SCHEMA_VERSION, SCHEMA_VERSION_V1_1, SCHEMA_VERSION_V2_0)
+RELEASE_SEAL_SCHEMA = "gewu.release_seal.v2.0"
 DEFECT_TICKET_SCHEMA = "suite.defect_ticket.v1.1"
 ROCRATE_CONTEXT = "https://w3id.org/ro/crate/1.1/context"
 DANQING_CERT_SCHEMA = "danqing.fidelity_certificate.v1.0"
 WENSHU_MANIFEST_SCHEMA = "wenshu.compile_manifest.v1.0"
+
+
+def session_fp(conversation_id: str) -> str:
+    """Compute salted SHA-256 fingerprint for a runtime conversation ID."""
+    return hashlib.sha256(f"gewu.session.v2:{conversation_id}".encode("utf-8")).hexdigest()
 
 _TICKET_SOURCE_PILLARS = {"gewu", "danqing", "wenshu", "steward"}
 _TICKET_TARGET_PILLARS = {"gewu", "danqing", "wenshu", "research_world"}
@@ -430,6 +459,215 @@ def _validate_domain_knowledge_context(obj: Any) -> Tuple[Optional[Dict[str, Any
             }
         )
     return dict(obj), defects
+
+
+_NAMED_STAT_RE = re.compile(
+    r"\b(?P<metric>perm_?p|mwu_?p|exact_?p|wilcox_?p|cox_?p|p_?val(?:ue)?|BH[- ]?FDR|FDR|padj|p_?adj|adj_?p|q[-_ ]?val(?:ue)?|"
+    r"AUROC|ROC[- ]?AUC|AUC|AUPRC|HR|hazard\s+ratio|OR|odds\s+ratio|RR|Spearman(?:\s*(?:rho|r|ρ))?|Pearson\s*r|rho|"
+    r"Hedges['’]?\s*g|NES)\b\s*(?P<op>=|:|<|>|<=|>=|≤|≥|≈|~)?\s*(?P<num>[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?%?)",
+    re.IGNORECASE,
+)
+_SINGLE_STAT_RE = re.compile(
+    r"(?:^|[\s(;,])(?P<metric>p|q|r|ρ)\s*(?P<op>=|:|<|>|<=|>=|≤|≥|≈)\s*(?P<num>[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)",
+    re.IGNORECASE,
+)
+_CI_STAT_RE = re.compile(
+    r"\b95%\s*CI\s*[:(\[]?\s*(?P<n1>[+-]?[0-9]+(?:\.[0-9]+)?)\s*(?:[-–,]|\bto\b)\s*(?P<n2>[+-]?[0-9]+(?:\.[0-9]+)?)",
+    re.IGNORECASE,
+)
+_STAT_CUTOFF_CTX_RE = re.compile(
+    r"\b(?:threshold|cutoff|alpha|criterion|defined\s+as|significant\s+at|significance\s+level|nominal|level|below|filter)\b|[α]|阈值|界值",
+    re.IGNORECASE,
+)
+_STAT_REF_LINE_RE = re.compile(
+    r"\b(?:reference|null\s+line|chance|random|baseline|diagonal|no\s+effect|dashed)\b",
+    re.IGNORECASE,
+)
+_CITED_LIT_CTX_RE = re.compile(
+    r"(?:\[@|\\cite\{|et\s+al\.?,?\s*\(?(?:19|20)\d{2}|PMID\s*[:#]?\s*\d+|doi\s*:)",
+    re.IGNORECASE,
+)
+
+
+def _collect_verified_claim_floats(claims: Sequence[Dict[str, Any]], extra_vals: Sequence[float] = ()) -> List[float]:
+    vals: List[float] = []
+    for c in claims:
+        if not isinstance(c, dict):
+            continue
+        for k in ("value", "expected_value", "exact_p", "adj_p", "ci_low", "ci_high"):
+            raw = c.get(k)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                vals.append(float(raw))
+            elif isinstance(raw, str):
+                try:
+                    vals.append(float(raw))
+                except ValueError:
+                    pass
+    for ev in extra_vals:
+        vals.append(float(ev))
+    return vals
+
+
+def _num_matches_verified(raw_num: str, verified_floats: Sequence[float]) -> bool:
+    s = raw_num.strip()
+    is_pct = s.endswith("%")
+    if is_pct:
+        s = s[:-1].strip()
+    try:
+        val = float(s)
+    except ValueError:
+        return False
+    if "." in s and "e" not in s.lower():
+        dec = len(s.split(".", 1)[1])
+        tol = max(1e-7, 0.5 * (10.0 ** (-dec)) + 1e-9)
+    elif "e" in s.lower():
+        tol = max(abs(val) * 0.05, 1e-9)
+    else:
+        tol = 1e-6
+    for vf in verified_floats:
+        if abs(val - vf) <= tol:
+            return True
+        if is_pct and abs((val / 100.0) - vf) <= (tol / 100.0 + 1e-7):
+            return True
+    return False
+
+
+def scan_unbound_raw_statistics(
+    blocks: Sequence[Tuple[str, str, bool]],
+    claims: Sequence[Dict[str, Any]],
+    extra_bound_values: Sequence[float] = (),
+) -> List[Dict[str, Any]]:
+    """Detect raw statistical claims lacking {{CLAIM:ID}} in templates or verified ledger match in compiled artifacts."""
+    verified_floats = _collect_verified_claim_floats(claims, extra_bound_values)
+    defects: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, int, str]] = set()
+
+    for label, text, is_template in blocks:
+        if not text:
+            continue
+        lines = text.splitlines()
+        for line_no, line in enumerate(lines, start=1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if "{{CLAIM:" in line and is_template:
+                # Only skip matches immediately tied to {{CLAIM:...}} on that subspan
+                pass
+            if _CITED_LIT_CTX_RE.search(line):
+                continue
+
+            matches: List[Tuple[int, int, str, str, List[str]]] = []
+            for m in _NAMED_STAT_RE.finditer(line):
+                matches.append((m.start(), m.end(), m.group("metric"), m.group("op") or "", [m.group("num")]))
+            for m in _SINGLE_STAT_RE.finditer(line):
+                # Avoid double-reporting spans already covered by _NAMED_STAT_RE
+                if any(ms <= m.start() and m.end() <= me for ms, me, _, _, _ in matches):
+                    continue
+                matches.append((m.start(), m.end(), m.group("metric"), m.group("op") or "", [m.group("num")]))
+            for m in _CI_STAT_RE.finditer(line):
+                matches.append((m.start(), m.end(), "95% CI", "", [m.group("n1"), m.group("n2")]))
+
+            for st_pos, end_pos, metric_nm, op_str, num_strs in matches:
+                win = line[max(0, st_pos - 60) : min(len(line), end_pos + 60)]
+                if _CITED_LIT_CTX_RE.search(win):
+                    continue
+                if "{{CLAIM:" in line[max(0, st_pos - 20) : min(len(line), end_pos + 32)]:
+                    continue
+
+                # Exempt methodological threshold definitions (e.g., FDR < 0.05)
+                if len(num_strs) == 1:
+                    raw_n = num_strs[0].rstrip("%")
+                    try:
+                        nv = float(raw_n)
+                    except ValueError:
+                        nv = None
+                    if nv is not None:
+                        if op_str in {"<", "<=", ">", ">=", "≤", "≥"} and (
+                            nv in {0.05, 0.1, 0.25} or (_STAT_CUTOFF_CTX_RE.search(win) and nv in {0.01, 0.001, 0.0001, 0.05, 0.1, 0.25})
+                        ):
+                            continue
+                        if _STAT_CUTOFF_CTX_RE.search(win) and nv in {0.05, 0.1, 0.25, 0.01}:
+                            continue
+                        # Exempt chance/reference baselines (HR = 1.0, AUC = 0.5, r = 0)
+                        m_low = metric_nm.lower().strip()
+                        if (
+                            (m_low in {"hr", "hazard ratio", "or", "odds ratio", "rr"} and abs(nv - 1.0) <= 1e-9)
+                            or (m_low in {"auc", "auroc", "roc-auc", "roc auc", "auprc"} and abs(nv - 0.5) <= 1e-9)
+                            or (m_low in {"r", "rho", "ρ", "pearson r", "spearman r", "spearman rho", "spearman ρ", "nes", "hedges' g", "hedges g"} and abs(nv) <= 1e-9)
+                            or (_STAT_REF_LINE_RE.search(win) and nv in {0.0, 0.5, 1.0})
+                        ):
+                            continue
+
+                if is_template:
+                    key = (label, line_no, metric_nm)
+                    if key not in seen:
+                        seen.add(key)
+                        defects.append(
+                            {
+                                "rule": "UNBOUND_RAW_STATISTIC",
+                                "severity": "CRITICAL",
+                                "file": label,
+                                "line": line_no,
+                                "detail": f"Uncompiled template uses hardcoded {metric_nm}={','.join(num_strs)} instead of {{{{CLAIM:ID}}}}",
+                            }
+                        )
+                else:
+                    if not all(_num_matches_verified(ns, verified_floats) for ns in num_strs):
+                        key = (label, line_no, metric_nm)
+                        if key not in seen:
+                            seen.add(key)
+                            defects.append(
+                                {
+                                    "rule": "UNBOUND_RAW_STATISTIC",
+                                    "severity": "CRITICAL",
+                                    "file": label,
+                                    "line": line_no,
+                                    "detail": f"Empirical statistic {metric_nm} {op_str} {','.join(num_strs)} does not match any verified claim in evidence_bundle.json",
+                                }
+                            )
+    return defects
+
+
+def _extract_claim_handles_from_canvas(c_obj: Dict[str, Any]) -> Tuple[Set[str], List[Dict[str, Any]], List[float]]:
+    cids: Set[str] = set()
+    handles_out: List[Dict[str, Any]] = []
+    bound_vals: List[float] = []
+    raw_lists: List[Any] = [c_obj.get("claim_handles")]
+    for ax in c_obj.get("axes_geometries") or []:
+        if isinstance(ax, dict):
+            raw_lists.append(ax.get("claim_handles"))
+    for lst in raw_lists:
+        if not isinstance(lst, list):
+            continue
+        for item in lst:
+            if isinstance(item, str) and item.strip():
+                cids.add(item.strip())
+                handles_out.append({"claim_id": item.strip()})
+            elif isinstance(item, dict):
+                cid = str(item.get("claim_id") or "").strip()
+                if cid:
+                    cids.add(cid)
+                    handles_out.append(item)
+                for vk in ("value", "p_value"):
+                    val = item.get(vk)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        bound_vals.append(float(val))
+    return cids, handles_out, bound_vals
+
+
+def _extract_claim_ids_from_titles(obj: Any) -> Set[str]:
+    out: Set[str] = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in {"claim_ids", "claims_used"} and isinstance(v, list):
+                out.update(str(x).strip() for x in v if str(x).strip())
+            elif k == "claim_id" and isinstance(v, str) and v.strip():
+                out.add(v.strip())
+            else:
+                out.update(_extract_claim_ids_from_titles(v))
+    elif isinstance(obj, list):
+        for el in obj:
+            out.update(_extract_claim_ids_from_titles(el))
+    return out
 
 
 def _utc_now_iso() -> str:
@@ -955,7 +1193,7 @@ def cmd_export_evidence_pack(
     to_float: Callable[[Any], Optional[float]],
     sha256_file: Callable[[Path], str],
     verify_freeze_manifest: Callable[[Path, Path], Dict[str, Any]],
-    version: str = "0.1.0",
+    version: str = "1.5.0",
 ) -> int:
     proj = Path(args.project_dir).resolve()
     ledger_p = Path(args.ledger).resolve() if args.ledger else (proj / "00_governance" / "CLAIMS_LEDGER.tsv").resolve()
@@ -1300,15 +1538,19 @@ def cmd_export_evidence_pack(
         if defect_tickets_obj is not None and db_p.exists():
             world_model.ingest_defect_tickets(db_p, defect_tickets_obj)
 
-    # Contract G: Optional v1.1 recompute_verification, multiverse_robustness, external_timestamp_anchor,
-    # curated_modules_provenance, and superseded_identifiers
+    # Contract G: Optional v1.1 / v2.0 extensions
     recompute_arg = getattr(args, "recompute_report", None)
     anchor_arg = getattr(args, "timestamp_anchor", None)
     curated_mod_arg = getattr(args, "curated_modules_json", None)
     superseded_arg = getattr(args, "superseded_identifiers_json", None)
     domain_kb_arg = getattr(args, "domain_kb_json", None)
+    unit_table_arg = getattr(args, "unit_table", None)
+    confounder_cols_arg = getattr(args, "confounder_cols", None)
+    outcome_col_arg = getattr(args, "outcome_col", None)
+    schema_req = getattr(args, "schema_version", None)
     has_v1_1 = bool(recompute_arg or anchor_arg or curated_mod_arg or superseded_arg or domain_kb_arg)
-    schema_ver = SCHEMA_VERSION_V1_1 if has_v1_1 else SCHEMA_VERSION
+    has_v2_0 = bool(unit_table_arg or confounder_cols_arg or outcome_col_arg or schema_req == "v2.0")
+    schema_ver = SCHEMA_VERSION_V2_0 if has_v2_0 else (SCHEMA_VERSION_V1_1 if has_v1_1 else SCHEMA_VERSION)
 
     domain_kb_block: Optional[Dict[str, Any]] = None
     if domain_kb_arg:
@@ -1360,14 +1602,53 @@ def cmd_export_evidence_pack(
             _write_json_out({"status": "EXPORT-FAILED", "error": f"Invalid --timestamp-anchor: {exc}"}, None)
             return 1
 
+    confounder_stress_block: Optional[Dict[str, Any]] = None
+    if unit_table_arg:
+        ut_p = Path(unit_table_arg).resolve()
+        if not ut_p.exists():
+            _write_json_out({"status": "EXPORT-FAILED", "error": f"--unit-table missing: {unit_table_arg}"}, None)
+            return 1
+        stress_confs = [c.strip() for c in str(confounder_cols_arg or "").split(",") if c.strip()] or list(confounders)
+        try:
+            confounder_stress_block = recompute_oracle.run_auto_confounder_stress_gate(
+                unit_table=ut_p,
+                confounder_cols=stress_confs,
+                outcome_col=outcome_col_arg,
+            )
+        except Exception as exc:
+            _write_json_out({"status": "EXPORT-FAILED", "error": f"Auto-confounder stress gate failed: {exc}"}, None)
+            return 1
+        if confounder_stress_block.get("confounder_fragile"):
+            target_out = str(confounder_stress_block.get("outcome_col") or "").lower()
+            for c_rec in claims_out:
+                if c_rec.get("mandatory_disclosure") or c_rec.get("direction") == "null":
+                    continue
+                src_col_l = str(c_rec.get("source_row_col") or "").lower()
+                if not target_out or target_out in src_col_l or len(claims_out) == 1 or len([x for x in claims_out if not x.get("mandatory_disclosure")]) == 1:
+                    c_rec["confounder_fragile"] = True
+                    c_rec["confounder_stress"] = {
+                        "unadjusted_p": confounder_stress_block.get("unadjusted_p"),
+                        "adjusted_p": confounder_stress_block.get("adjusted_p"),
+                        "attenuation_pct": confounder_stress_block.get("attenuation_pct"),
+                        "batch_arm_separation": confounder_stress_block.get("batch_arm_separation"),
+                    }
+
+    rt_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    rt_pcid = os.environ.get("ANTIGRAVITY_PARENT_CONVERSATION_ID", "").strip()
+    producer_obj: Dict[str, Any] = {
+        "tool": "gewu",
+        "version": version,
+        "project_root": proj.name,
+    }
+    if rt_cid:
+        producer_obj["author_session_fp"] = session_fp(rt_cid)
+    if rt_pcid:
+        producer_obj["author_parent_session_fp"] = session_fp(rt_pcid)
+
     payload: Dict[str, Any] = {
         "schema_version": schema_ver,
         "created_at_utc": _utc_now_iso(),
-        "producer": {
-            "tool": "gewu",
-            "version": version,
-            "project_root": proj.name,
-        },
+        "producer": producer_obj,
         "project_id": str(args.project_id or proj.name),
         "frozen_manifest_sha256": frozen_manifest_sha256,
         "claims_ledger_sha256": sha256_file(ledger_p),
@@ -1381,6 +1662,9 @@ def cmd_export_evidence_pack(
         "verdict_certificates": verdict_certs,
     }
 
+    if confounder_stress_block is not None:
+        payload["confounder_stress"] = confounder_stress_block
+
     if args.figure_assets_json:
         fa_raw = json.loads(Path(args.figure_assets_json).read_text(encoding="utf-8"))
         if not isinstance(fa_raw, list):
@@ -1391,7 +1675,7 @@ def cmd_export_evidence_pack(
     if defect_tickets_obj is not None:
         payload["defect_tickets_sha256"] = str(defect_tickets_obj.get("ticket_bundle_sha256") or "").lower()
 
-    if has_v1_1:
+    if has_v1_1 or has_v2_0:
         if recompute_block is not None:
             payload["recompute_verification"] = recompute_block
         if multiverse_block is not None:
@@ -1445,6 +1729,8 @@ def cmd_export_evidence_pack(
         summary["rocrate_adapter_validated"] = ro_crate_validated
     if domain_kb_block is not None:
         summary["domain_knowledge_domains_count"] = len(domain_kb_block.get("domains_covered") or [])
+    if confounder_stress_block is not None:
+        summary["confounder_fragile"] = bool(confounder_stress_block.get("confounder_fragile"))
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
 
@@ -1487,7 +1773,7 @@ def cmd_verify_evidence_binding(
     if canonical_payload_sha256(bundle, "bundle_sha256") != expected_b_sha:
         defects.append({"rule": "BUNDLE_SHA256_MISMATCH", "detail": "evidence_bundle.json failed canonical SHA-256 verification"})
 
-    if bundle_schema == SCHEMA_VERSION_V1_1:
+    if bundle_schema in {SCHEMA_VERSION_V1_1, SCHEMA_VERSION_V2_0}:
         rv = bundle.get("recompute_verification")
         if rv is not None and not isinstance(rv, dict):
             defects.append({"rule": "INVALID_V1_1_RECOMPUTE_BLOCK", "detail": "recompute_verification must be an object"})
@@ -1688,14 +1974,59 @@ def cmd_verify_evidence_binding(
     if manifest and isinstance(manifest.get("claims_used"), list):
         claims_used.update(str(c).strip() for c in manifest["claims_used"] if str(c).strip())
 
-    unknown_used = sorted(cid for cid in claims_used if cid not in bundle_claim_ids)
-    if unknown_used:
-        defects.append({"rule": "UNKNOWN_CLAIMS_REFERENCED", "detail": f"Claims absent from evidence bundle: {unknown_used}"})
-
     prose_to_scan = compiled_text if compiled_text else tmpl_text
     body_prose = _strip_references_section(prose_to_scan)
 
     deck_files: List[Tuple[str, str]] = []
+    canvas_manifests: List[Tuple[str, Dict[str, Any]]] = []
+    canvas_bound_vals: List[float] = []
+    seen_canvas_paths: Set[Path] = set()
+
+    def _ingest_canvas_file(fp: Path, rel_lbl: str) -> str:
+        raw_txt = fp.read_text(encoding="utf-8", errors="replace")
+        try:
+            c_obj = json.loads(raw_txt)
+        except Exception:
+            return raw_txt
+        if not isinstance(c_obj, dict):
+            return raw_txt
+        if fp not in seen_canvas_paths:
+            seen_canvas_paths.add(fp)
+            canvas_manifests.append((rel_lbl, c_obj))
+        c_ids, c_handles, c_vals = _extract_claim_handles_from_canvas(c_obj)
+        claims_used.update(c_ids)
+        canvas_bound_vals.extend(c_vals)
+        # Validate ClaimHandle numeric consistency if claim_id is in bundle
+        claim_by_id = {str(c.get("claim_id") or "").strip(): c for c in (bundle.get("claims") or [])}
+        for ch in c_handles:
+            ch_id = str(ch.get("claim_id") or "").strip()
+            if ch_id in claim_by_id and ch.get("value") is not None:
+                try:
+                    hv = float(ch["value"])
+                    bv = float(claim_by_id[ch_id]["value"])
+                    tol = max(1e-4, float(claim_by_id[ch_id].get("tolerance") or 1e-4))
+                    if abs(hv - bv) > tol:
+                        defects.append(
+                            {
+                                "rule": "CANVAS_CLAIM_HANDLE_MISMATCH",
+                                "severity": "CRITICAL",
+                                "file": rel_lbl,
+                                "detail": f"ClaimHandle {ch_id} value {hv} diverges from bundle claim {bv} (tol={tol})",
+                            }
+                        )
+                except (TypeError, ValueError):
+                    pass
+        strs: List[str] = []
+        if isinstance(c_obj.get("canvas_strings"), list):
+            strs.extend(str(x) for x in c_obj["canvas_strings"] if x is not None)
+        for ax in c_obj.get("axes_geometries") or []:
+            if isinstance(ax, dict):
+                for s_item in (ax.get("ax_strings") or ax.get("texts") or []):
+                    if s_item is not None and str(s_item) not in strs:
+                        strs.append(str(s_item))
+        claims_used.update(_CLAIM_TOKEN_RE.findall("\n".join(strs)))
+        return "\n".join(strs) if strs else raw_txt
+
     for raw_ddir in getattr(args, "deck_dirs", None) or []:
         ddir = Path(raw_ddir).expanduser().resolve()
         if not ddir.exists():
@@ -1716,21 +2047,58 @@ def cmd_verify_evidence_binding(
                 rel_lbl = f"deck/{fp.relative_to(ddir)}"
             except ValueError:
                 rel_lbl = f"deck/{fp.name}"
-            txt = fp.read_text(encoding="utf-8", errors="replace")
-            if fp.name.endswith(".canvas.json"):
-                try:
-                    c_obj = json.loads(txt)
-                    if isinstance(c_obj, dict) and isinstance(c_obj.get("canvas_strings"), list):
-                        txt = "\n".join(str(x) for x in c_obj["canvas_strings"])
-                except Exception:
-                    pass
+            if nm.endswith(".canvas.json"):
+                txt = _ingest_canvas_file(fp, rel_lbl)
+            else:
+                txt = fp.read_text(encoding="utf-8", errors="replace")
+                claims_used.update(_CLAIM_TOKEN_RE.findall(txt))
+                if nm.startswith("slide_titles") and nm.endswith(".json"):
+                    try:
+                        t_obj = json.loads(txt)
+                        claims_used.update(_extract_claim_ids_from_titles(t_obj))
+                    except Exception:
+                        pass
             deck_files.append((rel_lbl, txt))
+
+    for raw_fdir in getattr(args, "figures_dir", None) or []:
+        fdir = Path(raw_fdir).expanduser().resolve()
+        if not fdir.exists():
+            defects.append({"rule": "FIGURES_DIR_MISSING", "severity": "HIGH", "detail": str(fdir)})
+            continue
+        for fp in sorted(fdir.rglob("*.canvas.json")):
+            if not fp.is_file() or fp in seen_canvas_paths:
+                continue
+            try:
+                rel_lbl = f"figures/{fp.relative_to(fdir)}"
+            except ValueError:
+                rel_lbl = f"figures/{fp.name}"
+            txt = _ingest_canvas_file(fp, rel_lbl)
+            deck_files.append((rel_lbl, txt))
+
+    unknown_used = sorted(cid for cid in claims_used if cid not in bundle_claim_ids)
+    if unknown_used:
+        defects.append({"rule": "UNKNOWN_CLAIMS_REFERENCED", "detail": f"Claims absent from evidence bundle: {unknown_used}"})
+
+    # Live Canvas-Vector Geometry Oracle across all .canvas.json manifests
+    for c_lbl, c_obj in canvas_manifests:
+        defects.extend(recompute_oracle.audit_canvas_manifest_vectors(c_obj, c_lbl))
 
     prose_blocks: List[Tuple[str, str]] = []
     if body_prose:
         prose_blocks.append(("manuscript", body_prose))
     for dlbl, dtxt in deck_files:
         prose_blocks.append((dlbl, _strip_references_section(dtxt)))
+
+    # Zero-Unbound-Statistic Firewall across templates, compiled prose, and deck artifacts
+    stat_scan_blocks: List[Tuple[str, str, bool]] = []
+    if tmpl_text:
+        stat_scan_blocks.append(("manuscript_template.md", _strip_references_section(tmpl_text), True))
+    if compiled_text:
+        stat_scan_blocks.append(("manuscript_compiled.md", _strip_references_section(compiled_text), False))
+    for dlbl, dtxt in deck_files:
+        stat_scan_blocks.append((dlbl, _strip_references_section(dtxt), False))
+    if stat_scan_blocks:
+        defects.extend(scan_unbound_raw_statistics(stat_scan_blocks, bundle.get("claims") or [], canvas_bound_vals))
 
     forbidden_terms = [str(t).strip() for t in (dc.get("forbidden_overclaim_terms") or []) if str(t).strip()]
     if forbidden_terms and prose_blocks:
@@ -1751,11 +2119,42 @@ def cmd_verify_evidence_binding(
                         }
                     )
 
+    # Confounder fragility disclosure check
+    fragile_claims = [c for c in (bundle.get("claims") or []) if isinstance(c, dict) and bool(c.get("confounder_fragile"))]
+    bundle_fragile = bool((bundle.get("confounder_stress") or {}).get("confounder_fragile")) or bool(fragile_claims)
+    if bundle_fragile and prose_blocks:
+        combined_pub = "\n".join(blk_t for _, blk_t in prose_blocks)
+        indep_rx = re.compile(
+            r"\b(?:confounder[- ]independent|independent\s+of\s+confounders|robust\s+to\s+confounders|"
+            r"unconfounded|robust\s+after\s+adjustment)\b",
+            re.IGNORECASE,
+        )
+        disclose_rx = re.compile(
+            r"(?:\b(?:confound\w*|attenuat\w*|fragil\w*|batch\s+separation|collinear\w*|adjusted\s+p|"
+            r"covariate|sensitivity|limitation)\b|混杂|衰减|共线性)",
+            re.IGNORECASE,
+        )
+        asserts_indep = False
+        for m in indep_rx.finditer(combined_pub):
+            pfx = combined_pub[max(0, m.start() - 48) : m.start()]
+            if not _NEGATION_PREFIX_RE.search(pfx):
+                asserts_indep = True
+                break
+        if asserts_indep or not disclose_rx.search(combined_pub):
+            defects.append(
+                {
+                    "rule": "UNDISCLOSED_CONFOUNDER_FRAGILITY",
+                    "severity": "CRITICAL",
+                    "detail": "Confounder-fragile claim/bundle lacks caveat disclosure or asserts confounder independence in public artifacts",
+                }
+            )
+
     defects.extend(_check_post_hoc_rebuttal_disguise(bundle.get("claims") or [], tmpl_text, compiled_text))
 
     # Check 3: Mandatory Null / Negative-Result Non-Omission
     nulls = bundle.get("negative_and_null_findings") or []
-    check_binding_presence = bool(tmpl_text or manifest is not None)
+    check_binding_presence = bool(tmpl_text or manifest is not None or deck_files)
+    combined_prose_for_nulls = "\n".join([t for _, t in prose_blocks])
     for nf in nulls:
         if not bool(nf.get("mandatory_disclosure")):
             continue
@@ -1768,18 +2167,18 @@ def cmd_verify_evidence_binding(
             defects.append(
                 {
                     "rule": "MANDATORY_NULL_CLAIM_OMITTED",
-                    "detail": f"Mandatory null finding {fid} (CLAIM:{cid_ref}) omitted from manuscript template/manifest",
+                    "detail": f"Mandatory null finding {fid} (CLAIM:{cid_ref}) omitted from manuscript template/manifest/deck",
                 }
             )
         req_kw = [str(k).strip() for k in (nf.get("required_keywords") or []) if str(k).strip()]
-        if body_prose and req_kw:
-            body_low = body_prose.lower()
+        if combined_prose_for_nulls and req_kw:
+            body_low = combined_prose_for_nulls.lower()
             missing_kw = [k for k in req_kw if k.lower() not in body_low]
             if missing_kw:
                 defects.append(
                     {
                         "rule": "MANDATORY_NULL_KEYWORD_OMITTED",
-                        "detail": f"Mandatory null finding {fid} missing required keywords in prose: {missing_kw}",
+                        "detail": f"Mandatory null finding {fid} missing required keywords in prose/deck: {missing_kw}",
                     }
                 )
 
@@ -1858,6 +2257,45 @@ def cmd_verify_evidence_binding(
                         }
                     )
 
+    emit_seal_arg = getattr(args, "emit_release_seal", None)
+    allow_same_sess = bool(getattr(args, "allow_same_session_preflight", False))
+    sealer_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    sealer_pcid = os.environ.get("ANTIGRAVITY_PARENT_CONVERSATION_ID", "").strip()
+    if emit_seal_arg and not allow_same_sess:
+        if not sealer_cid:
+            defects.append(
+                {
+                    "rule": "MISSING_RUNTIME_CONVERSATION_ID",
+                    "severity": "CRITICAL",
+                    "detail": "ANTIGRAVITY_CONVERSATION_ID environment variable is required to issue gewu.release_seal.v2.0",
+                }
+            )
+        else:
+            sealer_fp = session_fp(sealer_cid)
+            sealer_parent_fp = session_fp(sealer_pcid) if sealer_pcid else ""
+            author_fp = str((bundle.get("producer") or {}).get("author_session_fp") or "").strip()
+            author_parent_fp = str((bundle.get("producer") or {}).get("author_parent_session_fp") or "").strip()
+            agent_role = (os.environ.get("GEWU_AGENT_ROLE") or os.environ.get("ANTIGRAVITY_AGENT_NAME") or "").strip().lower()
+            is_auditor_role = any(k in agent_role for k in ("inquisitor", "prosecutor", "steward", "auditor", "reviewer"))
+            if author_fp and sealer_fp == author_fp:
+                defects.append(
+                    {
+                        "rule": "SAME_SESSION_SELF_CERTIFICATION",
+                        "severity": "CRITICAL",
+                        "detail": "COSPLAY_VERDICT_FORBIDDEN: sealer ANTIGRAVITY_CONVERSATION_ID matches bundle author_session_fp",
+                    }
+                )
+            elif author_fp and sealer_parent_fp and not is_auditor_role and (
+                sealer_parent_fp == author_fp or (author_parent_fp and sealer_parent_fp == author_parent_fp)
+            ):
+                defects.append(
+                    {
+                        "rule": "SAME_SESSION_SELF_CERTIFICATION",
+                        "severity": "CRITICAL",
+                        "detail": "COSPLAY_VERDICT_FORBIDDEN: non-auditor child worker shares parent conversation tree with bundle author",
+                    }
+                )
+
     emit_tickets_arg = getattr(args, "emit_defect_tickets", None)
     if emit_tickets_arg and defects:
         et_p = Path(emit_tickets_arg).resolve()
@@ -1865,7 +2303,7 @@ def cmd_verify_evidence_binding(
         now_utc = _utc_now_iso()
         for idx, d in enumerate(defects, start=1):
             rule_nm = str(d.get("rule") or "")
-            if "OVERCLAIM" in rule_nm or str(d.get("category") or "") == "OVERCLAIM" or "DISGUISED" in rule_nm:
+            if "OVERCLAIM" in rule_nm or str(d.get("category") or "") == "OVERCLAIM" or "DISGUISED" in rule_nm or "CONFOUNDER_FRAGILITY" in rule_nm:
                 cat = "OVERCLAIM"
             elif "CITATION" in rule_nm or "RETRACTION" in rule_nm:
                 cat = "CITATION_ENTAILMENT"
@@ -1897,15 +2335,38 @@ def cmd_verify_evidence_binding(
         et_p.write_text(json.dumps(ticket_bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     passed = len(defects) == 0
-    report = {
+    report: Dict[str, Any] = {
         "status": "EVIDENCE-BOUND" if passed else "REJECTED",
         "tier": "CLAIMS-VERIFIED" if passed else "REJECTED",
         "allowed_claim_scope": scope,
         "claims_total": len(bundle_claim_ids),
         "claims_used_count": len(claims_used),
         "mandatory_nulls_checked": sum(1 for n in nulls if n.get("mandatory_disclosure")),
+        "canvas_manifests_verified": len(canvas_manifests),
         "defect_count": len(defects),
         "defects": defects,
     }
+    if emit_seal_arg and passed:
+        seal_p = Path(emit_seal_arg).resolve()
+        seal_obj: Dict[str, Any] = {
+            "schema_version": RELEASE_SEAL_SCHEMA,
+            "status": "RELEASE-SEALED",
+            "created_at_utc": _utc_now_iso(),
+            "project_id": str(bundle.get("project_id") or root.name),
+            "bundle_sha256": expected_b_sha,
+            "claims_ledger_sha256": str(bundle.get("claims_ledger_sha256") or ""),
+            "author_session_fp": str((bundle.get("producer") or {}).get("author_session_fp") or ""),
+            "sealer_session_fp": session_fp(sealer_cid) if sealer_cid else "",
+            "same_session_preflight_override": allow_same_sess,
+            "claims_total": len(bundle_claim_ids),
+            "claims_used_count": len(claims_used),
+            "canvas_manifests_verified": len(canvas_manifests),
+        }
+        seal_obj["seal_sha256"] = canonical_payload_sha256(seal_obj, "seal_sha256")
+        seal_p.parent.mkdir(parents=True, exist_ok=True)
+        seal_p.write_text(json.dumps(seal_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        report["release_seal_path"] = str(seal_p)
+        report["release_seal_sha256"] = seal_obj["seal_sha256"]
+        report["release_status"] = "RELEASE-SEALED"
     _write_json_out(report, args.output)
     return 0 if passed else 1

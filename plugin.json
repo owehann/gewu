@@ -1,7 +1,7 @@
 {
   "name": "gewu",
   "displayName": "Gewu · 格物 Empirical Research OS",
-  "version": "0.1.0",
+  "version": "1.5.0",
   "description": "Zero-dependency Lab-in-the-Loop empirical verification kernel (L0-L3): Day-0 measurement physics & unit-of-inference gating, dual-track SHA-256 freeze/shadow-diff & sandbox rollback, cryptographic blind-seal arena, 10-rule AST/table/verdict forensics, and signed Evidence Pack handoff to Danqing (figures/tables) and Wenshu (manuscripts).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

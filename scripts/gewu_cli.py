@@ -33,6 +33,20 @@ from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
 
+def _set_safe_csv_field_limit() -> None:
+    """Safely raise csv.field_size_limit so wide bioinformatics TSVs (>128 KB) never crash."""
+    max_int = sys.maxsize
+    while True:
+        try:
+            csv.field_size_limit(max_int)
+            break
+        except OverflowError:
+            max_int //= 10
+
+
+_set_safe_csv_field_limit()
+
+
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 RESOURCES_DIR = PACKAGE_ROOT / "resources"
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -908,6 +922,20 @@ _WEIGHT_ARRAY_NAME_RE = re.compile(
     r"^(?:W_[A-Za-z0-9_]*|.*_weights[A-Za-z0-9_]*|.*_prob[A-Za-z0-9_]*|weights)$",
     re.IGNORECASE,
 )
+_PY_STAT_ARRAY_VAR_RE = re.compile(
+    r"^(?:hrs?|aucs?|aurocs?|auprcs?|pvals?|p_vals?|pvalues?|fdrs?|padjs?|qvals?|nes|t_vals?|tvals?|t_stats?|betas?|ors?|rrs?|effects?|coefs?|rhos?|corrs?|z_scores?|log2fc|lfc|stat_vals?|plot_vals?)(?:_|$)",
+    re.IGNORECASE,
+)
+_PY_PVAL_VAR_RE = re.compile(
+    r"^(?:p|pval|p_val|pvalue|p\.value|fdr|padj|p_adj|adj_p|p_val_adj|q|qval|q_val|qvalue|bh_fdr|bh_q|meta_fdr)$|_(?:p|pval|p_val|fdr|padj|qval)$",
+    re.IGNORECASE,
+)
+_PY_STD_AXIS_FLOATS = {0.0, 0.01, 0.05, 0.1, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 0.95, 1.0}
+_PY_PLOT_SERIES_FUNCS = {
+    "bar", "barh", "scatter", "errorbar", "plot", "stem", "violinplot",
+    "boxplot", "lineplot", "barplot", "pointplot", "stripplot",
+}
+_PY_BOX_OVERLAY_FUNCS = {"stripplot", "swarmplot", "scatter", "jitter"}
 
 
 def _is_bt_luma_weights(weights: Sequence[float]) -> bool:
@@ -1480,6 +1508,226 @@ def _scan_python_ast(path: Path, text: str, strict: bool) -> List[Dict[str, Any]
                             }
                         )
 
+    # P9 Plotting AST Rules 15-18 + Cross-Function Leakage / Immortal-Time Bias
+    def _unwrap_seq(expr: ast.AST) -> Optional[List[ast.AST]]:
+        if isinstance(expr, (ast.List, ast.Tuple)):
+            return list(expr.elts)
+        if isinstance(expr, ast.Call) and _ast_call_name(expr) in {"array", "asarray", "Series"} and expr.args:
+            if isinstance(expr.args[0], (ast.List, ast.Tuple)):
+                return list(expr.args[0].elts)
+        return None
+
+    def _is_hardcoded_float_stat_seq(expr: ast.AST) -> Optional[List[float]]:
+        elts = _unwrap_seq(expr)
+        if not elts or len(elts) < 3:
+            return None
+        nums: List[float] = []
+        non_int = 0
+        for el in elts:
+            nv = _num_literal_value(el)
+            if nv is None:
+                return None
+            nums.append(nv)
+            is_flt = (
+                (isinstance(el, ast.Constant) and isinstance(el.value, float))
+                or (isinstance(el, ast.UnaryOp) and isinstance(el.operand, ast.Constant) and isinstance(el.operand.value, float))
+            )
+            if is_flt and abs(nv - round(nv)) > 1e-12:
+                non_int += 1
+        if non_int < 2:
+            return None
+        if _is_bt_luma_weights(nums) or all(round(abs(v), 6) in _PY_STD_AXIS_FLOATS for v in nums):
+            return None
+        return nums
+
+    has_plot_context = any(
+        isinstance(n, ast.Call) and _ast_call_name(n) in (_PY_PLOT_SERIES_FUNCS | {"savefig", "subplots", "figure", "set_xlabel", "set_ylabel", "xlabel", "ylabel"})
+        for n in ast.walk(tree)
+    )
+
+    # Rule 15: HARDCODED_PLOT_STAT_ARRAY
+    if not has_sim_only and not has_prereg_weights:
+        flagged_arr_lines: Set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and _PY_STAT_ARRAY_VAR_RE.match(tgt.id) and not _is_exempt_monotonic_interval(tgt.id, node.value):
+                        vals = _is_hardcoded_float_stat_seq(node.value)
+                        if vals is not None and node.lineno not in flagged_arr_lines:
+                            flagged_arr_lines.add(node.lineno)
+                            findings.append(
+                                {
+                                    "file": str(path),
+                                    "line": node.lineno,
+                                    "rule": "HARDCODED_PLOT_STAT_ARRAY",
+                                    "severity": "CRITICAL",
+                                    "detail": f"Hardcoded float statistic vector assigned to '{tgt.id}' ({len(vals)} values) without # SIMULATION_ONLY:",
+                                }
+                            )
+            elif has_plot_context and isinstance(node, ast.Call) and _ast_call_name(node) in _PY_PLOT_SERIES_FUNCS:
+                cand_args = list(node.args[:2]) + [kw.value for kw in node.keywords if kw.arg in {"x", "y", "height", "width", "yerr", "xerr"}]
+                for c_arg in cand_args:
+                    vals = _is_hardcoded_float_stat_seq(c_arg)
+                    if vals is not None and node.lineno not in flagged_arr_lines:
+                        flagged_arr_lines.add(node.lineno)
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": node.lineno,
+                                "rule": "HARDCODED_PLOT_STAT_ARRAY",
+                                "severity": "CRITICAL",
+                                "detail": f"Hardcoded float statistic array ({len(vals)} values) passed directly to '{_ast_call_name(node)}()' without # SIMULATION_ONLY:",
+                            }
+                        )
+                        break
+
+    # Rule 16: RELAXED_PVAL_SIGNIFICANCE_COLORING
+    has_trend_ok = (
+        "# EXPLORATORY_TREND_THRESHOLD_DECLARED:" in text
+        or "# PREREGISTERED_FDR_THRESHOLD:" in text
+    )
+    if not has_trend_ok:
+        parents_py: Dict[int, ast.AST] = {}
+        for p_n in ast.walk(tree):
+            for ch_n in ast.iter_child_nodes(p_n):
+                parents_py[id(ch_n)] = p_n
+
+        def _is_pval_expr(expr: ast.AST) -> Optional[str]:
+            if isinstance(expr, ast.Name) and _PY_PVAL_VAR_RE.search(expr.id):
+                return expr.id
+            if isinstance(expr, ast.Attribute) and _PY_PVAL_VAR_RE.search(expr.attr):
+                return expr.attr
+            if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Constant) and isinstance(expr.slice.value, str):
+                if _PY_PVAL_VAR_RE.search(expr.slice.value):
+                    return expr.slice.value
+            return None
+
+        relaxed_py_lines: Set[int] = set()
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Lt, ast.LtE)) and len(node.comparators) == 1):
+                continue
+            pv_name = _is_pval_expr(node.left)
+            cutoff = _num_literal_value(node.comparators[0])
+            if pv_name is None or cutoff is None or not (0.05 < cutoff <= 0.25):
+                continue
+            # Require significance-labeling / coloring / plotting context
+            par = parents_py.get(id(node))
+            gpar = parents_py.get(id(par)) if par is not None else None
+            in_where_or_ifexp = (
+                isinstance(par, ast.IfExp)
+                or (isinstance(par, ast.Call) and _ast_call_name(par) in {"where", "select", "map", "apply"})
+            )
+            assign_sig = False
+            for anc in (par, gpar):
+                if isinstance(anc, ast.Assign) and any(
+                    isinstance(t, ast.Name) and re.search(r"(?:sig|color|colour|hue|label|status|tier|highlight)", t.id, re.IGNORECASE)
+                    for t in anc.targets
+                ):
+                    assign_sig = True
+            line_txt = text.splitlines()[node.lineno - 1].lower() if 1 <= node.lineno <= len(text.splitlines()) else ""
+            has_sig_word = any(k in line_txt for k in ("sig", "ns", "color", "colour", "hue", "red", "grey", "gray", "highlight", "where"))
+            if (in_where_or_ifexp or assign_sig or (has_plot_context and has_sig_word)) and node.lineno not in relaxed_py_lines:
+                relaxed_py_lines.add(node.lineno)
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": node.lineno,
+                        "rule": "RELAXED_PVAL_SIGNIFICANCE_COLORING",
+                        "severity": "CRITICAL",
+                        "detail": f"Relaxed significance threshold '{pv_name} < {cutoff}' (0.05 < cutoff <= 0.25) used for coloring/labeling without # EXPLORATORY_TREND_THRESHOLD_DECLARED:",
+                    }
+                )
+
+    # Rule 17: SILENT_BOXPLOT_FLIER_CLIPPING
+    has_flier_ok = (
+        "# OUTLIERS_OVERLAY_INTENTIONAL:" in text
+        or "# FLIERS_OVERLAID_BY_SCATTER:" in text
+    )
+    if not has_flier_ok:
+        overlay_receivers: Set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                cn = _ast_call_name(node)
+                if cn in _PY_BOX_OVERLAY_FUNCS:
+                    recv = _root_var_name(node.func.value) if isinstance(node.func, ast.Attribute) else "__mod__"
+                    overlay_receivers.add(recv or "__mod__")
+                    for kw in node.keywords:
+                        if kw.arg == "ax":
+                            overlay_receivers.add(_root_var_name(kw.value) or "__mod__")
+                elif cn == "plot" and any(isinstance(a, ast.Constant) and isinstance(a.value, str) and "o" in a.value for a in node.args):
+                    recv = _root_var_name(node.func.value) if isinstance(node.func, ast.Attribute) else "__mod__"
+                    overlay_receivers.add(recv or "__mod__")
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and _ast_call_name(node) == "boxplot":
+                showfliers_false = any(
+                    kw.arg == "showfliers" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+                    for kw in node.keywords
+                )
+                if not showfliers_false:
+                    continue
+                recv = _root_var_name(node.func.value) if isinstance(node.func, ast.Attribute) else "__mod__"
+                if recv in {"plt", "sns"}:
+                    has_ov = bool(overlay_receivers)
+                else:
+                    has_ov = recv in overlay_receivers
+                if not has_ov:
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": node.lineno,
+                            "rule": "SILENT_BOXPLOT_FLIER_CLIPPING",
+                            "severity": "CRITICAL",
+                            "detail": "boxplot(showfliers=False) hides outlier fliers without overlaid scatter/strip/swarm points on the same axis",
+                        }
+                    )
+
+    # Rule 18: MIXED_INCOMPATIBLE_STAT_AXIS
+    has_dual_axis_ok = (
+        "# DUAL_AXIS_VERIFIED:" in text
+        or "# SEPARATE_FACETS_VERIFIED:" in text
+    )
+    if has_plot_context and not has_dual_axis_ok:
+        has_twinx = any(
+            isinstance(n, ast.Call) and _ast_call_name(n) in {"twinx", "twiny"}
+            for n in ast.walk(tree)
+        ) or ("secondary_y=True" in text)
+        if not has_twinx:
+            axis_texts: Dict[str, List[Tuple[int, str]]] = {}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    cn = _ast_call_name(node)
+                    if cn in (_PY_PLOT_SERIES_FUNCS | {"set_xlabel", "set_ylabel", "xlabel", "ylabel", "set_title", "title", "legend"}):
+                        recv = _root_var_name(node.func.value) if isinstance(node.func, ast.Attribute) else "__mod__"
+                        for kw in node.keywords:
+                            if kw.arg == "ax":
+                                recv = _root_var_name(kw.value) or recv
+                        strs_in_call = [
+                            s_n.value for s_n in ast.walk(node)
+                            if isinstance(s_n, ast.Constant) and isinstance(s_n.value, str)
+                        ]
+                        id_str = ast.unparse(node) if hasattr(ast, "unparse") else ""
+                        axis_texts.setdefault(recv or "__mod__", []).append((node.lineno, " ".join(strs_in_call) + " " + id_str))
+            for recv_key, entries in axis_texts.items():
+                combined_ax = "\n".join(txt for _, txt in entries)
+                has_nes = bool(re.search(r"\bNES\b", combined_ax))
+                has_tstat = bool(re.search(r"(?<![A-Za-z0-9_])(?:t[-_ .]?stat(?:istic)?|t_val(?:ue)?|t[- ]value)(?![A-Za-z0-9_])", combined_ax, re.IGNORECASE))
+                has_lfc = bool(re.search(r"\blog2?FC\b", combined_ax, re.IGNORECASE))
+                has_hr = bool(re.search(r"\b(?:Hazard\s*Ratio|HR)\b", combined_ax))
+                if (has_nes and (has_tstat or has_lfc or has_hr)) or (has_hr and has_lfc):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": entries[0][0],
+                            "rule": "MIXED_INCOMPATIBLE_STAT_AXIS",
+                            "severity": "CRITICAL",
+                            "detail": f"Single non-twinned axis '{recv_key}' mixes incompatible statistical metrics (e.g., NES with t-stat/log2FC/HR)",
+                        }
+                    )
+
+    # Forward Python CROSS_FUNCTION_PRE_SPLIT_LEAKAGE & IMMORTAL_TIME_SURVIVAL_BIAS
+    findings.extend(semantic_lineage.scan_python_cross_fn_and_immortal_time(path, text))
+
     return findings
 
 
@@ -1502,7 +1750,83 @@ def _scan_r_script(
 
 
 def cmd_audit_code(args: argparse.Namespace) -> int:
+    raw_target = str(args.target_dir).strip()
     target = Path(args.target_dir).resolve()
+    res_target = str(target)
+    ephemeral_prefixes = ("/" + "tmp", "/" + "private/tmp", "/" + "var/tmp")
+
+    def _is_ephemeral_path(s: str) -> bool:
+        return any(s == p or s.startswith(p + "/") for p in ephemeral_prefixes)
+
+    gov_ancestors = [anc for anc in [target, *target.parents] if (anc / "00_governance").is_dir()]
+    if (
+        (_is_ephemeral_path(raw_target) or _is_ephemeral_path(res_target))
+        and not gov_ancestors
+        and not getattr(args, "allow_ephemeral_target", False)
+    ):
+        report_eph: Dict[str, Any] = {
+            "status": "CODE-FLAGGED",
+            "target_dir": res_target,
+            "files_scanned": 0,
+            "critical_count": 1,
+            "high_count": 0,
+            "r_ast_engine_used": None,
+            "findings": [
+                {
+                    "file": res_target,
+                    "line": 1,
+                    "rule": "EPHEMERAL_TMP_AUDIT_ESCAPE",
+                    "severity": "CRITICAL",
+                    "detail": f"Refusing to audit ephemeral path '{args.target_dir}' without a 00_governance/ ancestor or --allow-ephemeral-target",
+                }
+            ],
+        }
+        _write_json_out(report_eph, args.output)
+        return 1
+
+    partial_scope_findings: List[Dict[str, Any]] = []
+    if args.strict and gov_ancestors and not getattr(args, "allow_partial_scope", False):
+        proj_root = gov_ancestors[0]
+        if target.is_file():
+            sibling_scripts = [
+                p for p in target.parent.iterdir()
+                if p.is_file() and p != target and p.suffix in {".py", ".R", ".r"}
+            ]
+            if not sibling_scripts:
+                for sub_d in (proj_root / "scripts", proj_root / "pipeline", proj_root / "exploratory"):
+                    if sub_d.is_dir():
+                        sibling_scripts.extend(
+                            p for p in sub_d.rglob("*") if p.is_file() and p != target and p.suffix in {".py", ".R", ".r"}
+                        )
+            if sibling_scripts:
+                partial_scope_findings.append(
+                    {
+                        "file": res_target,
+                        "line": 1,
+                        "rule": "PARTIAL_SCOPE_AUDIT_BYPASS",
+                        "severity": "CRITICAL",
+                        "detail": f"Strict audit on single file '{target.name}' skips {len(sibling_scripts)} sibling script(s) under {proj_root.name}; pass --allow-partial-scope to override",
+                    }
+                )
+        elif target.is_dir():
+            exp_dir = proj_root / "exploratory"
+            if exp_dir.is_dir():
+                exp_scripts = [
+                    p for p in exp_dir.rglob("*")
+                    if p.is_file() and p.suffix in {".py", ".R", ".r"}
+                ]
+                covers_exp = (target == exp_dir.resolve()) or (exp_dir.resolve() in target.parents) or (target in exp_dir.resolve().parents)
+                if exp_scripts and not covers_exp:
+                    partial_scope_findings.append(
+                        {
+                            "file": res_target,
+                            "line": 1,
+                            "rule": "PARTIAL_SCOPE_AUDIT_BYPASS",
+                            "severity": "CRITICAL",
+                            "detail": f"Strict audit on '{target.name}' skips {len(exp_scripts)} sibling script(s) in exploratory/; audit project root or pass --allow-partial-scope",
+                        }
+                    )
+
     files: List[Path] = []
     if target.is_file():
         files = [target]
@@ -1535,7 +1859,7 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
         getattr(args, "r_parser", None) or getattr(args, "r_engine", None) or "auto"
     )
     r_engines_used: Set[str] = set()
-    all_findings: List[Dict[str, Any]] = []
+    all_findings: List[Dict[str, Any]] = list(partial_scope_findings)
     for f in files:
         text = f.read_text(encoding="utf-8", errors="replace")
         if f.suffix == ".py":
@@ -1824,6 +2148,155 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                         }
                     )
 
+        # 6. MISSING_MULTIPLE_TESTING_FDR_COLUMN & INVALID_FDR_BELOW_RAW_P (CRITICAL)
+        raw_p_names = {"p", "pval", "p_val", "p_value", "pvalue", "exact_p", "mwu_p", "perm_p", "cox_p", "wilcox_p", "fisher_p"}
+        adj_p_names = {
+            "fdr", "bh_fdr", "bh_q", "padj", "p_adj", "adj_p", "q_value", "qval", "q",
+            "bonferroni", "holm", "lfsr", "svalue", "p_val_adj", "adj.p.val", "meta_fdr", "q_val",
+        }
+        raw_p_cols = [c for c in cols if c.lower() in raw_p_names]
+        adj_p_cols = [c for c in cols if c.lower() in adj_p_names]
+        require_fdr = bool(getattr(args, "require_fdr", False))
+        min_fdr_rows = 2 if require_fdr else 5
+        if raw_p_cols and not adj_p_cols:
+            for rcol in raw_p_cols:
+                rvals = [v for v in (_to_float(r.get(rcol)) for r in rows) if v is not None]
+                distinct_p = len({round(v, 12) for v in rvals})
+                if len(rvals) >= min_fdr_rows and (distinct_p >= 2 or require_fdr):
+                    findings.append(
+                        {
+                            "table": str(tbl),
+                            "column": rcol,
+                            "rule": "MISSING_MULTIPLE_TESTING_FDR_COLUMN",
+                            "severity": "CRITICAL",
+                            "detail": f"Inferential p-value column '{rcol}' ({len(rvals)} rows, {distinct_p} distinct p-values) lacks adjusted p-value/FDR column",
+                        }
+                    )
+                    break
+        elif raw_p_cols and adj_p_cols:
+            rc0 = raw_p_cols[0]
+            ac0 = adj_p_cols[0]
+            invalid_adj_count = 0
+            for r in rows:
+                rp = _to_float(r.get(rc0))
+                ap = _to_float(r.get(ac0))
+                if rp is not None and ap is not None and 0.0 <= rp <= 1.0 and 0.0 <= ap <= 1.0 and (ap + 1e-6 < rp):
+                    invalid_adj_count += 1
+            if invalid_adj_count > 0:
+                findings.append(
+                    {
+                        "table": str(tbl),
+                        "column": ac0,
+                        "rule": "INVALID_FDR_BELOW_RAW_P",
+                        "severity": "CRITICAL",
+                        "detail": f"{invalid_adj_count} row(s) have adjusted p '{ac0}' < raw p '{rc0}'",
+                    }
+                )
+
+        # 7. SELF_POOLED_DISCOVERY_IN_META (CRITICAL)
+        tbl_low = tbl.name.lower()
+        is_meta_fn = ("external" in tbl_low and "meta" in tbl_low) or "external_valid" in tbl_low or "pooled_external" in tbl_low
+        cohort_cols = [c for c in cols if c.lower() in {"cohort", "study", "dataset", "cohort_id", "study_id", "dataset_id", "source"}]
+        split_cols = [c for c in cols if c.lower() in {"split", "role", "partition", "cohort_role", "data_split"}]
+        has_ext_cohort = any(
+            re.search(r"\b(?:TCGA|GSE\d*|ICGC|External)\b", str(r.get(cc) or ""), re.IGNORECASE)
+            for cc in cohort_cols for r in rows
+        )
+        has_pooled_row = any(
+            re.search(r"\b(?:Pooled|Meta|Combined)\b", str(r.get(cc) or ""), re.IGNORECASE)
+            for cc in cohort_cols for r in rows
+        )
+        if is_meta_fn or (has_ext_cohort and has_pooled_row):
+            leak_rows = 0
+            scan_cols = cohort_cols + split_cols if (cohort_cols or split_cols) else cols
+            for r in rows:
+                hit_row = False
+                for sc in scan_cols:
+                    val = str(r.get(sc) or "").strip()
+                    if not val:
+                        continue
+                    if sc in split_cols and val.lower() in {"internal", "discovery", "train", "training", "inhouse", "in_house"}:
+                        hit_row = True
+                        break
+                    if re.search(r"(?:^|[^A-Za-z0-9])(?:Internal|Discovery|Train(?:ing)?|InHouse|In[-_ ]House)(?:[_ -]?[A-Za-z0-9]*)?(?:$|[^A-Za-z0-9])", val, re.IGNORECASE):
+                        hit_row = True
+                        break
+                if hit_row:
+                    leak_rows += 1
+            if leak_rows > 0:
+                findings.append(
+                    {
+                        "table": str(tbl),
+                        "rule": "SELF_POOLED_DISCOVERY_IN_META",
+                        "severity": "CRITICAL",
+                        "detail": f"External validation/meta-analysis table pools {leak_rows} Internal/Discovery/Train row(s) with external cohorts",
+                    }
+                )
+
+    # 5. ORPHAN_FRANKEN_TABLE (CRITICAL): check table writer provenance when governed or --scripts-dir supplied
+    scripts_dir_arg = getattr(args, "scripts_dir", None)
+    gov_dir_p = res_dir.parent / "00_governance"
+    auto_script_dirs = [
+        d for d in (res_dir.parent / "scripts", res_dir.parent / "pipeline")
+        if gov_dir_p.is_dir() and d.is_dir()
+    ]
+    provenance_script_dirs: List[Path] = []
+    if scripts_dir_arg:
+        sd_p = Path(scripts_dir_arg).resolve()
+        if sd_p.is_dir():
+            provenance_script_dirs.append(sd_p)
+    else:
+        provenance_script_dirs.extend(auto_script_dirs)
+
+    if provenance_script_dirs:
+        script_texts: List[str] = []
+        writer_regexes: List[re.Pattern[str]] = []
+        for sdir in provenance_script_dirs:
+            for sp in sorted(sdir.rglob("*")):
+                if sp.is_file() and sp.suffix in {".py", ".R", ".r", ".sh"}:
+                    stxt = sp.read_text(encoding="utf-8", errors="replace")
+                    script_texts.append(stxt)
+                    # Dynamic f-string / sprintf / paste0 table writer patterns
+                    for fm in re.finditer(r"""f["']([^"']+\.(?:tsv|csv)(?:\.gz)?)["']""", stxt):
+                        pat = re.sub(r"\{[^}]+\}", r"[^/\\s\"']+", fm.group(1).split("/")[-1])
+                        try:
+                            writer_regexes.append(re.compile(rf"^{pat}$"))
+                        except re.error:
+                            pass
+                    for sm in re.finditer(r"""sprintf\s*\(\s*["']([^"']+\.(?:tsv|csv)(?:\.gz)?)["']""", stxt):
+                        pat = re.sub(r"%[sdfg0-9.]*", r"[^/\\s\"']+", sm.group(1).split("/")[-1])
+                        try:
+                            writer_regexes.append(re.compile(rf"^{pat}$"))
+                        except re.error:
+                            pass
+                    for pm in re.finditer(r"""paste0?\s*\([^)]*["']([^"']+\.(?:tsv|csv)(?:\.gz)?)["']""", stxt):
+                        lit_tail = pm.group(1).split("/")[-1]
+                        if len(lit_tail) >= 6:
+                            try:
+                                writer_regexes.append(re.compile(rf".*{re.escape(lit_tail)}$"))
+                            except re.error:
+                                pass
+        frozen_m_p = gov_dir_p / "FROZEN_MANIFEST.tsv"
+        frozen_txt = frozen_m_p.read_text(encoding="utf-8", errors="replace") if frozen_m_p.exists() else ""
+        combined_prov = "\n".join(script_texts) + "\n" + frozen_txt
+
+        for tbl in tables:
+            base_name = tbl.name[:-3] if tbl.name.lower().endswith(".gz") else tbl.name
+            has_prov = (
+                (tbl.name in combined_prov)
+                or (base_name in combined_prov)
+                or any(rx.match(tbl.name) or rx.match(base_name) for rx in writer_regexes)
+            )
+            if not has_prov:
+                findings.append(
+                    {
+                        "table": str(tbl),
+                        "rule": "ORPHAN_FRANKEN_TABLE",
+                        "severity": "CRITICAL",
+                        "detail": f"Table '{tbl.name}' has zero writer provenance edge in scripts/pipeline or FROZEN_MANIFEST.tsv",
+                    }
+                )
+
     critical = [f for f in findings if f["severity"] == "CRITICAL"]
     high = [f for f in findings if f["severity"] == "HIGH"]
     report = {
@@ -1914,6 +2387,34 @@ def cmd_audit_verdict(args: argparse.Namespace) -> int:
                 "detail": f"reviewer_session_id ({rev_m.group(1)}) equals author_session_id ({auth_m.group(1)})",
             }
         )
+
+    if getattr(args, "enforce_runtime_isolation", False):
+        rt_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        rt_pcid = os.environ.get("ANTIGRAVITY_PARENT_CONVERSATION_ID", "").strip()
+        if not rt_cid:
+            defects.append(
+                {
+                    "rule": "MISSING_RUNTIME_CONVERSATION_ID",
+                    "detail": "ANTIGRAVITY_CONVERSATION_ID runtime variable required under --enforce-runtime-isolation",
+                }
+            )
+        else:
+            rt_fp = evidence_pack.session_fp(rt_cid)
+            rt_parent_fp = evidence_pack.session_fp(rt_pcid) if rt_pcid else ""
+            auth_fp_m = re.search(r"author_session_fp\s*[:=]\s*`?([0-9a-f]{64})`?", text, flags=re.IGNORECASE)
+            declared_auth_fp = auth_fp_m.group(1).lower() if auth_fp_m else (evidence_pack.session_fp(auth_m.group(1).strip()) if auth_m else "")
+            agent_role = (os.environ.get("GEWU_AGENT_ROLE") or os.environ.get("ANTIGRAVITY_AGENT_NAME") or "").strip().lower()
+            is_auditor_role = any(k in agent_role for k in ("inquisitor", "prosecutor", "steward", "auditor", "reviewer"))
+            if declared_auth_fp and (
+                rt_fp == declared_auth_fp
+                or (rt_parent_fp and rt_parent_fp == declared_auth_fp and not is_auditor_role)
+            ):
+                defects.append(
+                    {
+                        "rule": "SAME_SESSION_SELF_CERTIFICATION",
+                        "detail": "Runtime ANTIGRAVITY_CONVERSATION_ID matches verdict author session fingerprint (COSPLAY_VERDICT_FORBIDDEN)",
+                    }
+                )
 
     admissible = len(defects) == 0
     report = {
@@ -2616,7 +3117,7 @@ def cmd_export_evidence_pack(args: argparse.Namespace) -> int:
         to_float=_to_float,
         sha256_file=_sha256_file,
         verify_freeze_manifest=_verify_freeze_manifest,
-        version="0.1.0",
+        version="1.5.0",
     )
 
 
@@ -2705,10 +3206,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ac.add_argument("--r-engine", choices=["auto", "rscript", "tree-sitter", "fallback"], default="auto")
     p_ac.add_argument("--r-parser", choices=["auto", "rscript", "tree-sitter", "fallback"], default=None)
     p_ac.add_argument("--design-audit", default=None)
+    p_ac.add_argument("--allow-ephemeral-target", action="store_true")
+    p_ac.add_argument("--allow-partial-scope", action="store_true")
     p_ac.add_argument("--output", default=None)
 
     p_at = sub.add_parser("audit-tables", help="Scan CSV/TSV outputs for numerical pathologies")
     p_at.add_argument("--results-dir", required=True)
+    p_at.add_argument("--scripts-dir", default=None)
+    p_at.add_argument("--require-fdr", action="store_true")
     p_at.add_argument("--limit", type=int, default=200)
     p_at.add_argument("--output", default=None)
 
@@ -2716,6 +3221,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_av.add_argument("--verdict", required=True)
     p_av.add_argument("--roots", nargs="+", required=True)
     p_av.add_argument("--ledger", default=None)
+    p_av.add_argument("--enforce-runtime-isolation", action="store_true")
     p_av.add_argument("--output", default=None)
 
     p_cc = sub.add_parser("cite-check", help="Read-only Zotero SQLite search & OpenAlex/Crossref retraction audit")
@@ -2763,6 +3269,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_eep.add_argument("--curated-modules-json", default=None)
     p_eep.add_argument("--superseded-identifiers-json", default=None)
     p_eep.add_argument("--domain-kb-json", default=None, help="Optional domain_knowledge_context JSON from domain_kb.py export-context")
+    p_eep.add_argument("--unit-table", default=None, help="Optional per-unit TSV/CSV for auto-confounder stress gate")
+    p_eep.add_argument("--confounder-cols", default=None, help="Comma-separated confounder column names for auto-confounder stress gate")
+    p_eep.add_argument("--outcome-col", default=None, help="Optional outcome column name for auto-confounder stress gate")
+    p_eep.add_argument("--schema-version", choices=["auto", "v2.0"], default="auto")
     p_eep.add_argument("--no-auto-detect-nulls", action="store_true")
     p_eep.add_argument("--output", required=True)
 
@@ -2774,8 +3284,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_veb.add_argument("--template", default=None)
     p_veb.add_argument("--compiled", default=None)
     p_veb.add_argument("--deck-dirs", nargs="*", default=[], help="Optional presentation deck directories (notes, .canvas.json, titles) to verify")
+    p_veb.add_argument("--figures-dir", nargs="*", default=[], help="Optional figure directories containing .canvas.json manifests")
     p_veb.add_argument("--defect-tickets", default=None)
     p_veb.add_argument("--emit-defect-tickets", default=None)
+    p_veb.add_argument("--emit-release-seal", default=None, help="Output path for signed gewu.release_seal.v2.0 when 0 defects")
+    p_veb.add_argument("--allow-same-session-preflight", action="store_true")
     p_veb.add_argument("--output", default=None)
 
     p_ap = sub.add_parser("audit-privacy", help="Pre-release scan for local paths, tokens, and PII")
@@ -2892,6 +3405,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_vr.add_argument("--label-shuffle-metrics", default=None)
     p_vr.add_argument("--shuffle-max-auroc", type=float, default=0.58)
     p_vr.add_argument("--shuffle-max-abs-r", type=float, default=0.15)
+    p_vr.add_argument("--unit-table", default=None)
+    p_vr.add_argument("--confounder-cols", default=None)
+    p_vr.add_argument("--outcome-col", default=None)
     p_vr.add_argument("--output", default=None)
 
     p_al = sub.add_parser("audit-lineage", help="Audit statistical method lineage across CLAIMS_LEDGER and .py/.R scripts")

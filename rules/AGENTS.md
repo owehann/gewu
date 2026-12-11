@@ -2,8 +2,8 @@
 
 These invariants govern all empirical discovery workflows managed by **格物 (`gewu`)** across the three-pillar research suite (**格物 `gewu` · 丹青 `danqing` · 文枢 `wenshu`**):
 
-1. **Three-Pillar Single Authority (`SUITE_INTEROP_CONTRACT_v1`)**:
-   - **格物 (`gewu`)** owns `L0–L3` upstream truth (`DAY0_CONTRACT.md`, `FROZEN_MANIFEST.tsv`, `research_world.sqlite`, `CLAIMS_LEDGER.tsv`, `CITATIONS_VERIFIED.bib`, `evidence_bundle.json`) plus surgical `verify-evidence-binding` and `audit-privacy`.
+1. **Three-Pillar Single Authority (`SUITE_INTEROP_CONTRACT_v2`)**:
+   - **格物 (`gewu`)** owns `L0–L3` upstream truth (`DAY0_CONTRACT.md`, `FROZEN_MANIFEST.tsv`, `research_world.sqlite`, `CLAIMS_LEDGER.tsv`, `CITATIONS_VERIFIED.bib`, `evidence_bundle.json`), reverse cross-examination (`verify-evidence-binding --emit-release-seal`), and `audit-privacy`.
    - **Never** draft manuscript prose, story blueprints, or `.docx` packages in `gewu` (delegate to **文枢 `wenshu`**), and **never** recolor figures or render publication layouts/tables (delegate to **丹青 `danqing`**).
 2. **Day-0 Measurement Physics & Unit-of-Inference Lock**:
    - Before writing analytical code, initialize `00_governance/DAY0_CONTRACT.md` via `gewu_cli.py init` and inspect raw experimental manifests (chemistry, probe design, missingness, batch/arm collinearity).

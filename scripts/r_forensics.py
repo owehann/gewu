@@ -172,6 +172,23 @@ _DIR_PVAL_ARG_RE = re.compile(
     r"\b(?:p|pval|p_val|pvalue|perm_p)[._-]?(?:pos|neg|up|down|left|right|greater|less|hi|lo|high|low|plus|minus|[12])\b",
     re.IGNORECASE,
 )
+_STAT_ARRAY_VAR_RE = re.compile(
+    r"^(?:hrs?|aucs?|aurocs?|auprcs?|pvals?|p_vals?|pvalues?|fdrs?|padjs?|qvals?|nes|t_vals?|tvals?|t_stats?|betas?|ors?|rrs?|effects?|coefs?|rhos?|corrs?|z_scores?|log2fc|lfc|stat_vals?|plot_vals?)(?:_|$)",
+    re.IGNORECASE,
+)
+_PVAL_IDENT_RE = re.compile(
+    r"^(?:p|pval|p_val|pvalue|p\.value|fdr|padj|p_adj|adj_p|p_val_adj|adj\.p\.val|q|qval|q_val|qvalue|bh_fdr|bh_q|meta_fdr)$|_(?:p|pval|p_val|fdr|padj|qval)$",
+    re.IGNORECASE,
+)
+_POST_BASELINE_PRED_RE = re.compile(
+    r"^(?:(?:on_?tx|on_?treat(?:ment)?|post_?baseline|post_?tx|post_?treat(?:ment)?|landmark|"
+    r"month_?\d+|m\d+_|week_?\d+|wk_?\d+|day_?(?!0\b)\d+|pb(?!0\b)\d+|follow_?up|delta_|change_)[A-Za-z0-9_.]*|"
+    r"[A-Za-z0-9_.]+_(?:on_?tx|post|pb(?!0\b)\d+|delta|change|month\d+|wk\d+|landmark))$",
+    re.IGNORECASE,
+)
+_STD_AXIS_FLOATS = {0.0, 0.01, 0.05, 0.1, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 0.95, 1.0}
+_R_PLOT_FUNCS = {"ggplot", "geom_bar", "geom_col", "geom_point", "geom_errorbar", "geom_line", "barplot", "boxplot", "plot", "points", "lines", "aes"}
+_R_SCATTER_OVERLAY_FUNCS = {"geom_jitter", "geom_point", "geom_beeswarm", "geom_quasirandom", "geom_dotplot", "stripchart", "points"}
 
 
 def _is_bt_luma_weights(weights: Sequence[float]) -> bool:
@@ -1397,4 +1414,314 @@ def scan_r_file(
 
     # Suppress unused variable lint without hiding intent
     _ = all_text_no_comments
+
+    # P9 Rule A: HARDCODED_PLOT_STAT_ARRAY in R
+    if not has_sim_only and not has_prereg_weights:
+        c_call_lines_flagged: Set[int] = set()
+        for c in calls:
+            if c.name != "c" or len(c.args) < 3:
+                continue
+            nums: List[float] = []
+            non_int_floats = 0
+            all_num = True
+            for arg_toks in c.args:
+                if len(arg_toks) == 1 and arg_toks[0].kind == "NUMBER":
+                    nv = _try_number(arg_toks[0].text)
+                    if nv is None:
+                        all_num = False
+                        break
+                    nums.append(nv)
+                    if ("." in arg_toks[0].text or "e" in arg_toks[0].text.lower()) and abs(nv - round(nv)) > 1e-12:
+                        non_int_floats += 1
+                elif len(arg_toks) == 2 and arg_toks[0].kind == "OP" and arg_toks[0].text == "-" and arg_toks[1].kind == "NUMBER":
+                    nv = _try_number(arg_toks[1].text)
+                    if nv is None:
+                        all_num = False
+                        break
+                    nums.append(-nv)
+                    if ("." in arg_toks[1].text or "e" in arg_toks[1].text.lower()) and abs(nv - round(nv)) > 1e-12:
+                        non_int_floats += 1
+                else:
+                    all_num = False
+                    break
+            if not all_num or non_int_floats < 2:
+                continue
+            if _is_bt_luma_weights(nums) or all(round(abs(v), 6) in _STD_AXIS_FLOATS for v in nums):
+                continue
+            lhs_name = assign_target_by_line.get(c.line, "")
+            is_stat_var = bool(lhs_name and _STAT_ARRAY_VAR_RE.match(lhs_name))
+            in_plot_call = False
+            for pc in calls:
+                if pc.name in _R_PLOT_FUNCS and pc.line <= c.line <= pc.end_line:
+                    # Exempt axis breaks/limits/probs
+                    skip_kw = any(
+                        kw_k in {"breaks", "limits", "probs", "xlim", "ylim"}
+                        and any(t.line == c.line and t.text == "c" for t in kw_v)
+                        for kw_k, kw_v in pc.kwargs.items()
+                    )
+                    if not skip_kw:
+                        in_plot_call = True
+                        break
+            if (is_stat_var or in_plot_call) and c.line not in c_call_lines_flagged:
+                c_call_lines_flagged.add(c.line)
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": c.line,
+                        "rule": "HARDCODED_PLOT_STAT_ARRAY",
+                        "severity": "CRITICAL",
+                        "detail": f"Hardcoded float statistic vector c(...) ({len(nums)} values) in R script without # SIMULATION_ONLY:",
+                    }
+                )
+
+    # P9 Rule B: RELAXED_PVAL_SIGNIFICANCE_COLORING in R
+    has_trend_ok = (
+        "# EXPLORATORY_TREND_THRESHOLD_DECLARED:" in comment_text
+        or "# PREREGISTERED_FDR_THRESHOLD:" in comment_text
+    )
+    if not has_trend_ok:
+        relaxed_lines: Set[int] = set()
+        for c in calls:
+            if c.name not in {"ifelse", "if_else", "case_when", "mutate", "aes"}:
+                continue
+            toks_c = c.raw_tokens
+            c_txt = _tokens_text(toks_c).lower()
+            has_sig_tok = c.name in {"ifelse", "if_else", "case_when", "aes"} or any(
+                k in c_txt for k in ("sig", "ns", "color", "colour", "highlight", "label", "status")
+            )
+            if not has_sig_tok:
+                continue
+            for idx_t, tok in enumerate(toks_c):
+                if tok.kind == "OP" and tok.text in {"<", "<="} and idx_t >= 1 and idx_t + 1 < len(toks_c):
+                    lhs_t = toks_c[idx_t - 1]
+                    rhs_t = toks_c[idx_t + 1]
+                    if lhs_t.kind == "IDENT" and _PVAL_IDENT_RE.search(lhs_t.text) and rhs_t.kind == "NUMBER":
+                        nv = _try_number(rhs_t.text)
+                        if nv is not None and 0.05 < nv <= 0.25 and tok.line not in relaxed_lines:
+                            relaxed_lines.add(tok.line)
+                            findings.append(
+                                {
+                                    "file": str(path),
+                                    "line": tok.line,
+                                    "rule": "RELAXED_PVAL_SIGNIFICANCE_COLORING",
+                                    "severity": "CRITICAL",
+                                    "detail": f"Relaxed significance threshold '{lhs_t.text} {tok.text} {nv}' (0.05 < cutoff <= 0.25) used for coloring/labeling without # EXPLORATORY_TREND_THRESHOLD_DECLARED:",
+                                }
+                            )
+
+    # P9 Rule C: SILENT_BOXPLOT_FLIER_CLIPPING in R
+    has_flier_ok = (
+        "# OUTLIERS_OVERLAY_INTENTIONAL:" in comment_text
+        or "# FLIERS_OVERLAID_BY_SCATTER:" in comment_text
+    )
+    if not has_flier_ok:
+        has_overlay = any(c.name in _R_SCATTER_OVERLAY_FUNCS for c in calls)
+        if not has_overlay:
+            for c in calls:
+                clipped_box = False
+                if c.name == "geom_boxplot":
+                    os_toks = c.kwargs.get("outlier.shape") or []
+                    oa_toks = c.kwargs.get("outlier.alpha") or []
+                    osz_toks = c.kwargs.get("outlier.size") or []
+                    if any(t.text in {"NA", "NA_real_", "NA_integer_", "NULL"} for t in os_toks):
+                        clipped_box = True
+                    elif len(oa_toks) == 1 and _try_number(oa_toks[0].text) == 0.0:
+                        clipped_box = True
+                    elif len(osz_toks) == 1 and _try_number(osz_toks[0].text) == 0.0:
+                        clipped_box = True
+                elif c.name == "boxplot":
+                    ol_toks = c.kwargs.get("outline") or []
+                    if any(t.text in {"FALSE", "F"} for t in ol_toks):
+                        clipped_box = True
+                if clipped_box:
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": c.line,
+                            "rule": "SILENT_BOXPLOT_FLIER_CLIPPING",
+                            "severity": "CRITICAL",
+                            "detail": f"'{c.name}()' suppresses outlier fliers without overlaid scatter/jitter points",
+                        }
+                    )
+
+    # P9 Rule D: MIXED_INCOMPATIBLE_STAT_AXIS in R
+    has_dual_axis_ok = (
+        "# DUAL_AXIS_VERIFIED:" in comment_text
+        or "# SEPARATE_FACETS_VERIFIED:" in comment_text
+    )
+    is_r_plot_script = any(c.name in _R_PLOT_FUNCS or c.name in {"xlab", "ylab", "labs"} for c in calls)
+    has_r_facet_or_sec = any(c.name in {"facet_wrap", "facet_grid", "sec_axis"} for c in calls)
+    if is_r_plot_script and not has_r_facet_or_sec and not has_dual_axis_ok:
+        # Check axis/title label calls and plotted text strings
+        plot_str_lines: List[Tuple[int, str]] = []
+        for c in calls:
+            if c.name in {"xlab", "ylab", "labs", "ggtitle", "barplot", "ggplot", "aes", "geom_col", "geom_bar", "geom_point"}:
+                plot_str_lines.append((c.line, _tokens_text(c.raw_tokens)))
+        # Also inspect statement-level strings/identifiers in the plotting context
+        all_plot_txt = "\n".join(s for _, s in plot_str_lines)
+        has_nes = bool(re.search(r"\bNES\b", all_plot_txt))
+        has_tstat = bool(re.search(r"(?<![A-Za-z0-9_])(?:t[-_ .]?stat(?:istic)?|t_val(?:ue)?|t[- ]value)(?![A-Za-z0-9_])", all_plot_txt, re.IGNORECASE))
+        has_lfc = bool(re.search(r"\blog2?FC\b", all_plot_txt, re.IGNORECASE))
+        has_hr = bool(re.search(r"\b(?:Hazard\s*Ratio|HR)\b", all_plot_txt))
+        if (has_nes and (has_tstat or has_lfc or has_hr)) or (has_hr and has_lfc):
+            first_ln = plot_str_lines[0][0] if plot_str_lines else 1
+            findings.append(
+                {
+                    "file": str(path),
+                    "line": first_ln,
+                    "rule": "MIXED_INCOMPATIBLE_STAT_AXIS",
+                    "severity": "CRITICAL",
+                    "detail": "Single non-faceted R plot mixes incompatible statistical metrics (e.g., NES with t-stat/log2FC/HR) on the same axis",
+                }
+            )
+
+    # P9 Rule E: CROSS_FUNCTION_PRE_SPLIT_LEAKAGE in R
+    if not has_leak_ok:
+        # Summarize helper functions: helper <- function(...) { ... }
+        leaky_r_helpers: Dict[str, int] = {}
+        r_prep_set = _LEAKY_R_PREP_FUNCS | {"RunPCA"}
+        for a in assigns:
+            if a.rhs_tokens and a.rhs_tokens[0].kind == "KEYWORD" and a.rhs_tokens[0].text == "function":
+                fn_start = a.line
+                fn_end = a.rhs_tokens[-1].line
+                has_prep_in_fn = any(c.name in r_prep_set and fn_start <= c.line <= fn_end for c in calls)
+                has_split_in_fn = any(
+                    c.name in (_SPLIT_R_FUNCS | _CV_R_FUNCS | _PIPELINE_R_FUNCS) and fn_start <= c.line <= fn_end
+                    for c in calls
+                )
+                has_cv_loop_in_fn = any(
+                    lp.start_line >= fn_start and lp.end_line <= fn_end
+                    and any(k in _tokens_text(lp.header_tokens).lower() for k in ("fold", "split", "cv", "lopo", "loso"))
+                    for lp in loops
+                )
+                if has_prep_in_fn and not has_split_in_fn and not has_cv_loop_in_fn:
+                    leaky_r_helpers[a.target] = fn_start
+
+        if leaky_r_helpers:
+            split_lines_p9: List[int] = [c.line for c in calls if c.name in (_SPLIT_R_FUNCS | _CV_R_FUNCS)]
+            for a in assigns:
+                if any(t.kind == "FUNC_CALL" and t.text == "sample" for t in a.rhs_tokens):
+                    if any(k in a.target.lower() for k in ("train", "idx", "split", "fold", "ind", "part", "keep", "sel")):
+                        split_lines_p9.append(a.line)
+            cv_spans_p9 = [
+                lp for lp in loops
+                if lp.kind == "for" and any(k in _tokens_text(lp.header_tokens).lower() for k in ("fold", "split", "cv", "folds", "lopo", "loso"))
+            ]
+            # Track variables produced by calling a leaky helper before any split
+            helper_out_vars: Dict[str, Tuple[int, str]] = {}
+            for a in sorted(assigns, key=lambda x: x.line):
+                if any(lp.start_line <= a.line <= lp.end_line for lp in cv_spans_p9):
+                    continue
+                for c in calls:
+                    if c.line == a.line and c.name in leaky_r_helpers:
+                        arg_txt = _tokens_text(c.args[0]).lower() if c.args else ""
+                        if any(k in arg_txt for k in ("train", "_tr", "trn", "fold")):
+                            continue
+                        if not any(sl <= a.line for sl in split_lines_p9):
+                            helper_out_vars[a.target] = (a.line, c.name)
+
+            # Check split / CV / model-eval calls consuming helper outputs or calling helper directly
+            eval_or_split = _SPLIT_R_FUNCS | _CV_R_FUNCS | {"train"}
+            for c in calls:
+                if c.name in eval_or_split:
+                    if any(lp.start_line <= c.line <= lp.end_line for lp in cv_spans_p9):
+                        continue
+                    c_idents = {t.text for t in c.raw_tokens if t.kind in {"IDENT", "FUNC_CALL"}}
+                    for h_var, (h_line, h_fn) in helper_out_vars.items():
+                        if h_var in c_idents and h_line <= c.line:
+                            findings.append(
+                                {
+                                    "file": str(path),
+                                    "line": c.line,
+                                    "rule": "CROSS_FUNCTION_PRE_SPLIT_LEAKAGE",
+                                    "severity": "CRITICAL",
+                                    "detail": f"Variable '{h_var}' from unsplit preprocessing helper '{h_fn}()' (line {h_line}) passed into '{c.name}()' without internal CV split",
+                                }
+                            )
+                            break
+                    else:
+                        for fn_nm in leaky_r_helpers:
+                            if fn_nm in c_idents:
+                                findings.append(
+                                    {
+                                        "file": str(path),
+                                        "line": c.line,
+                                        "rule": "CROSS_FUNCTION_PRE_SPLIT_LEAKAGE",
+                                        "severity": "CRITICAL",
+                                        "detail": f"Unsplit preprocessing helper '{fn_nm}()' passed directly into '{c.name}()'",
+                                    }
+                                )
+                                break
+            # Also flag helper_out_vars consumed inside a CV loop (LOPO/KFold)
+            for lp in cv_spans_p9:
+                for h_var, (h_line, h_fn) in helper_out_vars.items():
+                    if h_line < lp.start_line:
+                        # Check if h_var is referenced inside lp line range
+                        if any(
+                            t.kind == "IDENT" and t.text == h_var and lp.start_line <= t.line <= lp.end_line
+                            for t in tokens
+                        ):
+                            findings.append(
+                                {
+                                    "file": str(path),
+                                    "line": lp.start_line,
+                                    "rule": "CROSS_FUNCTION_PRE_SPLIT_LEAKAGE",
+                                    "severity": "CRITICAL",
+                                    "detail": f"Variable '{h_var}' from unsplit preprocessing helper '{h_fn}()' (line {h_line}) enters CV loop at line {lp.start_line}",
+                                }
+                            )
+
+    # P9 Rule F: IMMORTAL_TIME_SURVIVAL_BIAS in R
+    has_landmark_ok = "# LANDMARK_SURVIVAL_VERIFIED:" in comment_text
+    if not has_landmark_ok:
+        landmark_vars: Set[str] = set()
+        for a in assigns:
+            rhs_l = _tokens_text(a.rhs_tokens).lower()
+            if ("-" in rhs_l and any(k in rhs_l for k in ("landmark", "lm", "tx_time", "onset", "post"))) or any(
+                k in a.target.lower() for k in ("landmark", "from_post", "post_landmark", "residual_time")
+            ):
+                landmark_vars.add(a.target)
+        has_landmark_filter = any(
+            c.name in {"filter", "subset"} and any(k in _tokens_text(c.raw_tokens).lower() for k in ("landmark", "lm_time"))
+            for c in calls
+        )
+        for c in calls:
+            if c.name not in {"coxph", "survfit"}:
+                continue
+            surv_calls = [sc for sc in calls if sc.name == "Surv" and c.line <= sc.line <= c.end_line]
+            if not surv_calls:
+                continue
+            sc = surv_calls[0]
+            # 3-arg counting-process Surv(tstart, tstop, event) is safe
+            if len(sc.args) >= 3 or "time2" in sc.kwargs:
+                continue
+            time_arg_txt = _tokens_text(sc.args[0]) if sc.args else ""
+            time_idents = {t.text for t in (sc.args[0] if sc.args else []) if t.kind == "IDENT"}
+            if (
+                re.search(r"landmark|from_post|post_landmark|after_|residual_time|-", time_arg_txt, re.IGNORECASE)
+                or bool(time_idents & landmark_vars)
+                or (has_landmark_filter and any(k in time_arg_txt.lower() for k in ("lm", "post")))
+            ):
+                continue
+            # Inspect formula RHS (after ~) for post-baseline / immortal-time predictors
+            tilde_idx = next((idx for idx, t in enumerate(c.raw_tokens) if t.text == "~"), -1)
+            rhs_toks = c.raw_tokens[tilde_idx + 1 :] if tilde_idx >= 0 else c.raw_tokens
+            bad_preds = [
+                t.text for t in rhs_toks
+                if t.kind == "IDENT" and _POST_BASELINE_PRED_RE.match(t.text)
+            ]
+            if bad_preds:
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": c.line,
+                        "rule": "IMMORTAL_TIME_SURVIVAL_BIAS",
+                        "severity": "CRITICAL",
+                        "detail": (
+                            f"'{c.name}()' models post-baseline predictor(s) {sorted(set(bad_preds))} against single Day-0 "
+                            "duration Surv(time, status) without (tstart, tstop), landmark subtraction, or # LANDMARK_SURVIVAL_VERIFIED:"
+                        ),
+                    }
+                )
+
     return findings, engine_used

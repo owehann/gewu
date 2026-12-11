@@ -26,8 +26,29 @@ import csv
 import json
 import math
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+
+
+def _set_safe_csv_field_limit() -> None:
+    """Safely raise csv.field_size_limit so wide bioinformatics TSVs (>128 KB) never crash."""
+    max_int = sys.maxsize
+    while True:
+        try:
+            csv.field_size_limit(max_int)
+            break
+        except OverflowError:
+            max_int //= 10
+
+
+_set_safe_csv_field_limit()
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import r_forensics  # noqa: E402
 
 _BENIGN_EXCLUSION_TOKENS = {
     "", "na", "nan", "null", "none", "fail", "failed", "unknown",
@@ -207,10 +228,23 @@ _UNIT_LIST_VAR_RE = re.compile(r"^(?:sample_ids|mouse_ids|patient_ids|subject_id
 _CELL_VAR_RE = re.compile(r"(?:cell|spot|bin|barcode|single_cell|adata)", re.IGNORECASE)
 _PY_STAT_FUNCS = {"ttest_ind", "mannwhitneyu", "ranksums", "wilcoxon", "kruskal", "f_oneway", "ols", "OLS", "Logit", "logit"}
 _PY_PREPROC_TYPES = {
-    "StandardScaler", "MinMaxScaler", "RobustScaler", "PCA", "SelectKBest",
-    "VarianceThreshold", "QuantileTransformer", "MaxAbsScaler", "SMOTE",
+    "StandardScaler", "MinMaxScaler", "RobustScaler", "PCA", "TruncatedSVD",
+    "SelectKBest", "SelectPercentile", "RFE", "RFECV", "VarianceThreshold",
+    "QuantileTransformer", "PowerTransformer", "MaxAbsScaler", "SMOTE", "ADASYN",
+    "SimpleImputer", "KNNImputer", "TfidfVectorizer", "CountVectorizer",
 }
-_PY_SPLIT_FUNCS = {"train_test_split", "KFold", "StratifiedKFold", "GroupKFold", "cross_val_score", "cross_validate"}
+_PY_SPLIT_FUNCS = {
+    "train_test_split", "KFold", "StratifiedKFold", "GroupKFold",
+    "RepeatedStratifiedKFold", "StratifiedGroupKFold", "LeaveOneOut",
+    "LeaveOneGroupOut", "cross_val_score", "cross_validate",
+    "GridSearchCV", "RandomizedSearchCV",
+}
+_POST_BASELINE_PRED_RE = re.compile(
+    r"\b(?:(?:on_?tx|on_?treat(?:ment)?|post_?baseline|post_?tx|post_?treat(?:ment)?|landmark|"
+    r"month_?\d+|m\d+_|week_?\d+|wk_?\d+|day_?(?!0\b)\d+|pb(?!0\b)\d+|follow_?up|delta_|change_)[A-Za-z0-9_]*|"
+    r"[A-Za-z0-9_]+_(?:on_?tx|post|pb(?!0\b)\d+|delta|change|month\d+|wk\d+|landmark))\b",
+    re.IGNORECASE,
+)
 _PY_BATCH_FUNCS = {"harmony_integrate", "run_harmony", "combat", "bbknn", "setup_anndata"}
 
 _R_CELL_CONSTRUCT_RE = re.compile(
@@ -308,6 +342,40 @@ def _is_pipeline_wrapped(call_node: ast.Call, parents: Dict[int, ast.AST]) -> bo
     return False
 
 
+def _collect_leaky_py_helpers(tree: ast.AST, parents: Dict[int, ast.AST]) -> Dict[str, int]:
+    """Summarize helper functions that fit preprocessors without an internal CV split."""
+    helpers: Dict[str, int] = {}
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        local_prep: Set[str] = set()
+        has_prep_fit = False
+        has_internal_split = False
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                if _call_name(node.value) in _PY_PREPROC_TYPES:
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            local_prep.add(tgt.id)
+            if isinstance(node, ast.Call):
+                cn = _call_name(node)
+                if cn in _PY_SPLIT_FUNCS or (
+                    cn == "split"
+                    and isinstance(node.func, ast.Attribute)
+                    and any(k in _full_attr_str(node.func.value).lower() for k in ("kf", "skf", "gkf", "cv", "fold", "lopo", "loso", "leaveone"))
+                ):
+                    has_internal_split = True
+                if cn in {"fit", "fit_transform"} and isinstance(node.func, ast.Attribute):
+                    if not _is_pipeline_wrapped(node, parents):
+                        recv_n = _full_attr_str(node.func.value)
+                        recv_c = _call_name(node.func.value) if isinstance(node.func.value, ast.Call) else ""
+                        if recv_n in local_prep or recv_c in _PY_PREPROC_TYPES:
+                            has_prep_fit = True
+        if has_prep_fit and not has_internal_split:
+            helpers[fn.name] = getattr(fn, "lineno", 1)
+    return helpers
+
+
 def _audit_python_ast_lineage(
     sp: Path,
     text: str,
@@ -324,6 +392,27 @@ def _audit_python_ast_lineage(
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
             parents[id(child)] = parent
+
+    leaky_py_helpers = _collect_leaky_py_helpers(tree, parents)
+    has_landmark_verified = "# LANDMARK_SURVIVAL_VERIFIED:" in text
+    has_leakage_checked = "# LEAKAGE_CHECKED:" in text
+
+    # Track landmark duration variables or landmark time filtering in Python
+    landmark_dur_cols: Set[str] = set()
+    has_landmark_filter_py = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) or isinstance(node, ast.Assign):
+            s_txt = ast.unparse(node) if hasattr(ast, "unparse") else ""
+            if isinstance(node, ast.Assign) and "-" in s_txt and any(k in s_txt.lower() for k in ("landmark", "lm_", "tx_time", "onset", "post")):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        landmark_dur_cols.add(tgt.id)
+                    elif isinstance(tgt, ast.Subscript) and isinstance(tgt.slice, ast.Constant) and isinstance(tgt.slice.value, str):
+                        landmark_dur_cols.add(tgt.slice.value)
+        if isinstance(node, ast.Compare):
+            c_txt = ast.unparse(node) if hasattr(ast, "unparse") else ""
+            if any(k in c_txt.lower() for k in ("landmark", "lm_time")) and any(isinstance(op, (ast.Gt, ast.GtE)) for op in node.ops):
+                has_landmark_filter_py = True
 
     # 1. Extract literal unit counts (N)
     for node in ast.walk(tree):
@@ -359,8 +448,18 @@ def _audit_python_ast_lineage(
         agg_vars: Set[str] = set()
         preproc_vars: Set[str] = set()
         fit_on_var_lines: Dict[str, int] = {}
+        helper_var_lines: Dict[str, Tuple[int, str]] = {}
         derived_from: Dict[str, str] = {}
+        df_subset_cols: Dict[str, List[str]] = {}
+        groupby_vars: Dict[str, str] = {}
+        cv_loop_ranges: List[Tuple[int, int]] = []
         split_seen = False
+
+        for n_sub in ast.walk(scope):
+            if isinstance(n_sub, ast.For):
+                it_dump = ast.dump(n_sub.iter).lower()
+                if "attr='split'" in it_dump or any(cv.lower() in it_dump for cv in ("kfold", "stratifiedkfold", "groupkfold", "leaveone", "lopo", "loso")):
+                    cv_loop_ranges.append((n_sub.lineno, getattr(n_sub, "end_lineno", n_sub.lineno)))
 
         # Seed function parameters whose names denote cell/spot/bin inputs
         if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -403,7 +502,7 @@ def _audit_python_ast_lineage(
                             elif is_cell or _CELL_VAR_RE.search(tname):
                                 if tname not in agg_vars:
                                     cell_vars.add(tname)
-                            # Propagate derived dataflow from scaler.fit_transform(X)
+                            # Propagate derived dataflow from scaler.fit_transform(X) or leaky helper(X)
                             if isinstance(st.value, ast.Call):
                                 cname = _call_name(st.value)
                                 if cname in {"fit_transform", "transform"} and isinstance(st.value.func, ast.Attribute):
@@ -413,6 +512,44 @@ def _audit_python_ast_lineage(
                                         if st.value.args and isinstance(st.value.args[0], ast.Name):
                                             src_nm = st.value.args[0].id
                                             derived_from[tname] = src_nm
+                                elif cname in leaky_py_helpers and not has_leakage_checked:
+                                    in_cv = any(s_l <= st.lineno <= e_l for s_l, e_l in cv_loop_ranges)
+                                    arg0_txt = ast.unparse(st.value.args[0]).lower() if st.value.args and hasattr(ast, "unparse") else ""
+                                    is_train_subset = split_seen and any(k in arg0_txt for k in ("train", "_tr", "trn", "fold"))
+                                    if not in_cv and not is_train_subset:
+                                        helper_var_lines[tname] = (st.lineno, cname)
+                                        if st.value.args and isinstance(st.value.args[0], ast.Name):
+                                            derived_from[tname] = st.value.args[0].id
+                                elif cname == "groupby":
+                                    g_cols = [
+                                        a.value for a in st.value.args
+                                        if isinstance(a, ast.Constant) and isinstance(a.value, str)
+                                    ]
+                                    if g_cols:
+                                        groupby_vars[tname] = g_cols[0]
+                            # Track df_sub = df[['time', 'status', 'on_tx_pred']]
+                            if isinstance(st.value, ast.Subscript) and isinstance(st.value.slice, (ast.List, ast.Tuple)):
+                                cols_sel = [
+                                    e.value for e in st.value.slice.elts
+                                    if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                                ]
+                                if cols_sel:
+                                    df_subset_cols[tname] = cols_sel
+
+                # Check CV loop consuming pre-fitted helper output
+                if isinstance(st, ast.For) and helper_var_lines and not has_leakage_checked:
+                    s_l, e_l = st.lineno, getattr(st, "end_lineno", st.lineno)
+                    if any(s_l == cs and e_l == ce for cs, ce in cv_loop_ranges):
+                        for h_var, (h_ln, h_fn) in helper_var_lines.items():
+                            if h_ln < s_l and h_var in _extract_names(st):
+                                if not _ctx_has(lines, s_l, "# PRE_SPLIT_LEAKAGE_EXEMPT:"):
+                                    _emit(
+                                        "CROSS_FUNCTION_PRE_SPLIT_LEAKAGE",
+                                        "CRITICAL",
+                                        s_l,
+                                        f"Output `{h_var}` from unsplit preprocessing helper `{h_fn}()` (line {h_ln}) enters CV/LOPO loop at line {s_l}.",
+                                    )
+                                    break
 
                 # Walk Call expressions in this statement (in AST order)
                 for node in ast.walk(st):
@@ -421,12 +558,64 @@ def _audit_python_ast_lineage(
                     cname = _call_name(node)
                     lineno = getattr(node, "lineno", getattr(st, "lineno", 1))
 
-                    # CoxPHFitter.fit tracking
+                    # CoxPHFitter.fit & KaplanMeierFitter.fit tracking + IMMORTAL_TIME_SURVIVAL_BIAS
                     if cname == "fit" and isinstance(node.func, ast.Attribute):
                         recv = _full_attr_str(node.func.value)
-                        if "Cox" in recv or "cph" in recv.lower() or "CoxPHFitter" in text:
+                        is_cox = ("Cox" in recv or "cph" in recv.lower() or "CoxPHFitter" in text) and ("CoxTimeVarying" not in recv and "CoxTimeVarying" not in text)
+                        is_km = ("KaplanMeier" in recv or "kmf" in recv.lower() or "KaplanMeierFitter" in text)
+                        if is_cox:
                             has_coxph_fit = True
                             cox_line = lineno
+                        if (is_cox or is_km) and not has_landmark_verified and not _ctx_has(lines, lineno, "# LANDMARK_SURVIVAL_VERIFIED:"):
+                            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                            has_counting_or_entry = any(k in kw_map for k in ("start_col", "stop_col", "entry", "entry_col"))
+                            dur_node = kw_map.get("duration_col") or kw_map.get("durations") or (node.args[1] if is_cox and len(node.args) >= 2 else (node.args[0] if is_km and node.args else None))
+                            dur_str = ast.unparse(dur_node) if dur_node is not None and hasattr(ast, "unparse") else ""
+                            is_lm_dur = bool(
+                                re.search(r"landmark|from_post|post_landmark|residual_time|-", dur_str, re.IGNORECASE)
+                                or any(lc in dur_str for lc in landmark_dur_cols)
+                                or (has_landmark_filter_py and any(k in dur_str.lower() for k in ("lm", "post")))
+                            )
+                            if not has_counting_or_entry and not is_lm_dur:
+                                pred_hits: Set[str] = set()
+                                # Check formula= kwarg, df[[...]], label=, or enclosing groupby
+                                if "formula" in kw_map and isinstance(kw_map["formula"], ast.Constant) and isinstance(kw_map["formula"].value, str):
+                                    for m_pb in _POST_BASELINE_PRED_RE.finditer(kw_map["formula"].value):
+                                        pred_hits.add(m_pb.group(0))
+                                if is_cox and node.args:
+                                    df_arg = node.args[0]
+                                    if isinstance(df_arg, ast.Name) and df_arg.id in df_subset_cols:
+                                        for cn_sel in df_subset_cols[df_arg.id]:
+                                            if _POST_BASELINE_PRED_RE.search(cn_sel):
+                                                pred_hits.add(cn_sel)
+                                    elif isinstance(df_arg, ast.Subscript) and isinstance(df_arg.slice, (ast.List, ast.Tuple)):
+                                        for el in df_arg.slice.elts:
+                                            if isinstance(el, ast.Constant) and isinstance(el.value, str) and _POST_BASELINE_PRED_RE.search(el.value):
+                                                pred_hits.add(el.value)
+                                if is_km:
+                                    for k_arg in ("label",):
+                                        if k_arg in kw_map and hasattr(ast, "unparse"):
+                                            for m_pb in _POST_BASELINE_PRED_RE.finditer(ast.unparse(kw_map[k_arg])):
+                                                pred_hits.add(m_pb.group(0))
+                                    if dur_node is not None and hasattr(ast, "unparse"):
+                                        for m_pb in _POST_BASELINE_PRED_RE.finditer(ast.unparse(dur_node)):
+                                            if m_pb.group(0) not in dur_str.split("[")[0]:
+                                                pred_hits.add(m_pb.group(0))
+                                    # Enclosing groupby or df.loc[...] filter context
+                                    for gvar, gcol in groupby_vars.items():
+                                        if _POST_BASELINE_PRED_RE.search(gcol):
+                                            pred_hits.add(gcol)
+                                    # Also scan nearby lines for df[df['on_tx']...] / groupby('on_tx')
+                                    ctx_slice = "\n".join(lines[max(0, lineno - 6) : lineno])
+                                    for m_pb in _POST_BASELINE_PRED_RE.finditer(ctx_slice):
+                                        pred_hits.add(m_pb.group(0))
+                                if pred_hits:
+                                    _emit(
+                                        "IMMORTAL_TIME_SURVIVAL_BIAS",
+                                        "CRITICAL",
+                                        lineno,
+                                        f"Survival model `fit()` uses post-baseline predictor(s) {sorted(pred_hits)} against single baseline duration without landmark/counting-process adjustment or `# LANDMARK_SURVIVAL_VERIFIED:`.",
+                                    )
 
                     # Check pre-split preprocessing fit/fit_transform
                     if cname in {"fit", "fit_transform"} and isinstance(node.func, ast.Attribute):
@@ -438,16 +627,43 @@ def _audit_python_ast_lineage(
                                     if isinstance(arg, ast.Name):
                                         fit_on_var_lines.setdefault(arg.id, lineno)
 
-                    # Check split call consuming pre-fitted variable (or its transformed alias)
+                    # Check split call consuming pre-fitted variable (or its transformed alias / leaky helper)
                     if cname in _PY_SPLIT_FUNCS or (
                         cname == "split"
                         and isinstance(node.func, ast.Attribute)
-                        and any(k in _full_attr_str(node.func.value) for k in ("kf", "skf", "gkf", "cv", "KFold", "Fold"))
+                        and any(k in _full_attr_str(node.func.value).lower() for k in ("kf", "skf", "gkf", "cv", "kfold", "fold", "lopo", "loso", "leaveone"))
                     ):
                         split_seen = True
-                        if not _ctx_has(lines, lineno, "# PRE_SPLIT_LEAKAGE_EXEMPT:"):
-                            for arg in list(node.args) + [kw.value for kw in node.keywords]:
+                        if not _ctx_has(lines, lineno, "# PRE_SPLIT_LEAKAGE_EXEMPT:") and not has_leakage_checked:
+                            all_split_args = list(node.args) + [kw.value for kw in node.keywords]
+                            for arg in all_split_args:
+                                # Direct helper call inside split/CV: cross_val_score(clf, helper(X), y)
+                                hit_cross_fn = False
+                                for sub_call in ast.walk(arg):
+                                    if isinstance(sub_call, ast.Call):
+                                        sc_name = _call_name(sub_call)
+                                        if sc_name in leaky_py_helpers:
+                                            _emit(
+                                                "CROSS_FUNCTION_PRE_SPLIT_LEAKAGE",
+                                                "CRITICAL",
+                                                lineno,
+                                                f"Unsplit preprocessing helper `{sc_name}()` passed directly into `{cname}` at line {lineno}; move preprocessing inside CV Pipeline.",
+                                            )
+                                            hit_cross_fn = True
+                                            break
+                                if hit_cross_fn:
+                                    break
                                 for nm in _extract_names(arg):
+                                    if nm in helper_var_lines:
+                                        h_ln, h_fn = helper_var_lines[nm]
+                                        _emit(
+                                            "CROSS_FUNCTION_PRE_SPLIT_LEAKAGE",
+                                            "CRITICAL",
+                                            lineno,
+                                            f"Output `{nm}` from unsplit preprocessing helper `{h_fn}()` (line {h_ln}) passed into `{cname}` at line {lineno}; fit transforms strictly inside CV folds.",
+                                        )
+                                        hit_cross_fn = True
+                                        break
                                     origin = derived_from.get(nm, nm)
                                     if nm in fit_on_var_lines or origin in fit_on_var_lines:
                                         fit_ln = fit_on_var_lines.get(nm) or fit_on_var_lines.get(origin)
@@ -458,6 +674,8 @@ def _audit_python_ast_lineage(
                                             f"Preprocessing `.fit`/`.fit_transform` ran on `{origin}` at line {fit_ln} before split `{cname}` at line {lineno}; fit transforms strictly inside CV folds or Pipeline.",
                                         )
                                         break
+                                if hit_cross_fn:
+                                    break
 
                     # Check Python batch collinearity
                     if cname in _PY_BATCH_FUNCS and not _ctx_has(lines, lineno, "# NON_COLLINEAR_DESIGN_VERIFIED:"):
@@ -556,6 +774,18 @@ def _audit_python_ast_lineage(
         )
 
     return findings
+
+
+def scan_python_cross_fn_and_immortal_time(path: Path, text: str) -> List[Dict[str, Any]]:
+    """Expose CROSS_FUNCTION_PRE_SPLIT_LEAKAGE & IMMORTAL_TIME_SURVIVAL_BIAS for audit-code."""
+    dummy_counts: Dict[str, Set[int]] = {}
+    lines = text.splitlines()
+    raw = _audit_python_ast_lineage(path, text, lines, dummy_counts)
+    out: List[Dict[str, Any]] = []
+    for f in raw:
+        if f.get("rule") in {"CROSS_FUNCTION_PRE_SPLIT_LEAKAGE", "IMMORTAL_TIME_SURVIVAL_BIAS"}:
+            out.append({**f, "file": str(path)})
+    return out
 
 
 def _audit_r_dataflow_lineage(
@@ -665,6 +895,11 @@ def _audit_r_dataflow_lineage(
                 "detail": "R `coxph` called without `cox.zph` proportional hazards test or `# PH_ASSUMPTION_VERIFIED:`.",
             }
         )
+
+    r_findings, _ = r_forensics.scan_r_file(sp, text, strict=True)
+    for rf in r_findings:
+        if rf.get("rule") in {"CROSS_FUNCTION_PRE_SPLIT_LEAKAGE", "IMMORTAL_TIME_SURVIVAL_BIAS"}:
+            findings.append({**rf, "file": sp.name})
 
     return findings
 

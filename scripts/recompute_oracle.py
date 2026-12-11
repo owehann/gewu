@@ -21,7 +21,21 @@ import shutil
 import statistics
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+
+def _set_safe_csv_field_limit() -> None:
+    """Safely raise csv.field_size_limit so wide bioinformatics TSVs (>128 KB) never crash."""
+    max_int = sys.maxsize
+    while True:
+        try:
+            csv.field_size_limit(max_int)
+            break
+        except OverflowError:
+            max_int //= 10
+
+
+_set_safe_csv_field_limit()
 
 
 _MISSING_TOKENS = {"", "na", "nan", "null", "none", "inf", "-inf", "infinity", "-infinity"}
@@ -1123,5 +1137,661 @@ def cmd_verify_recompute(args: argparse.Namespace) -> int:
         shuffle_max_auroc=float(getattr(args, "shuffle_max_auroc", 0.58)),
         shuffle_max_abs_r=float(getattr(args, "shuffle_max_abs_r", 0.15)),
     )
+    unit_table_raw = getattr(args, "unit_table", None)
+    conf_cols = [c.strip() for c in str(getattr(args, "confounder_cols", None) or "").split(",") if c.strip()]
+    out_col = getattr(args, "outcome_col", None)
+    if unit_table_raw:
+        if not conf_cols:
+            conf_cols = covs
+        stress_res = run_auto_confounder_stress_gate(
+            unit_table=Path(unit_table_raw).resolve(),
+            confounder_cols=conf_cols,
+            outcome_col=out_col,
+            group_col=args.group_col,
+            control_level=args.control_level,
+            treated_level=args.treated_level,
+        )
+        report["confounder_stress"] = stress_res
+        if stress_res.get("findings"):
+            report.setdefault("findings", []).extend(stress_res["findings"])
     _write_json_out(report, args.output)
     return 0 if report["status"] == "RECOMPUTE-VERIFIED" else 1
+
+
+# ---------------------------------------------------------------------------
+# Phase P9: Pure-Stdlib Exact Stats, Canvas-Vector Oracle & Auto-Confounder Gate
+# ---------------------------------------------------------------------------
+def _betacf(a: float, b: float, x: float) -> float:
+    """Evaluates continued fraction for incomplete beta function via modified Lentz's method."""
+    max_iter = 200
+    eps = 3.0e-12
+    fpmin = 1.0e-30
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b) in pure Python stdlib."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return max(0.0, min(1.0, bt * _betacf(a, b, x) / a))
+    return max(0.0, min(1.0, 1.0 - bt * _betacf(b, a, 1.0 - x) / b))
+
+
+def _student_t_two_sided_p(t_stat: float, df: float) -> float:
+    """Two-sided p-value for Student's t distribution."""
+    if df <= 0.0 or math.isnan(t_stat) or math.isinf(t_stat):
+        return 1.0 if math.isnan(t_stat) else 0.0
+    x = df / (df + t_stat * t_stat)
+    return max(0.0, min(1.0, _betainc(0.5 * df, 0.5, x)))
+
+
+def _average_ranks(vals: Sequence[float]) -> List[float]:
+    n = len(vals)
+    indexed = sorted(enumerate(vals), key=lambda kv: kv[1])
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and indexed[j][1] == indexed[i][1]:
+            j += 1
+        avg_rank = 0.5 * ((i + 1) + j)
+        for k in range(i, j):
+            ranks[indexed[k][0]] = avg_rank
+        i = j
+    return ranks
+
+
+def _pearson_r_p(xs: Sequence[float], ys: Sequence[float]) -> Tuple[float, float]:
+    n = len(xs)
+    if n < 3 or len(ys) != n:
+        return 0.0, 1.0
+    mx = math.fsum(xs) / n
+    my = math.fsum(ys) / n
+    dx = [x - mx for x in xs]
+    dy = [y - my for y in ys]
+    ssx = math.fsum(v * v for v in dx)
+    ssy = math.fsum(v * v for v in dy)
+    if ssx <= 1e-18 or ssy <= 1e-18:
+        return 0.0, 1.0
+    cov = math.fsum(a * b for a, b in zip(dx, dy))
+    r = max(-1.0, min(1.0, cov / math.sqrt(ssx * ssy)))
+    if abs(r) >= 1.0 - 1e-12:
+        return r, 0.0
+    t_stat = r * math.sqrt((n - 2) / max(1e-18, 1.0 - r * r))
+    return r, _student_t_two_sided_p(t_stat, float(n - 2))
+
+
+def _spearman_rho_p(xs: Sequence[float], ys: Sequence[float]) -> Tuple[float, float]:
+    if len(xs) < 3 or len(xs) != len(ys):
+        return 0.0, 1.0
+    return _pearson_r_p(_average_ranks(xs), _average_ranks(ys))
+
+
+def _two_group_auroc_mwu_p(g0: Sequence[float], g1: Sequence[float]) -> Tuple[float, float]:
+    """Compute AUROC (P(g1 > g0) + 0.5 P(g1 == g0)) and two-sided Mann-Whitney U p-value."""
+    n0 = len(g0)
+    n1 = len(g1)
+    if n0 == 0 or n1 == 0:
+        return 0.5, 1.0
+    u1 = 0.0
+    for y1 in g1:
+        for y0 in g0:
+            if y1 > y0:
+                u1 += 1.0
+            elif y1 == y0:
+                u1 += 0.5
+    auroc = u1 / float(n0 * n1)
+    total_n = n0 + n1
+    combined = list(g0) + list(g1)
+    counts = Counter(combined)
+    has_ties = any(c > 1 for c in counts.values())
+
+    # Exact DP for small untied samples (total_n <= 20)
+    if not has_ties and total_n <= 20:
+        u_int = int(round(u1))
+        max_u = n0 * n1
+        u_min = min(u_int, max_u - u_int)
+        # dp[k][u] = number of subsets of size k from {1..total_n} with rank-sum shift u
+        dp: Dict[Tuple[int, int], int] = {(0, 0): 1}
+        for pos in range(1, total_n + 1):
+            new_dp = dict(dp)
+            for (k, u_acc), ways in dp.items():
+                if k + 1 <= n1:
+                    # Selecting pos as a g1 element contributes (pos - 1 - k) inversions against remaining g0
+                    nk = k + 1
+                    nu = u_acc + (pos - 1 - k)
+                    new_dp[(nk, nu)] = new_dp.get((nk, nu), 0) + ways
+            dp = new_dp
+        total_ways = math.comb(total_n, n1)
+        tail = sum(ways for (k, u_acc), ways in dp.items() if k == n1 and u_acc <= u_min)
+        p_exact = min(1.0, (2.0 * tail) / float(total_ways)) if u_min * 2 != max_u else 1.0
+        return auroc, p_exact
+
+    tie_term = sum(c * c * c - c for c in counts.values())
+    var_u = (n0 * n1 / 12.0) * ((total_n + 1.0) - (tie_term / float(total_n * max(1, total_n - 1))))
+    if var_u <= 1e-18:
+        return auroc, 1.0
+    mu_u = 0.5 * n0 * n1
+    z = (abs(u1 - mu_u) - 0.5) / math.sqrt(var_u)
+    z = max(0.0, z)
+    p_val = min(1.0, math.erfc(z / math.sqrt(2.0)))
+    return auroc, p_val
+
+
+def _trapezoidal_roc_auc(fpr: Sequence[float], tpr: Sequence[float]) -> float:
+    if len(fpr) < 2 or len(fpr) != len(tpr):
+        return 0.5
+    pts = sorted(zip(fpr, tpr), key=lambda pt: (pt[0], pt[1]))
+    area = 0.0
+    for i in range(len(pts) - 1):
+        area += 0.5 * (pts[i + 1][0] - pts[i][0]) * (pts[i + 1][1] + pts[i][1])
+    return max(0.0, min(1.0, area))
+
+
+def _extract_xy_points(series_obj: Dict[str, Any]) -> List[Tuple[float, float]]:
+    raw_pts = series_obj.get("points") or series_obj.get("xy") or series_obj.get("data") or []
+    out: List[Tuple[float, float]] = []
+    if isinstance(raw_pts, list):
+        for pt in raw_pts:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                xf, yf = _to_float(pt[0]), _to_float(pt[1])
+                if xf is not None and yf is not None:
+                    out.append((xf, yf))
+            elif isinstance(pt, dict):
+                xf = _to_float(pt.get("x"))
+                yf = _to_float(pt.get("y"))
+                if xf is not None and yf is not None:
+                    out.append((xf, yf))
+    elif isinstance(series_obj.get("x"), list) and isinstance(series_obj.get("y"), list):
+        for xv, yv in zip(series_obj["x"], series_obj["y"]):
+            xf, yf = _to_float(xv), _to_float(yv)
+            if xf is not None and yf is not None:
+                out.append((xf, yf))
+    return out
+
+
+def audit_canvas_manifest_vectors(canvas_obj: Dict[str, Any], source_label: str) -> List[Dict[str, Any]]:
+    """Verify rendered danqing.canvas_manifest geometries against stamped statistical text."""
+    findings: List[Dict[str, Any]] = []
+    if not isinstance(canvas_obj, dict):
+        return findings
+
+    top_clip_hits = canvas_obj.get("clipping_hits") or []
+    top_clip_cnt = int(canvas_obj.get("clipped_points_count") or 0)
+    if top_clip_hits or top_clip_cnt > 0:
+        findings.append(
+            {
+                "rule": "SILENT_OUTLIER_CLIPPING",
+                "severity": "CRITICAL",
+                "file": source_label,
+                "detail": f"Canvas manifest reports {max(top_clip_cnt, len(top_clip_hits))} clipped outlier point(s) off axis bounds",
+            }
+        )
+
+    axes_geoms = canvas_obj.get("axes_geometries") or []
+    if not isinstance(axes_geoms, list):
+        return findings
+
+    for ax_idx, ax_geom in enumerate(axes_geoms):
+        if not isinstance(ax_geom, dict):
+            continue
+        ax_id = str(ax_geom.get("ax_id") or ax_geom.get("label") or f"axes_{ax_idx}")
+        ax_clip_hits = ax_geom.get("clipping_hits") or []
+        ax_clip_cnt = int(ax_geom.get("clipped_points_count") or 0)
+        if ax_clip_hits or ax_clip_cnt > 0:
+            findings.append(
+                {
+                    "rule": "SILENT_OUTLIER_CLIPPING",
+                    "severity": "CRITICAL",
+                    "file": source_label,
+                    "detail": f"[{ax_id}] {max(ax_clip_cnt, len(ax_clip_hits))} data point(s) clipped outside axis limits",
+                }
+            )
+
+        raw_strs = ax_geom.get("ax_strings") or ax_geom.get("texts") or []
+        ax_text = "\n".join(str(s) for s in raw_strs if s is not None)
+        if not ax_text.strip():
+            continue
+
+        m_auc = re.search(r"\b(?:AUROC|ROC[- ]?AUC|AUC)\s*(?:=|:)\s*([0-9]+(?:\.[0-9]+)?)", ax_text, re.IGNORECASE)
+        m_rho = re.search(r"(?:\bSpearman\s*(?:rho|r|ρ)?|\b(?:rho|ρ))\s*(?:=|:)\s*([+-]?[0-9]+(?:\.[0-9]+)?)", ax_text, re.IGNORECASE)
+        m_r = re.search(r"(?:\bPearson\s*r|(?<![A-Za-z0-9_])r)\s*(?:=|:)\s*([+-]?[0-9]+(?:\.[0-9]+)?)", ax_text, re.IGNORECASE)
+        m_p = re.search(r"\b(?:MWU\s*p|p[- ]?val(?:ue)?|p)\s*(?:=|:)\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)", ax_text, re.IGNORECASE)
+
+        auc_stamped = _to_float(m_auc.group(1)) if m_auc else None
+        rho_stamped = _to_float(m_rho.group(1)) if m_rho else None
+        r_stamped = _to_float(m_r.group(1)) if (m_r and rho_stamped is None) else None
+        p_stamped = _to_float(m_p.group(1)) if m_p else None
+
+        scatter_series = [s for s in (ax_geom.get("scatter_series") or []) if isinstance(s, dict)]
+        line_series = [s for s in (ax_geom.get("line_series") or []) if isinstance(s, dict)]
+
+        scatter_pts_list = [_extract_xy_points(s) for s in scatter_series]
+        scatter_pts_list = [pts for pts in scatter_pts_list if pts]
+
+        # 1. Correlation check on multi-point scatter (>= 4 unique x & >= 4 unique y)
+        corr_pts: Optional[List[Tuple[float, float]]] = None
+        for pts in scatter_pts_list:
+            ux = len({round(p[0], 9) for p in pts})
+            uy = len({round(p[1], 9) for p in pts})
+            if ux >= 4 and uy >= 4:
+                corr_pts = pts
+                break
+        if corr_pts is None and len(scatter_pts_list) > 1:
+            combined_pts = [pt for pts in scatter_pts_list for pt in pts]
+            if len({round(p[0], 9) for p in combined_pts}) >= 4 and len({round(p[1], 9) for p in combined_pts}) >= 4:
+                corr_pts = combined_pts
+
+        if corr_pts is not None and (rho_stamped is not None or r_stamped is not None):
+            xs = [p[0] for p in corr_pts]
+            ys = [p[1] for p in corr_pts]
+            if rho_stamped is not None:
+                o_rho, o_p = _spearman_rho_p(xs, ys)
+                if abs(rho_stamped - o_rho) > 0.035:
+                    findings.append(
+                        {
+                            "rule": "PLOT_STAT_BAIT_AND_SWITCH",
+                            "severity": "CRITICAL",
+                            "file": source_label,
+                            "detail": f"[{ax_id}] Stamped Spearman rho={rho_stamped:.4f} diverges from plotted geometry rho={o_rho:.4f}",
+                        }
+                    )
+                if p_stamped is not None and ((p_stamped < 0.05) != (o_p < 0.05)) and abs(p_stamped - o_p) > 0.015:
+                    findings.append(
+                        {
+                            "rule": "PLOT_STAT_BAIT_AND_SWITCH",
+                            "severity": "CRITICAL",
+                            "file": source_label,
+                            "detail": f"[{ax_id}] Stamped p={p_stamped:.4g} flips significance vs plotted Spearman p={o_p:.4g}",
+                        }
+                    )
+            elif r_stamped is not None:
+                o_r, o_p = _pearson_r_p(xs, ys)
+                if abs(r_stamped - o_r) > 0.035:
+                    findings.append(
+                        {
+                            "rule": "PLOT_STAT_BAIT_AND_SWITCH",
+                            "severity": "CRITICAL",
+                            "file": source_label,
+                            "detail": f"[{ax_id}] Stamped Pearson r={r_stamped:.4f} diverges from plotted geometry r={o_r:.4f}",
+                        }
+                    )
+                if p_stamped is not None and ((p_stamped < 0.05) != (o_p < 0.05)) and abs(p_stamped - o_p) > 0.015:
+                    findings.append(
+                        {
+                            "rule": "PLOT_STAT_BAIT_AND_SWITCH",
+                            "severity": "CRITICAL",
+                            "file": source_label,
+                            "detail": f"[{ax_id}] Stamped p={p_stamped:.4g} flips significance vs plotted Pearson p={o_p:.4g}",
+                        }
+                    )
+
+        # 2. Two-group AUROC / MWU p check on 2-group scatter/strip series
+        g0_vals: Optional[List[float]] = None
+        g1_vals: Optional[List[float]] = None
+        if len(scatter_pts_list) == 2 and len(scatter_pts_list[0]) >= 2 and len(scatter_pts_list[1]) >= 2:
+            g0_vals = [p[1] for p in scatter_pts_list[0]]
+            g1_vals = [p[1] for p in scatter_pts_list[1]]
+        elif len(scatter_pts_list) == 1 and len(scatter_pts_list[0]) >= 4:
+            # Check if x coordinates cluster into 2 discrete group positions (e.g., jittered around 0 and 1)
+            pts0 = scatter_pts_list[0]
+            buckets: Dict[int, List[float]] = {}
+            for xv, yv in pts0:
+                buckets.setdefault(int(round(xv)), []).append(yv)
+            if len(buckets) == 2:
+                b_keys = sorted(buckets.keys())
+                if len(buckets[b_keys[0]]) >= 2 and len(buckets[b_keys[1]]) >= 2:
+                    g0_vals = buckets[b_keys[0]]
+                    g1_vals = buckets[b_keys[1]]
+
+        if g0_vals is not None and g1_vals is not None and (auc_stamped is not None or (p_stamped is not None and rho_stamped is None and r_stamped is None)):
+            o_auc, o_mwu_p = _two_group_auroc_mwu_p(g0_vals, g1_vals)
+            if auc_stamped is not None:
+                best_auc_diff = min(abs(auc_stamped - o_auc), abs(auc_stamped - (1.0 - o_auc)))
+                if best_auc_diff > 0.035:
+                    findings.append(
+                        {
+                            "rule": "PLOT_STAT_BAIT_AND_SWITCH",
+                            "severity": "CRITICAL",
+                            "file": source_label,
+                            "detail": f"[{ax_id}] Stamped AUROC={auc_stamped:.4f} diverges from plotted 2-group AUROC={max(o_auc, 1.0 - o_auc):.4f}",
+                        }
+                    )
+            if p_stamped is not None and rho_stamped is None and r_stamped is None:
+                if ((p_stamped < 0.05) != (o_mwu_p < 0.05)) and abs(p_stamped - o_mwu_p) > 0.015:
+                    findings.append(
+                        {
+                            "rule": "PLOT_STAT_BAIT_AND_SWITCH",
+                            "severity": "CRITICAL",
+                            "file": source_label,
+                            "detail": f"[{ax_id}] Stamped p={p_stamped:.4g} flips significance vs plotted 2-group MWU p={o_mwu_p:.4g}",
+                        }
+                    )
+
+        # 3. ROC curve trapezoidal AUC check on line_series when no 2-group scatter matched
+        if auc_stamped is not None and g0_vals is None and line_series:
+            for ls in line_series:
+                lpts = _extract_xy_points(ls)
+                if len(lpts) >= 4:
+                    lxs = [p[0] for p in lpts]
+                    lys = [p[1] for p in lpts]
+                    if min(lxs) >= -0.01 and max(lxs) <= 1.01 and min(lys) >= -0.01 and max(lys) <= 1.01:
+                        roc_auc = _trapezoidal_roc_auc(lxs, lys)
+                        if abs(auc_stamped - roc_auc) > 0.035:
+                            findings.append(
+                                {
+                                    "rule": "PLOT_STAT_BAIT_AND_SWITCH",
+                                    "severity": "CRITICAL",
+                                    "file": source_label,
+                                    "detail": f"[{ax_id}] Stamped ROC AUC={auc_stamped:.4f} diverges from plotted curve AUC={roc_auc:.4f}",
+                                }
+                            )
+                        break
+
+    return findings
+
+
+def _invert_matrix(mat: List[List[float]]) -> List[List[float]]:
+    p = len(mat)
+    aug = [list(mat[i]) + [1.0 if i == j else 0.0 for j in range(p)] for i in range(p)]
+    for col in range(p):
+        piv = max(range(col, p), key=lambda r: abs(aug[r][col]))
+        if abs(aug[piv][col]) < 1e-12:
+            raise ValueError("Singular matrix during inversion")
+        if piv != col:
+            aug[col], aug[piv] = aug[piv], aug[col]
+        diag = aug[col][col]
+        for j in range(2 * p):
+            aug[col][j] /= diag
+        for r in range(p):
+            if r == col:
+                continue
+            factor = aug[r][col]
+            if abs(factor) < 1e-15:
+                continue
+            for j in range(2 * p):
+                aug[r][j] -= factor * aug[col][j]
+    return [row[p:] for row in aug]
+
+
+def _fit_ols_beta_p(design_rows: Sequence[Sequence[float]], ys: Sequence[float], target_idx: int = 1) -> Tuple[float, float]:
+    """Fit OLS on [1, trt, ...] and return (beta_target, two_sided_p)."""
+    n = len(ys)
+    p = len(design_rows[0]) if design_rows else 0
+    if n <= p or p <= target_idx:
+        raise ValueError(f"Insufficient residual degrees of freedom (n={n}, p={p})")
+    xtx = [[0.0] * p for _ in range(p)]
+    xty = [0.0] * p
+    for row_x, yv in zip(design_rows, ys):
+        for i in range(p):
+            xi = float(row_x[i])
+            xty[i] += xi * float(yv)
+            for j in range(i, p):
+                xtx[i][j] += xi * float(row_x[j])
+    for i in range(p):
+        for j in range(i):
+            xtx[i][j] = xtx[j][i]
+    inv_xtx = _invert_matrix(xtx)
+    beta = [math.fsum(inv_xtx[i][j] * xty[j] for j in range(p)) for i in range(p)]
+    rss = 0.0
+    for row_x, yv in zip(design_rows, ys):
+        pred = math.fsum(float(row_x[j]) * beta[j] for j in range(p))
+        err = float(yv) - pred
+        rss += err * err
+    df = n - p
+    s2 = rss / float(df)
+    se2 = max(0.0, s2 * inv_xtx[target_idx][target_idx])
+    se = math.sqrt(se2)
+    b_t = beta[target_idx]
+    if se <= 1e-15:
+        return b_t, (0.0 if abs(b_t) > 1e-12 else 1.0)
+    t_stat = b_t / se
+    return b_t, _student_t_two_sided_p(t_stat, float(df))
+
+
+def _auto_pick_col(cols: Sequence[str], candidates: Sequence[str]) -> Optional[str]:
+    low_map = {c.lower(): c for c in cols}
+    for cand in candidates:
+        if cand in low_map:
+            return low_map[cand]
+    return None
+
+
+def run_auto_confounder_stress_gate(
+    *,
+    unit_table: Path,
+    confounder_cols: Sequence[str],
+    outcome_col: Optional[str] = None,
+    group_col: Optional[str] = None,
+    control_level: Optional[str] = None,
+    treated_level: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Stress-test treatment effect stability against DAY0/DESIGN_AUDIT confounders & batch separation."""
+    cols, rows = _read_table_rows(unit_table)
+    if not rows:
+        raise ValueError(f"Unit table {unit_table} has no rows")
+
+    grp_col = group_col or _auto_pick_col(
+        cols, ("arm", "treatment", "group", "condition", "response", "responder", "status", "cohort_arm")
+    )
+    if not grp_col or grp_col not in cols:
+        raise ValueError(f"Unable to locate treatment/arm column in {unit_table.name}")
+
+    conf_list = [c for c in confounder_cols if c in cols and c != grp_col]
+    out_col = outcome_col
+    if not out_col:
+        preferred_out = _auto_pick_col(
+            cols, ("outcome", "score", "value", "effect", "y", "signal", "response_score", "metric")
+        )
+        if preferred_out and preferred_out not in conf_list:
+            out_col = preferred_out
+        else:
+            for c in cols:
+                if c == grp_col or c in conf_list or any(k in c.lower() for k in ("id", "sample", "mouse", "patient", "subject")):
+                    continue
+                if any(_to_float(r.get(c)) is not None for r in rows):
+                    out_col = c
+                    break
+    if not out_col or out_col not in cols:
+        raise ValueError(f"Unable to locate numeric outcome column in {unit_table.name}")
+
+    # Determine binary group levels
+    raw_grps = sorted({str(r.get(grp_col) or "").strip() for r in rows if str(r.get(grp_col) or "").strip()})
+    ctrl_lbl = control_level
+    trt_lbl = treated_level
+    if not ctrl_lbl or not trt_lbl:
+        if len(raw_grps) < 2:
+            raise ValueError(f"Group column '{grp_col}' needs >= 2 levels, found {raw_grps}")
+        ctrl_candidates = [g for g in raw_grps if g.lower() in {"ctrl", "control", "igg", "vehicle", "sham", "nr", "nonresponder", "0", "false", "no"}]
+        ctrl_lbl = ctrl_candidates[0] if ctrl_candidates else raw_grps[0]
+        other_grps = [g for g in raw_grps if g != ctrl_lbl]
+        trt_lbl = other_grps[0]
+
+    valid_rows = [
+        r for r in rows
+        if str(r.get(grp_col) or "").strip() in {ctrl_lbl, trt_lbl} and _to_float(r.get(out_col)) is not None
+    ]
+    if len(valid_rows) < 4:
+        raise ValueError(f"Need >= 4 valid rows for confounder stress test, got {len(valid_rows)}")
+
+    ys = [float(_to_float(r.get(out_col))) for r in valid_rows]  # type: ignore[arg-type]
+    trts = [1.0 if str(r.get(grp_col) or "").strip() == trt_lbl else 0.0 for r in valid_rows]
+
+    findings: List[Dict[str, Any]] = []
+    # 1. Batch / plate / categorical confounder arm-separation check
+    batch_sep_cols: List[str] = []
+    stratum_info: Optional[Dict[str, Any]] = None
+    for cc in conf_list:
+        raw_vals = [str(r.get(cc) or "").strip() for r in valid_rows]
+        distinct = sorted({v for v in raw_vals if v})
+        is_cat = any(_to_float(v) is None for v in distinct) or len(distinct) <= min(12, max(2, len(valid_rows) // 2))
+        if is_cat and len(distinct) >= 2:
+            arms_by_lvl: Dict[str, Set[float]] = {}
+            rows_by_lvl: Dict[str, List[int]] = {}
+            for idx_r, (rv, tv) in enumerate(zip(raw_vals, trts)):
+                if not rv:
+                    continue
+                arms_by_lvl.setdefault(rv, set()).add(tv)
+                rows_by_lvl.setdefault(rv, []).append(idx_r)
+            if arms_by_lvl and all(len(a_set) == 1 for a_set in arms_by_lvl.values()):
+                batch_sep_cols.append(cc)
+                findings.append(
+                    {
+                        "rule": "BATCH_ARM_SEPARATION_HAZARD",
+                        "severity": "HIGH",
+                        "confounder": cc,
+                        "detail": f"Complete treatment-arm separation across '{cc}' levels {sorted(arms_by_lvl.keys())}",
+                    }
+                )
+            else:
+                # Find largest unconfounded stratum (both arms >= 2)
+                best_lvl = None
+                best_n = 0
+                for lvl, idxs in rows_by_lvl.items():
+                    n0_s = sum(1 for i in idxs if trts[i] == 0.0)
+                    n1_s = sum(1 for i in idxs if trts[i] == 1.0)
+                    if n0_s >= 2 and n1_s >= 2 and len(idxs) > best_n:
+                        best_n = len(idxs)
+                        best_lvl = lvl
+                if best_lvl is not None:
+                    idxs = rows_by_lvl[best_lvl]
+                    s_design = [[1.0, trts[i]] for i in idxs]
+                    s_ys = [ys[i] for i in idxs]
+                    try:
+                        b_s, p_s = _fit_ols_beta_p(s_design, s_ys, target_idx=1)
+                        stratum_info = {
+                            "confounder": cc,
+                            "stratum": best_lvl,
+                            "n_units": len(idxs),
+                            "beta": round(b_s, 8),
+                            "p_value": round(p_s, 8),
+                        }
+                    except ValueError:
+                        pass
+
+    # 2. Unadjusted OLS
+    unadj_design = [[1.0, t] for t in trts]
+    beta_unadj, p_unadj = _fit_ols_beta_p(unadj_design, ys, target_idx=1)
+
+    # 3. Multivariable confounder-adjusted OLS (numeric + one-hot categorical dummies)
+    cov_vectors: List[List[float]] = []
+    cov_names: List[str] = []
+    for cc in conf_list:
+        vals_str = [str(r.get(cc) or "").strip() for r in valid_rows]
+        nums = [_to_float(v) for v in vals_str]
+        is_cat_col = any(nv is None for nv in nums) or any(k in cc.lower() for k in ("batch", "plate", "slide", "site", "center", "sex", "cohort"))
+        if not is_cat_col and all(nv is not None for nv in nums):
+            vec = [float(nv) for nv in nums if nv is not None]
+            if len(set(vec)) > 1:
+                cov_vectors.append(vec)
+                cov_names.append(cc)
+        else:
+            levels = sorted({v for v in vals_str if v})
+            if len(levels) >= 2:
+                for lvl in levels[1:]:
+                    vec = [1.0 if v == lvl else 0.0 for v in vals_str]
+                    if len(set(vec)) > 1:
+                        cov_vectors.append(vec)
+                        cov_names.append(f"{cc}={lvl}")
+
+    beta_adj: Optional[float] = None
+    p_adj: Optional[float] = None
+    adj_rank_deficient = False
+    if cov_vectors:
+        # Incrementally add non-collinear covariate vectors; keep trt as column 1
+        accepted_vecs: List[List[float]] = []
+        for cv in cov_vectors:
+            cand_design = [[1.0, trts[i]] + [av[i] for av in accepted_vecs] + [cv[i]] for i in range(len(valid_rows))]
+            if len(valid_rows) <= len(cand_design[0]):
+                continue
+            try:
+                _fit_ols_beta_p(cand_design, ys, target_idx=1)
+                accepted_vecs.append(cv)
+            except ValueError:
+                # Candidate covariate is collinear with [1, trt, accepted...]
+                continue
+        if accepted_vecs:
+            adj_design = [[1.0, trts[i]] + [av[i] for av in accepted_vecs] for i in range(len(valid_rows))]
+            beta_adj, p_adj = _fit_ols_beta_p(adj_design, ys, target_idx=1)
+        elif batch_sep_cols:
+            adj_rank_deficient = True
+
+    sig_lost = bool(p_unadj <= 0.05 and p_adj is not None and p_adj > 0.05)
+    shrinkage_50 = bool(abs(beta_unadj) > 1e-12 and beta_adj is not None and (abs(beta_adj) / abs(beta_unadj)) <= 0.50)
+    sign_flip = bool(beta_adj is not None and abs(beta_unadj) > 1e-12 and abs(beta_adj) > 1e-12 and (beta_unadj * beta_adj < 0.0))
+    stratum_lost = bool(p_unadj <= 0.05 and stratum_info is not None and stratum_info["p_value"] > 0.05 and abs(stratum_info["beta"]) <= 0.5 * abs(beta_unadj))
+    is_fragile = bool(sig_lost or shrinkage_50 or sign_flip or adj_rank_deficient or stratum_lost or bool(batch_sep_cols))
+
+    if is_fragile:
+        findings.append(
+            {
+                "rule": "CONFOUNDER_ATTENUATION_FRAGILITY",
+                "severity": "HIGH",
+                "detail": (
+                    f"Outcome '{out_col}' fragile under confounder adjustment "
+                    f"(unadj beta={beta_unadj:.4g}, p={p_unadj:.4g}; adj beta={beta_adj if beta_adj is not None else 'RANK_DEFICIENT'}, "
+                    f"p={p_adj if p_adj is not None else 'NA'})"
+                ),
+            }
+        )
+
+    return {
+        "status": "CONFOUNDER-FRAGILE" if is_fragile else "CONFOUNDER-ROBUST",
+        "unit_table": unit_table.name,
+        "group_col": grp_col,
+        "control_level": ctrl_lbl,
+        "treated_level": trt_lbl,
+        "outcome_col": out_col,
+        "confounder_cols": conf_list,
+        "n_units": len(valid_rows),
+        "batch_arm_separation": bool(batch_sep_cols),
+        "batch_separation_cols": batch_sep_cols,
+        "adjusted_rank_deficient": adj_rank_deficient,
+        "unadjusted_beta": round(beta_unadj, 8),
+        "unadjusted_p": round(p_unadj, 8),
+        "adjusted_beta": round(beta_adj, 8) if beta_adj is not None else None,
+        "adjusted_p": round(p_adj, 8) if p_adj is not None else None,
+        "attenuation_pct": round((1.0 - abs(beta_adj) / abs(beta_unadj)) * 100.0, 2) if (beta_adj is not None and abs(beta_unadj) > 1e-12) else None,
+        "sign_flip": sign_flip,
+        "largest_unconfounded_stratum": stratum_info,
+        "confounder_fragile": is_fragile,
+        "findings": findings,
+    }
