@@ -449,3 +449,21 @@ def cmd_audit_endpoint_drift(
     if args.strict and drift:
         return 1
     return 0
+
+
+# ---------------------------------------------------------------------------
+# 4. P11 Measurement-Physics & Clinical-Antonym Forensics Bridge
+# ---------------------------------------------------------------------------
+def scan_python_p11_physics_and_antonyms(path: Path, text: str) -> List[Dict[str, Any]]:
+    """Run P11 Python physics (AnnData raw mean, spatial pixel-as-micron) & clinical antonym regex forensics."""
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import semantic_lineage  # noqa: E402
+
+    out: List[Dict[str, Any]] = []
+    for f in semantic_lineage.scan_python_p10_anti_cosplay(path, text):
+        if f.get("rule") == "FUZZY_ENTITY_REGEX_MATCH":
+            out.append(f)
+    out.extend(semantic_lineage.scan_python_p11_physics(path, text))
+    return out

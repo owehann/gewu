@@ -371,10 +371,187 @@ def _expand_paths(paths: Sequence[str], root: Path) -> List[Tuple[str, Path]]:
     return items
 
 
+_P11_AUDIT_SKIP_DIR_NAMES: Set[str] = {
+    ".git",
+    "__pycache__",
+    ".venv",
+    ".snapshots",
+    "tests",
+    "00_governance",
+    "verdicts",
+    "verdicts_drafts",
+    "node_modules",
+    "dist",
+    "build",
+}
+_P11_AUDIT_SKIP_DIR_RE = re.compile(
+    r"^(?:\d+_.*_ro|02_literature.*|03_cpos_infra|.*archive.*|.*_bak$|.*_old$|SUPERSEDED_ARCHIVED.*)$",
+    re.IGNORECASE,
+)
+_P11_FREEZE_SKIP_DIR_RE = re.compile(
+    r"^(?:.*archive.*|.*bak.*|.*old.*|inputs.*|SUPERSEDED_ARCHIVED.*)$",
+    re.IGNORECASE,
+)
+
+
+def _load_traceability_manifest_paths(root: Path) -> Tuple[Set[str], Set[Path], Set[Path]]:
+    """Parse 00_governance/CODE_TO_SLIDE_TRACEABILITY_MANIFEST.tsv for superseded vs active script paths."""
+    root_res = root.resolve()
+    superseded_rels: Set[str] = set()
+    superseded_paths: Set[Path] = set()
+    active_scripts: Set[Path] = set()
+    tm_path = root_res / "00_governance" / "CODE_TO_SLIDE_TRACEABILITY_MANIFEST.tsv"
+    if not tm_path.is_file():
+        return superseded_rels, superseded_paths, active_scripts
+    try:
+        cols, rows = _read_table_rows(tm_path)
+    except (OSError, ValueError):
+        return superseded_rels, superseded_paths, active_scripts
+
+    path_cols = [
+        c for c in cols
+        if any(k in c.lower() for k in ("path", "script", "file", "code", "dir", "source"))
+    ]
+    for row in rows:
+        vals = [str(v or "").strip() for v in row.values()]
+        joined_upper = " ".join(vals).upper()
+        is_superseded = "SUPERSEDED_ARCHIVED" in joined_upper
+        is_inactive = is_superseded or any(tok in joined_upper for tok in ("ARCHIVED", "DEPRECATED", "SUPERSEDED"))
+        is_explicit_active = ("VERIFIED_ON_DISK" in joined_upper) or bool(re.search(r"\bACTIVE\b", joined_upper))
+
+        candidates: List[str] = []
+        for c in path_cols:
+            raw_v = str(row.get(c) or "").strip()
+            if raw_v:
+                candidates.append(raw_v)
+        for v in vals:
+            if v and v not in candidates and ("/" in v or v.endswith((".py", ".R", ".r"))):
+                candidates.append(v)
+
+        for raw_cand in candidates:
+            for part in re.split(r"[;,|]", raw_cand):
+                tok = part.strip().strip("`'\"").lstrip("./")
+                if not tok or " " in tok:
+                    continue
+                if tok.startswith(("http://", "https://")):
+                    continue
+                p_obj = Path(tok)
+                if not p_obj.is_absolute():
+                    p_res = (root_res / p_obj).resolve()
+                else:
+                    p_res = p_obj.resolve()
+                if is_superseded:
+                    superseded_rels.add(tok.rstrip("/"))
+                    superseded_paths.add(p_res)
+                elif (is_explicit_active or not is_inactive) and p_res.is_file() and p_res.suffix in {".py", ".R", ".r"}:
+                    try:
+                        p_res.relative_to(root_res)
+                        active_scripts.add(p_res)
+                    except ValueError:
+                        pass
+    return superseded_rels, superseded_paths, active_scripts
+
+
+def _is_superseded_path(p: Path, root_res: Path, superseded_rels: Set[str], superseded_paths: Set[Path]) -> bool:
+    rp = p.resolve()
+    if rp in superseded_paths:
+        return True
+    try:
+        rel = rp.relative_to(root_res).as_posix().rstrip("/")
+    except ValueError:
+        return False
+    if rel in superseded_rels:
+        return True
+    cur = rp.parent
+    while cur != root_res and root_res in cur.parents:
+        if cur in superseded_paths:
+            return True
+        try:
+            crel = cur.relative_to(root_res).as_posix().rstrip("/")
+        except ValueError:
+            break
+        if crel in superseded_rels:
+            return True
+        cur = cur.parent
+    return False
+
+
+def _discover_active_code_files(proj_root: Path) -> List[Path]:
+    """Recursively discover all active .py/.R/.r scripts under proj_root, skipping archived/non-active dirs."""
+    root_res = proj_root.resolve()
+    superseded_rels, superseded_paths, _ = _load_traceability_manifest_paths(root_res)
+    found: List[Path] = []
+    for cur_dir_s, dirnames, filenames in os.walk(str(root_res)):
+        cur_dir = Path(cur_dir_s).resolve()
+        if cur_dir != root_res:
+            if (cur_dir / ".SUPERSEDED_ARCHIVED").exists() or _is_superseded_path(cur_dir, root_res, superseded_rels, superseded_paths):
+                dirnames[:] = []
+                continue
+        kept_dirs: List[str] = []
+        for dn in sorted(dirnames):
+            if dn in _P11_AUDIT_SKIP_DIR_NAMES or _P11_AUDIT_SKIP_DIR_RE.match(dn):
+                continue
+            sub_p = (cur_dir / dn).resolve()
+            if (sub_p / ".SUPERSEDED_ARCHIVED").exists() or _is_superseded_path(sub_p, root_res, superseded_rels, superseded_paths):
+                continue
+            kept_dirs.append(dn)
+        dirnames[:] = kept_dirs
+        for fn in sorted(filenames):
+            fp = (cur_dir / fn).resolve()
+            if fp.suffix not in {".py", ".R", ".r"}:
+                continue
+            if _is_superseded_path(fp, root_res, superseded_rels, superseded_paths):
+                continue
+            found.append(fp)
+    return sorted(set(found))
+
+
+def _discover_active_pipeline_scripts(root: Path) -> List[Path]:
+    """Discover active pipeline/ scripts and active traceability-manifest scripts under root."""
+    root_res = root.resolve()
+    superseded_rels, superseded_paths, manifest_active = _load_traceability_manifest_paths(root_res)
+    scripts: Set[Path] = set()
+    for mp in manifest_active:
+        if not _is_superseded_path(mp, root_res, superseded_rels, superseded_paths):
+            scripts.add(mp)
+
+    for cur_dir_s, dirnames, filenames in os.walk(str(root_res)):
+        cur_dir = Path(cur_dir_s).resolve()
+        if cur_dir != root_res:
+            if (cur_dir / ".SUPERSEDED_ARCHIVED").exists() or _is_superseded_path(cur_dir, root_res, superseded_rels, superseded_paths):
+                dirnames[:] = []
+                continue
+        kept_dirs: List[str] = []
+        for dn in sorted(dirnames):
+            if dn in _P11_AUDIT_SKIP_DIR_NAMES or _P11_FREEZE_SKIP_DIR_RE.match(dn):
+                continue
+            sub_p = (cur_dir / dn).resolve()
+            if (sub_p / ".SUPERSEDED_ARCHIVED").exists() or _is_superseded_path(sub_p, root_res, superseded_rels, superseded_paths):
+                continue
+            kept_dirs.append(dn)
+        dirnames[:] = kept_dirs
+        try:
+            rel_parts = cur_dir.relative_to(root_res).parts
+        except ValueError:
+            rel_parts = ()
+        if "pipeline" in rel_parts:
+            for fn in sorted(filenames):
+                fp = (cur_dir / fn).resolve()
+                if fp.suffix not in {".py", ".R", ".r"}:
+                    continue
+                if _is_superseded_path(fp, root_res, superseded_rels, superseded_paths):
+                    continue
+                scripts.add(fp)
+    return sorted(scripts)
+
+
 def _verify_freeze_manifest(manifest_path: Path, root: Path) -> Dict[str, Any]:
+    root_res = root.resolve()
     _, rows = _read_table_rows(manifest_path)
     mismatches: List[Dict[str, Any]] = []
     missing: List[str] = []
+    frozen_rels: Set[str] = set()
+    frozen_paths: Set[Path] = set()
     verified = 0
     for row in rows:
         rel = row.get("rel_path", "").strip()
@@ -382,7 +559,12 @@ def _verify_freeze_manifest(manifest_path: Path, root: Path) -> Dict[str, Any]:
         exp_bytes = int(row.get("bytes", "-1"))
         target = Path(rel)
         if not target.is_absolute():
-            target = (root / target).resolve()
+            target = (root_res / target).resolve()
+        else:
+            target = target.resolve()
+        if rel:
+            frozen_rels.add(rel.lstrip("./"))
+            frozen_paths.add(target)
         if not target.exists():
             missing.append(rel)
             continue
@@ -400,14 +582,43 @@ def _verify_freeze_manifest(manifest_path: Path, root: Path) -> Dict[str, Any]:
             )
         else:
             verified += 1
-    intact = (len(missing) == 0 and len(mismatches) == 0 and verified == len(rows))
+
+    unfrozen_active_scripts: List[str] = []
+    for sp in _discover_active_pipeline_scripts(root_res):
+        try:
+            rel_sp = sp.relative_to(root_res).as_posix()
+        except ValueError:
+            rel_sp = str(sp)
+        if rel_sp not in frozen_rels and sp.resolve() not in frozen_paths:
+            unfrozen_active_scripts.append(rel_sp)
+    unfrozen_active_scripts = sorted(set(unfrozen_active_scripts))
+
+    findings: List[Dict[str, Any]] = [
+        {
+            "rule": "UNFROZEN_ACTIVE_PIPELINE_SCRIPT",
+            "severity": "CRITICAL",
+            "rel_path": rel_sp,
+            "detail": f"Active pipeline script '{rel_sp}' is absent from {manifest_path.name}",
+        }
+        for rel_sp in unfrozen_active_scripts
+    ]
+
+    entries_intact = (len(missing) == 0 and len(mismatches) == 0 and verified == len(rows))
+    if not entries_intact:
+        status = "PROVENANCE-BROKEN"
+    elif unfrozen_active_scripts:
+        status = "PROVENANCE-INCOMPLETE"
+    else:
+        status = "PROVENANCE-INTACT"
     return {
-        "status": "PROVENANCE-INTACT" if intact else "PROVENANCE-BROKEN",
+        "status": status,
         "manifest": str(manifest_path),
         "total_entries": len(rows),
         "verified": verified,
         "missing": missing,
         "mismatches": mismatches,
+        "unfrozen_active_scripts": unfrozen_active_scripts,
+        "findings": findings,
     }
 
 
@@ -1888,63 +2099,101 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
         _write_json_out(report_eph, args.output)
         return 1
 
+    # Find nearest governed study root without crossing standalone repo/package boundaries
+    scope_proj_root: Optional[Path] = None
+    for anc in [target, *target.parents]:
+        if (anc / "00_governance").is_dir():
+            gov_dir = (anc / "00_governance").resolve()
+            if target != gov_dir and gov_dir not in target.parents:
+                scope_proj_root = anc.resolve()
+            break
+        if anc != target and (
+            (anc / "pyproject.toml").is_file()
+            or (anc / "plugin.json").is_file()
+            or (anc / ".git").exists()
+        ):
+            break
+
     partial_scope_findings: List[Dict[str, Any]] = []
-    if args.strict and gov_ancestors and not getattr(args, "allow_partial_scope", False):
-        proj_root = gov_ancestors[0]
-        if target.is_file():
-            sibling_scripts = [
-                p for p in target.parent.iterdir()
-                if p.is_file() and p != target and p.suffix in {".py", ".R", ".r"}
-            ]
-            if not sibling_scripts:
-                for sub_d in (proj_root / "scripts", proj_root / "pipeline", proj_root / "exploratory"):
-                    if sub_d.is_dir():
-                        sibling_scripts.extend(
-                            p for p in sub_d.rglob("*") if p.is_file() and p != target and p.suffix in {".py", ".R", ".r"}
-                        )
-            if sibling_scripts:
+    partial_scope = False
+    uncovered_dirs: List[str] = []
+    if scope_proj_root is not None:
+        active_code_files = _discover_active_code_files(scope_proj_root)
+        uncovered_files: List[Path] = []
+        for af in active_code_files:
+            if target.is_dir():
+                covered = (af == target) or (target in af.parents)
+            else:
+                covered = (af == target)
+            if not covered:
+                uncovered_files.append(af)
+        if uncovered_files:
+            uncovered_set: Set[str] = set()
+            for uf in uncovered_files:
+                try:
+                    rel_d = uf.parent.relative_to(scope_proj_root).as_posix()
+                except ValueError:
+                    rel_d = str(uf.parent)
+                uncovered_set.add(rel_d if rel_d else ".")
+            uncovered_dirs = sorted(uncovered_set)
+            partial_scope = True
+            if args.strict and not getattr(args, "allow_partial_scope", False):
                 partial_scope_findings.append(
                     {
                         "file": res_target,
                         "line": 1,
                         "rule": "PARTIAL_SCOPE_AUDIT_BYPASS",
                         "severity": "CRITICAL",
-                        "detail": f"Strict audit on single file '{target.name}' skips {len(sibling_scripts)} sibling script(s) under {proj_root.name}; pass --allow-partial-scope to override",
+                        "detail": (
+                            f"Strict audit on '{target.name}' skips {len(uncovered_files)} active script(s) "
+                            f"across {len(uncovered_dirs)} uncovered directory(ies): {uncovered_dirs}; "
+                            "audit project root or pass --allow-partial-scope (emits PARTIAL-SCOPE-UNVERIFIED)"
+                        ),
                     }
                 )
-        elif target.is_dir():
-            exp_dir = proj_root / "exploratory"
-            if exp_dir.is_dir():
-                exp_scripts = [
-                    p for p in exp_dir.rglob("*")
-                    if p.is_file() and p.suffix in {".py", ".R", ".r"}
-                ]
-                covers_exp = (target == exp_dir.resolve()) or (exp_dir.resolve() in target.parents) or (target in exp_dir.resolve().parents)
-                if exp_scripts and not covers_exp:
-                    partial_scope_findings.append(
-                        {
-                            "file": res_target,
-                            "line": 1,
-                            "rule": "PARTIAL_SCOPE_AUDIT_BYPASS",
-                            "severity": "CRITICAL",
-                            "detail": f"Strict audit on '{target.name}' skips {len(exp_scripts)} sibling script(s) in exploratory/; audit project root or pass --allow-partial-scope",
-                        }
-                    )
 
     files: List[Path] = []
     if target.is_file():
         files = [target]
     else:
         skip_tests = target.name != "tests"
+        superseded_rels_s: Set[str] = set()
+        superseded_paths_s: Set[Path] = set()
+        if scope_proj_root is not None:
+            superseded_rels_s, superseded_paths_s, _ = _load_traceability_manifest_paths(scope_proj_root)
         for p in sorted(target.rglob("*")):
             if not p.is_file():
                 continue
-            if any(part in {"__pycache__", ".git", ".venv", ".snapshots"} for part in p.parts):
+            if any(part in {"__pycache__", ".git", ".venv", ".snapshots", "node_modules"} for part in p.parts):
                 continue
             if skip_tests and "tests" in p.parts:
                 continue
+            if scope_proj_root is not None and target == scope_proj_root:
+                try:
+                    rel_parts = p.relative_to(scope_proj_root).parts[:-1]
+                except ValueError:
+                    rel_parts = ()
+                if any(
+                    seg in _P11_AUDIT_SKIP_DIR_NAMES or _P11_AUDIT_SKIP_DIR_RE.match(seg)
+                    for seg in rel_parts
+                ):
+                    continue
+                if _is_superseded_path(p, scope_proj_root, superseded_rels_s, superseded_paths_s):
+                    continue
+                if any((anc / ".SUPERSEDED_ARCHIVED").exists() for anc in p.parents if scope_proj_root in anc.parents):
+                    continue
             if p.suffix in {".py", ".R", ".r", ".sh", ".pbs"}:
                 files.append(p)
+
+    scanned_dirs_set: Set[str] = set()
+    rel_base = scope_proj_root if scope_proj_root is not None else (target if target.is_dir() else target.parent)
+    for sf in files:
+        try:
+            sd = sf.parent.relative_to(rel_base).as_posix()
+        except ValueError:
+            sd = str(sf.parent)
+        scanned_dirs_set.add(sd if sd else ".")
+    scanned_dirs = sorted(scanned_dirs_set)
 
     design_audit: Optional[Dict[str, Any]] = None
     da_arg = getattr(args, "design_audit", None)
@@ -1984,10 +2233,19 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
     critical = [x for x in all_findings if x["severity"] == "CRITICAL"]
     high = [x for x in all_findings if x["severity"] == "HIGH"]
     engine_summary = ",".join(sorted(r_engines_used)) if r_engines_used else None
+    if len(critical) > 0:
+        audit_status = "REJECTED"
+    elif partial_scope and args.strict:
+        audit_status = "PARTIAL-SCOPE-UNVERIFIED"
+    else:
+        audit_status = "STATIC-CLEAN"
     report: Dict[str, Any] = {
-        "status": "STATIC-CLEAN" if len(critical) == 0 else "REJECTED",
+        "status": audit_status,
         "target_dir": str(target),
         "files_scanned": len(files),
+        "scanned_dirs": scanned_dirs,
+        "partial_scope": partial_scope,
+        "uncovered_active_dirs": uncovered_dirs,
         "critical_count": len(critical),
         "high_count": len(high),
         "r_ast_engine_used": engine_summary,
@@ -3403,10 +3661,51 @@ def cmd_audit_privacy(args: argparse.Namespace) -> int:
             continue
         scanned += 1
         rel_lbl = f.relative_to(target).as_posix()
-        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw_text = f.read_text(encoding="utf-8", errors="replace")
+        lines = raw_text.splitlines()
         findings.extend(_scan_privacy_lines(lines, rel_lbl, extra_rules))
         if check_jargon:
-            findings.extend(evidence_pack.scan_public_jargon_lines(lines, rel_lbl))
+            if f.name.endswith(".canvas.json"):
+                canvas_lines: List[str] = []
+                seen_cs: Set[str] = set()
+                try:
+                    c_obj = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    c_obj = None
+                if isinstance(c_obj, dict):
+                    raw_cs = c_obj.get("canvas_strings")
+                    if isinstance(raw_cs, list):
+                        for s_item in raw_cs:
+                            if s_item is not None:
+                                for ln_s in str(s_item).splitlines():
+                                    if ln_s not in seen_cs:
+                                        seen_cs.add(ln_s)
+                                        canvas_lines.append(ln_s)
+                    raw_te = c_obj.get("text_entries")
+                    if isinstance(raw_te, list):
+                        for te in raw_te:
+                            if isinstance(te, dict) and te.get("text") is not None:
+                                for ln_s in str(te["text"]).splitlines():
+                                    if ln_s not in seen_cs:
+                                        seen_cs.add(ln_s)
+                                        canvas_lines.append(ln_s)
+                    if not canvas_lines and isinstance(c_obj.get("axes_geometries"), list):
+                        for ax in c_obj["axes_geometries"]:
+                            if isinstance(ax, dict):
+                                for s_item in (ax.get("ax_strings") or ax.get("texts") or []):
+                                    if s_item is not None:
+                                        for ln_s in str(s_item).splitlines():
+                                            if ln_s not in seen_cs:
+                                                seen_cs.add(ln_s)
+                                                canvas_lines.append(ln_s)
+                findings.extend(
+                    evidence_pack.scan_public_jargon_lines(
+                        canvas_lines if canvas_lines else lines,
+                        rel_lbl,
+                    )
+                )
+            else:
+                findings.extend(evidence_pack.scan_public_jargon_lines(lines, rel_lbl))
 
     report = {
         "status": "PRIVACY-CLEAN" if len(findings) == 0 else "PRIVACY-LEAK-DETECTED",
@@ -3428,7 +3727,7 @@ def cmd_export_evidence_pack(args: argparse.Namespace) -> int:
         to_float=_to_float,
         sha256_file=_sha256_file,
         verify_freeze_manifest=_verify_freeze_manifest,
-        version="2.0.0",
+        version="2.1.0",
     )
 
 
@@ -3606,6 +3905,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_veb.add_argument("--design-card", default=None, help="Optional pre-compute FORMULA_AND_DESIGN_CARD.json to validate")
     p_veb.add_argument("--reviewer-round", type=int, default=1, help="Iterative remediation round number (>3 requires fresh --logic-audit-verdict)")
     p_veb.add_argument("--logic-audit-verdict", default=None, help="Independent fresh-eyes logic audit verdict JSON/MD required when --reviewer-round > 3")
+    p_veb.add_argument("--code-audit-json", default=None, help="Optional audit-code JSON report; blocks release seal if partial_scope or non-STATIC-CLEAN")
     p_veb.add_argument("--output", default=None)
 
     p_ap = sub.add_parser("audit-privacy", help="Pre-release scan for local paths, tokens, and PII")

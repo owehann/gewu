@@ -303,6 +303,14 @@ PUBLIC_JARGON_RULES: List[Tuple[str, re.Pattern[str]]] = [
     ("CLEAN7", re.compile(r"\bClean7\b", re.IGNORECASE)),
     ("ADMISSIBLE", re.compile(r"\bAdmissible\b", re.IGNORECASE)),
     ("TRACK_NUM", re.compile(r"\bTrack[1-7]\b", re.IGNORECASE)),
+    ("L0_L4_ARCH", re.compile(r"(?:\bL0\s*[-–—]+\s*L[1-4]\b|L0\s*(?:to|到)\s*L[1-4]|\bL[0-4]\s+(?:Raw\s+Read[- ]?Only|Claim[- ]?Bound|Frozen\s+Foundations?)\b)", re.IGNORECASE)),
+    ("DYNAMIC_CLAIMS", re.compile(r"(?:\bDynamic\s+Claims?\b|动态声明)", re.IGNORECASE)),
+    ("NULL_TAGGED_CLAIMS", re.compile(r"(?:\bNull[- ]?Tagged\s+Claims?\b|\b\d[\d,]*\s+(?:Dynamic\s+|Null[- ]?(?:Tagged\s+)?)?Claims\b)", re.IGNORECASE)),
+    ("LEDGER_VERIFIED", re.compile(r"(?:\bLedger[- ]?Verified\b|\bCLAIMS_LEDGER\b|冻结账本)", re.IGNORECASE)),
+    ("BRACKET_RESOLVED", re.compile(r"\[[^\]\n]{1,40}\bRESOLVED\b\]")),
+    ("CLEAN_COHORT_INTERNAL", re.compile(r"\bClean[- ]?(?:[1-9]\d?)\b")),
+    ("WAVE_INTERNAL", re.compile(r"\bWave\s+[1-9]\b", re.IGNORECASE)),
+    ("SAP_VERSION_INTERNAL", re.compile(r"\bSAP\s+v\d+(?:\.\d+)?\b", re.IGNORECASE)),
 ]
 
 
@@ -310,8 +318,13 @@ def scan_public_jargon_lines(lines: Sequence[str], rel_label: str) -> List[Dict[
     """Detect internal Gewu/prosecutor governance tokens in public-facing text."""
     hits: List[Dict[str, Any]] = []
     for line_no, line in enumerate(lines, start=1):
+        seen_spans: Set[Tuple[int, int]] = set()
         for tag, rx in PUBLIC_JARGON_RULES:
             for m in rx.finditer(line):
+                span = (m.start(), m.end())
+                if span in seen_spans:
+                    continue
+                seen_spans.add(span)
                 hits.append(
                     {
                         "file": rel_label,
@@ -792,6 +805,9 @@ def _verify_frozen_manifest(
     if rep.get("total_entries", 0) == 0:
         return False, manifest_sha, "Frozen manifest contains zero rows"
     if rep.get("status") != "PROVENANCE-INTACT":
+        unfrozen = rep.get("unfrozen_active_scripts") or []
+        if unfrozen:
+            return False, manifest_sha, f"Frozen manifest provenance incomplete (unfrozen_active_scripts={len(unfrozen)}: {unfrozen[:5]})"
         return False, manifest_sha, f"Frozen manifest provenance broken (missing={rep.get('missing')}, mismatches={len(rep.get('mismatches', []))})"
     return True, manifest_sha, ""
 
@@ -1208,7 +1224,7 @@ def cmd_export_evidence_pack(
     to_float: Callable[[Any], Optional[float]],
     sha256_file: Callable[[Path], str],
     verify_freeze_manifest: Callable[[Path, Path], Dict[str, Any]],
-    version: str = "2.0.0",
+    version: str = "2.1.0",
 ) -> int:
     proj = Path(args.project_dir).resolve()
     ledger_p = Path(args.ledger).resolve() if args.ledger else (proj / "00_governance" / "CLAIMS_LEDGER.tsv").resolve()
@@ -2138,6 +2154,55 @@ def cmd_verify_evidence_binding(
     if rep_table_arg:
         rep_res = recompute_oracle.verify_replication_baseline_parity(Path(rep_table_arg).resolve())
         defects.extend(rep_res.get("findings") or [])
+
+    # P11 Full-Scope Code Audit Gate (blocks release seal on partial-scope or non-STATIC-CLEAN code audit)
+    code_audit_arg = getattr(args, "code_audit_json", None)
+    if code_audit_arg:
+        ca_p = Path(code_audit_arg).resolve()
+        if not ca_p.exists():
+            defects.append(
+                {
+                    "rule": "PARTIAL_SCOPE_SEAL_FORBIDDEN",
+                    "severity": "CRITICAL",
+                    "detail": f"Code audit JSON missing: {ca_p.name}",
+                }
+            )
+        else:
+            try:
+                ca_obj = json.loads(ca_p.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError) as exc:
+                ca_obj = None
+                defects.append(
+                    {
+                        "rule": "PARTIAL_SCOPE_SEAL_FORBIDDEN",
+                        "severity": "CRITICAL",
+                        "detail": f"Invalid JSON in code audit report '{ca_p.name}': {exc}",
+                    }
+                )
+            if isinstance(ca_obj, dict):
+                ca_status = str(ca_obj.get("status") or "").strip()
+                ca_partial = bool(ca_obj.get("partial_scope"))
+                ca_uncovered = ca_obj.get("uncovered_active_dirs") or []
+                if ca_partial or ca_status == "PARTIAL-SCOPE-UNVERIFIED" or ca_status != "STATIC-CLEAN":
+                    defects.append(
+                        {
+                            "rule": "PARTIAL_SCOPE_SEAL_FORBIDDEN",
+                            "severity": "CRITICAL",
+                            "detail": (
+                                f"Code audit report '{ca_p.name}' is not full-scope STATIC-CLEAN "
+                                f"(status='{ca_status or 'MISSING'}', partial_scope={ca_partial}, "
+                                f"uncovered_active_dirs={ca_uncovered}); release seal blocked"
+                            ),
+                        }
+                    )
+            elif ca_obj is not None:
+                defects.append(
+                    {
+                        "rule": "PARTIAL_SCOPE_SEAL_FORBIDDEN",
+                        "severity": "CRITICAL",
+                        "detail": f"Code audit report '{ca_p.name}' must be a JSON object",
+                    }
+                )
 
     # P10 Pre-Compute FORMULA_AND_DESIGN_CARD.json Gate
     design_card_author_fp = ""

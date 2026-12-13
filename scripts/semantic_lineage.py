@@ -803,6 +803,39 @@ _P10_MACRO_UNIT_RE = re.compile(
     r"(?:donor|patient|mouse|mice|subject|sample|biopsy|cohort|animal|slide|individual|lesion)",
     re.IGNORECASE,
 )
+_P11_CLINICAL_ANTONYM_RE = re.compile(
+    r"(?:^|[|\s])(?:Tumor|Normal|Pre|Post|Responder|Non[-_ ]?Responder|Treated|Untreated|"
+    r"Control|Case|Malignant|Benign|Primary|Metastatic|Positive|Negative)(?:$|[|\s-])",
+    re.IGNORECASE,
+)
+_P11_SIMPLE_CLINICAL_PAT_RE = re.compile(r"^[A-Za-z0-9_|\s.-]{2,64}$")
+_P11_NEG_PREFIX_EXCL_RE = re.compile(
+    r"(?:~|!|\bnot\b)[^\n;]{0,90}(?:non[-_ ]?|un[-_ ]?|in[-_ ]?)",
+    re.IGNORECASE,
+)
+_P11_ANNDATA_NORM_RE = re.compile(
+    r"(?:\bnormalize_total\b|\bnormalize_per_cell\b|\bsc\.pp\.normalize\w*|\bnormalize_counts\b|"
+    r"\blibrary_size_norm\b|\bpearson_residuals\b|\bsctransform\b|\blog1p\b|\bcpm\b|\bcp10k\b|"
+    r"\btpm\b|\btot_?umi\b|\btotal_?counts\b|\blib_?size\b|\bn_?counts\b|\brow_?sums?\b)",
+    re.IGNORECASE,
+)
+_P11_MICRON_UNIT_RE = re.compile(
+    r"(?:\b(?:um|µm|μm|um2|µm2|microns?|rad_um|radius_um|dist_um|margin_radius_um|"
+    r"r(?:25|50|75|100|150|200|250|300|500))\b|"
+    r"(?:_|(?<=\d))(?:um|µm|μm|um2|µm2|microns?)\b|"
+    r"\br(?:25|50|75|100|150|200|250|300|500)_)",
+    re.IGNORECASE,
+)
+_P11_PX_TO_UM_RE = re.compile(
+    r"(?:um_per_px|microns?_per_pixel|px_to_um|pixel_size|spot_diameter_fullres|"
+    r"scale_factor|\bmpp\b|resolution_um|px_size|um_per_pixel|micron_per_px|"
+    r"px2um|pixel_to_micron|physical_size)",
+    re.IGNORECASE,
+)
+_P11_MICRON_COL_RE = re.compile(
+    r"['\"](?:[xy]_?um|[xy]_?microns?|centroid_?[xy]?_?um|coord_?[xy]?_?um|[xy]_?location_?um|[xy]_?phys(?:ical)?)['\"]",
+    re.IGNORECASE,
+)
 
 
 def _strip_py_comments(text: str) -> str:
@@ -996,7 +1029,7 @@ def scan_python_p10_anti_cosplay(path: Path, text: str) -> List[Dict[str, Any]]:
                         ".get() silently falls back from batch-corrected embedding to uncorrected PCA without # UNCORRECTED_FALLBACK_DISCLOSED:",
                     )
 
-    # 4. FUZZY_ENTITY_REGEX_MATCH
+    # 4. FUZZY_ENTITY_REGEX_MATCH (P10 bio symbols + P11 clinical antonyms)
     if "# EXACT_ENTITY_MATCH_VERIFIED:" not in text and "# REGEX_ANCHORED_OK:" not in text:
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
@@ -1004,28 +1037,71 @@ def scan_python_p10_anti_cosplay(path: Path, text: str) -> List[Dict[str, Any]]:
             cn = _call_name(node)
             pat_str: Optional[str] = None
             target_str = ""
+            is_regex_false = False
             if cn in {"contains", "match"} and isinstance(node.func, ast.Attribute):
                 recv_full = _full_attr_str(node.func.value)
                 if recv_full.endswith(".str") or recv_full == "str":
-                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                        pat_str = node.args[0].value
+                    pat_node: Optional[ast.AST] = node.args[0] if node.args else None
+                    if pat_node is None:
+                        for kw in node.keywords:
+                            if kw.arg in {"pat", "pattern"}:
+                                pat_node = kw.value
+                                break
+                    for kw in node.keywords:
+                        if kw.arg == "regex" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                            is_regex_false = True
+                    if isinstance(pat_node, ast.Constant) and isinstance(pat_node.value, str):
+                        pat_str = pat_node.value
                         target_str = ast.unparse(node.func.value) if hasattr(ast, "unparse") else recv_full
             elif cn in {"search", "match", "findall"} and isinstance(node.func, ast.Attribute) and _full_attr_str(node.func.value) == "re":
-                if len(node.args) >= 2 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                    pat_str = node.args[0].value
-                    target_str = ast.unparse(node.args[1]) if hasattr(ast, "unparse") else ""
+                pat_node = node.args[0] if node.args else None
+                tgt_node: Optional[ast.AST] = node.args[1] if len(node.args) >= 2 else None
+                for kw in node.keywords:
+                    if kw.arg == "pattern" and pat_node is None:
+                        pat_node = kw.value
+                    elif kw.arg == "string" and tgt_node is None:
+                        tgt_node = kw.value
+                if isinstance(pat_node, ast.Constant) and isinstance(pat_node.value, str) and tgt_node is not None:
+                    pat_str = pat_node.value
+                    target_str = ast.unparse(tgt_node) if hasattr(ast, "unparse") else ""
             if not pat_str:
                 continue
-            if any(anc in pat_str for anc in ("^", "$", "\\b", "\\A", "\\Z", "(?<!", "(?!")):
+            has_anchor = any(anc in pat_str for anc in ("^", "$", "\\b", "\\A", "\\Z", "(?<!", "(?!"))
+            if has_anchor:
+                continue
+            if is_regex_false and not (_P11_SIMPLE_CLINICAL_PAT_RE.match(pat_str) and _P11_CLINICAL_ANTONYM_RE.search(pat_str)):
                 continue
             is_bio_sym = bool(_P10_BIO_SYMBOL_PAT_RE.match(pat_str))
             is_short_bio_tgt = bool(_P10_BIO_TARGET_RE.search(target_str)) and bool(re.fullmatch(r"[A-Za-z0-9_|.-]{2,40}", pat_str))
-            if is_bio_sym or is_short_bio_tgt:
+            is_clinical_antonym = False
+            if _P11_SIMPLE_CLINICAL_PAT_RE.match(pat_str) and _P11_CLINICAL_ANTONYM_RE.search(pat_str):
+                ln_no = getattr(node, "lineno", 1)
+                stmt_cur: Optional[ast.AST] = node
+                for _ in range(12):
+                    par = parents.get(id(stmt_cur)) if stmt_cur is not None else None
+                    if par is None:
+                        break
+                    stmt_cur = par
+                    if isinstance(par, ast.stmt):
+                        break
+                stmt_src = (
+                    ast.unparse(stmt_cur)
+                    if (stmt_cur is not None and hasattr(ast, "unparse"))
+                    else (lines[ln_no - 1] if 1 <= ln_no <= len(lines) else "")
+                )
+                if not _P11_NEG_PREFIX_EXCL_RE.search(stmt_src):
+                    is_clinical_antonym = True
+            if is_bio_sym or is_short_bio_tgt or is_clinical_antonym:
+                reason = (
+                    f"Unanchored clinical antonym substring search '{pat_str}' risks antonym collisions (e.g., Non-Tumor / Non-Responder / Untreated); anchor with ^/$ or \\b, explicitly exclude Non-/Un-/In-, or use exact ==/isin()"
+                    if is_clinical_antonym and not (is_bio_sym or is_short_bio_tgt)
+                    else f"Unanchored substring regex '{pat_str}' on biological symbols risks false entity collisions (e.g. GMCSF); anchor with ^/$ or \\b, or use exact ==/isin()"
+                )
                 _emit(
                     "FUZZY_ENTITY_REGEX_MATCH",
                     "CRITICAL",
                     getattr(node, "lineno", 1),
-                    f"Unanchored substring regex '{pat_str}' on biological symbols risks false entity collisions (e.g. GMCSF); anchor with ^/$ or \\b, or use exact ==/isin()",
+                    reason,
                 )
 
     # 5. INVALID_STOUFFER_ON_FISHER_Z
@@ -1298,8 +1374,362 @@ def scan_python_p10_anti_cosplay(path: Path, text: str) -> List[Dict[str, Any]]:
     return findings
 
 
+def _root_ident(node: ast.AST) -> str:
+    cur = node
+    while True:
+        if isinstance(cur, ast.Name):
+            return cur.id
+        if isinstance(cur, ast.Attribute):
+            cur = cur.value
+        elif isinstance(cur, ast.Subscript):
+            cur = cur.value
+        elif isinstance(cur, ast.Call):
+            if isinstance(cur.func, ast.Attribute):
+                cur = cur.func.value
+            elif cur.args:
+                cur = cur.args[0]
+            else:
+                return ""
+        else:
+            return ""
+
+
+def _read_h5ad_assigned_var(stmt: ast.stmt) -> Optional[str]:
+    """Return assigned variable name if stmt directly assigns a read_h5ad(...) call."""
+    cand_stmts: List[ast.stmt] = [stmt]
+    if isinstance(stmt, (ast.With, ast.AsyncWith, ast.Try)):
+        cand_stmts.extend(stmt.body)
+    for st in cand_stmts:
+        if isinstance(st, ast.Assign):
+            has_h5 = any(isinstance(n, ast.Call) and _call_name(n) == "read_h5ad" for n in ast.walk(st.value))
+            if has_h5:
+                for tgt in st.targets:
+                    if isinstance(tgt, ast.Name):
+                        return tgt.id
+        elif isinstance(st, ast.AnnAssign) and st.value is not None and isinstance(st.target, ast.Name):
+            has_h5 = any(isinstance(n, ast.Call) and _call_name(n) == "read_h5ad" for n in ast.walk(st.value))
+            if has_h5:
+                return st.target.id
+    return None
+
+
+def _block_has_anndata_norm(block_stmts: Sequence[ast.stmt]) -> bool:
+    """Check whether block_stmts performs explicit library-size/log normalization."""
+    block_code = "\n".join(ast.unparse(s) for s in block_stmts) if hasattr(ast, "unparse") else ""
+    if not block_code:
+        return False
+    # Direct scanpy/anndata normalization or explicit CPM/CP10k/log1p call
+    if re.search(
+        r"\b(?:normalize_total|normalize_per_cell|normalize_counts|library_size_norm|"
+        r"pearson_residuals|sctransform|log1p|cpm|cp10k)\b",
+        block_code,
+        re.IGNORECASE,
+    ):
+        return True
+    # log2 / log combined with library-size / UMI / row-sum division
+    has_log = bool(re.search(r"\b(?:log2|log10|log1p|np\.log)\s*\(", block_code))
+    has_div = "/" in block_code
+    has_lib_denom = bool(
+        re.search(
+            r"(?:\btot_?umi\b|\btotal_?counts\b|\blib_?size\b|\bn_?counts\b|\brow_?sums?\b|"
+            r"\.sum\s*\(\s*axis\s*=\s*1|\b1e[46]\b|\b10000(?:00)?\b)",
+            block_code,
+            re.IGNORECASE,
+        )
+    )
+    if (has_log and has_div and has_lib_denom) or (has_div and has_lib_denom and re.search(r"\*\s*(?:1e[46]|10000(?:00)?)", block_code)):
+        return True
+    return False
+
+
+def _expr_has_non_unity_float_mult(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Mult, ast.Div)):
+            for side in (sub.left, sub.right):
+                if isinstance(side, ast.Constant) and isinstance(side.value, float):
+                    if 0.005 <= abs(side.value) <= 50.0 and abs(abs(side.value) - 1.0) > 1e-6:
+                        return True
+        elif isinstance(sub, ast.AugAssign) and isinstance(sub.op, (ast.Mult, ast.Div)):
+            if isinstance(sub.value, ast.Constant) and isinstance(sub.value.value, float):
+                if 0.005 <= abs(sub.value.value) <= 50.0 and abs(abs(sub.value.value) - 1.0) > 1e-6:
+                    return True
+    return False
+
+
+def _expr_is_px_to_um_scaled(expr_node: ast.AST, stmt_src: str) -> bool:
+    if _P11_MICRON_COL_RE.search(stmt_src):
+        return True
+    has_mul_div = any(
+        (isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Mult, ast.Div)))
+        or (isinstance(sub, ast.AugAssign) and isinstance(sub.op, (ast.Mult, ast.Div)))
+        for sub in ast.walk(expr_node)
+    )
+    if has_mul_div and (_P11_PX_TO_UM_RE.search(stmt_src) or _expr_has_non_unity_float_mult(expr_node)):
+        return True
+    return False
+
+
+def scan_python_p11_physics(path: Path, text: str) -> List[Dict[str, Any]]:
+    """P11 measurement-physics forensics: UNNORMALIZED_ANNDATA_RAW_MEAN & UNSCALED_SPATIAL_PIXEL_AS_MICRON."""
+    findings: List[Dict[str, Any]] = []
+    try:
+        tree = ast.parse(text, filename=str(path))
+    except SyntaxError:
+        return findings
+
+    lines = text.splitlines()
+    file_lbl = str(path)
+    seen: Set[Tuple[str, int]] = set()
+    header_text = "\n".join(lines[:15])
+
+    def _emit(rule: str, severity: str, lineno: int, detail: str) -> None:
+        key = (rule, lineno)
+        if key not in seen:
+            seen.add(key)
+            findings.append(
+                {
+                    "file": file_lbl,
+                    "line": lineno,
+                    "rule": rule,
+                    "severity": severity,
+                    "detail": detail,
+                }
+            )
+
+    # 1. UNNORMALIZED_ANNDATA_RAW_MEAN (per-variable, per-block tracking)
+    def _audit_stmt_list_h5ad(stmts: Sequence[ast.stmt]) -> None:
+        h5_positions: List[Tuple[int, str]] = []
+        for idx, st in enumerate(stmts):
+            var_nm = _read_h5ad_assigned_var(st)
+            if var_nm:
+                h5_positions.append((idx, var_nm))
+
+        for pos_i, (start_idx, ad_var) in enumerate(h5_positions):
+            end_idx = h5_positions[pos_i + 1][0] if pos_i + 1 < len(h5_positions) else len(stmts)
+            block_stmts = stmts[start_idx:end_idx]
+            blk_start_ln = getattr(block_stmts[0], "lineno", 1)
+            blk_end_ln = max(getattr(s, "end_lineno", getattr(s, "lineno", blk_start_ln)) for s in block_stmts)
+            blk_raw_slice = "\n".join(lines[max(0, blk_start_ln - 4) : min(len(lines), blk_end_ln)])
+            if "# ANNDATA_X_SCALE_VERIFIED:" in blk_raw_slice or "# ANNDATA_X_SCALE_VERIFIED:" in header_text:
+                continue
+
+            # Track .X extraction from ad_var and downstream tainted variables inside THIS block
+            x_vars: Set[str] = set()
+            x_read_ln: Optional[int] = None
+            mean_hit_ln: Optional[int] = None
+
+            def _node_reads_ad_x(n: ast.AST) -> bool:
+                for sub in ast.walk(n):
+                    if isinstance(sub, ast.Attribute) and sub.attr == "X" and _root_ident(sub.value) == ad_var:
+                        return True
+                return False
+
+            def _walk_h5_block(sub_stmts: Sequence[ast.stmt]) -> None:
+                nonlocal x_read_ln, mean_hit_ln
+                for st in sub_stmts:
+                    if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    if isinstance(st, ast.Assign):
+                        reads_x = _node_reads_ad_x(st.value)
+                        uses_x_var = bool(_extract_names(st.value) & x_vars)
+                        if reads_x and x_read_ln is None:
+                            x_read_ln = getattr(st, "lineno", blk_start_ln)
+                        if reads_x or uses_x_var:
+                            for tgt in st.targets:
+                                if isinstance(tgt, ast.Name):
+                                    x_vars.add(tgt.id)
+                    elif isinstance(st, ast.AnnAssign) and st.value is not None and isinstance(st.target, ast.Name):
+                        reads_x = _node_reads_ad_x(st.value)
+                        uses_x_var = bool(_extract_names(st.value) & x_vars)
+                        if reads_x and x_read_ln is None:
+                            x_read_ln = getattr(st, "lineno", blk_start_ln)
+                        if reads_x or uses_x_var:
+                            x_vars.add(st.target.id)
+                    elif isinstance(st, (ast.For, ast.AsyncFor)):
+                        if _node_reads_ad_x(st.iter) or bool(_extract_names(st.iter) & x_vars):
+                            for tn in ast.walk(st.target):
+                                if isinstance(tn, ast.Name):
+                                    x_vars.add(tn.id)
+                    # Check mean / nanmean calls on ad_var.X or tainted x_vars
+                    for sub in ast.walk(st):
+                        if isinstance(sub, ast.Call):
+                            cn = _call_name(sub)
+                            if cn in {"mean", "nanmean"}:
+                                is_x_mean = False
+                                if isinstance(sub.func, ast.Attribute):
+                                    recv_root = _root_ident(sub.func.value)
+                                    if _node_reads_ad_x(sub.func.value) or recv_root in x_vars:
+                                        is_x_mean = True
+                                for a in sub.args[:1]:
+                                    if _node_reads_ad_x(a) or bool(_extract_names(a) & x_vars):
+                                        is_x_mean = True
+                                if is_x_mean:
+                                    if x_read_ln is None and _node_reads_ad_x(sub):
+                                        x_read_ln = getattr(sub, "lineno", blk_start_ln)
+                                    if mean_hit_ln is None:
+                                        mean_hit_ln = getattr(sub, "lineno", blk_start_ln)
+                    for attr in ("body", "orelse", "finalbody"):
+                        child_list = getattr(st, attr, None)
+                        if isinstance(child_list, list):
+                            _walk_h5_block(child_list)
+                    if isinstance(st, ast.Try):
+                        for h in st.handlers:
+                            _walk_h5_block(h.body)
+
+            _walk_h5_block(block_stmts)
+            if x_read_ln is not None and mean_hit_ln is not None and not _block_has_anndata_norm(block_stmts):
+                _emit(
+                    "UNNORMALIZED_ANNDATA_RAW_MEAN",
+                    "CRITICAL",
+                    mean_hit_ln,
+                    f"AnnData '{ad_var}' .X aggregated via mean/nanmean without library-size/log normalization in the same block or # ANNDATA_X_SCALE_VERIFIED:",
+                )
+
+        # Recurse into child blocks (functions, loops, branches, with/try)
+        for st in stmts:
+            for attr in ("body", "orelse", "finalbody"):
+                child_list = getattr(st, attr, None)
+                if isinstance(child_list, list):
+                    _audit_stmt_list_h5ad(child_list)
+            if isinstance(st, ast.Try):
+                for h in st.handlers:
+                    _audit_stmt_list_h5ad(h.body)
+
+    _audit_stmt_list_h5ad(tree.body)
+
+    # 2. UNSCALED_SPATIAL_PIXEL_AS_MICRON (per-tree dependency-traced scaling check)
+    scopes: List[ast.AST] = [tree] + [
+        n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    for scope in scopes:
+        # Collect statements directly owned by this scope (excluding nested FunctionDef bodies)
+        scope_stmts: List[ast.stmt] = []
+
+        def _collect_scope_stmts(stmt_list: Sequence[ast.stmt]) -> None:
+            for st in stmt_list:
+                if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) and st is not scope:
+                    continue
+                scope_stmts.append(st)
+                for attr in ("body", "orelse", "finalbody"):
+                    ch = getattr(st, attr, None)
+                    if isinstance(ch, list):
+                        _collect_scope_stmts(ch)
+                if isinstance(st, ast.Try):
+                    for h in st.handlers:
+                        _collect_scope_stmts(h.body)
+
+        _collect_scope_stmts(getattr(scope, "body", []))
+        if not scope_stmts:
+            continue
+
+        sc_start_ln = min(getattr(s, "lineno", 1) for s in scope_stmts)
+        sc_end_ln = max(getattr(s, "end_lineno", getattr(s, "lineno", 1)) for s in scope_stmts)
+        scope_raw = "\n".join(lines[max(0, sc_start_ln - 3) : min(len(lines), sc_end_ln)])
+        if "# COORDINATES_VERIFIED_MICRONS:" in scope_raw or "# COORDINATES_VERIFIED_MICRONS:" in header_text:
+            continue
+
+        # Index assignments in this scope: var_name -> list of (lineno, rhs_node, stmt_src)
+        assigns_by_var: Dict[str, List[Tuple[int, ast.AST, str]]] = {}
+        tree_calls: List[Tuple[int, ast.Call, str]] = []
+
+        for st in scope_stmts:
+            st_ln = getattr(st, "lineno", 1)
+            st_src = ast.unparse(st) if hasattr(ast, "unparse") else ""
+            assigned_var = ""
+            if isinstance(st, ast.Assign):
+                for tgt in st.targets:
+                    if isinstance(tgt, ast.Name):
+                        assigns_by_var.setdefault(tgt.id, []).append((st_ln, st.value, st_src))
+                        assigned_var = tgt.id
+                    elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                        assigns_by_var.setdefault(tgt.value.id, []).append((st_ln, st.value, st_src))
+            elif isinstance(st, ast.AnnAssign) and st.value is not None and isinstance(st.target, ast.Name):
+                assigns_by_var.setdefault(st.target.id, []).append((st_ln, st.value, st_src))
+                assigned_var = st.target.id
+            elif isinstance(st, ast.AugAssign):
+                t_nm = _root_ident(st.target)
+                if t_nm:
+                    assigns_by_var.setdefault(t_nm, []).append((st_ln, st, st_src))
+
+            # Inspect only direct expressions of this statement (avoid double-counting child block stmts)
+            expr_roots: List[ast.AST] = []
+            if isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr, ast.Return)):
+                if getattr(st, "value", None) is not None:
+                    expr_roots.append(st.value)
+            elif isinstance(st, (ast.If, ast.While)):
+                expr_roots.append(st.test)
+            elif isinstance(st, (ast.For, ast.AsyncFor)):
+                expr_roots.append(st.iter)
+            for er in expr_roots:
+                for sub in ast.walk(er):
+                    if isinstance(sub, ast.Call) and _call_name(sub) in {"cKDTree", "KDTree", "BallTree"}:
+                        tree_calls.append((getattr(sub, "lineno", st_ln), sub, assigned_var))
+
+        for c_line, call_node, tree_var in tree_calls:
+            local_ctx_raw = "\n".join(lines[max(0, c_line - 6) : min(len(lines), c_line + 2)])
+            if "# COORDINATES_VERIFIED_MICRONS:" in local_ctx_raw:
+                continue
+
+            coords_expr: Optional[ast.AST] = call_node.args[0] if call_node.args else None
+            if coords_expr is None:
+                for kw in call_node.keywords:
+                    if kw.arg == "data":
+                        coords_expr = kw.value
+                        break
+            if coords_expr is None:
+                continue
+
+            # Build surrounding block code asserting physical micron units
+            coord_names = _extract_names(coords_expr)
+            surrounding_parts: List[str] = []
+            for st in scope_stmts:
+                st_ln = getattr(st, "lineno", 1)
+                st_src = ast.unparse(st) if hasattr(ast, "unparse") else ""
+                near_call = (c_line - 20 <= st_ln <= c_line + 30)
+                refs_tree = bool(tree_var and re.search(rf"\b{re.escape(tree_var)}\b", st_src))
+                if near_call or refs_tree:
+                    surrounding_parts.append(st_src)
+            surrounding_code = "\n".join(surrounding_parts)
+            if not _P11_MICRON_UNIT_RE.search(surrounding_code):
+                continue
+
+            # Trace coordinate scaling upstream up to 4 hops
+            coords_src = ast.unparse(coords_expr) if hasattr(ast, "unparse") else ""
+            is_scaled = _expr_is_px_to_um_scaled(coords_expr, coords_src)
+            if not is_scaled:
+                visited: Set[str] = set()
+                frontier: Set[str] = set(coord_names)
+                for _ in range(4):
+                    if not frontier or is_scaled:
+                        break
+                    next_frontier: Set[str] = set()
+                    for var_nm in frontier:
+                        if var_nm in visited:
+                            continue
+                        visited.add(var_nm)
+                        for a_ln, a_rhs, a_src in assigns_by_var.get(var_nm, []):
+                            if a_ln <= c_line:
+                                if _expr_is_px_to_um_scaled(a_rhs, a_src):
+                                    is_scaled = True
+                                    break
+                                next_frontier.update(_extract_names(a_rhs) - visited)
+                        if is_scaled:
+                            break
+                    frontier = next_frontier
+
+            if not is_scaled:
+                _emit(
+                    "UNSCALED_SPATIAL_PIXEL_AS_MICRON",
+                    "CRITICAL",
+                    c_line,
+                    f"Spatial tree '{_call_name(call_node)}({coords_src})' operates in a micron-unit context without pixel-to-micron coordinate scaling (um_per_px/microns_per_pixel) or # COORDINATES_VERIFIED_MICRONS:",
+                )
+
+    return findings
+
+
 def scan_python_cross_fn_and_immortal_time(path: Path, text: str) -> List[Dict[str, Any]]:
-    """Expose CROSS_FUNCTION_PRE_SPLIT_LEAKAGE, IMMORTAL_TIME_SURVIVAL_BIAS & P10 rules for audit-code."""
+    """Expose CROSS_FUNCTION_PRE_SPLIT_LEAKAGE, IMMORTAL_TIME_SURVIVAL_BIAS, P10 & P11 rules for audit-code."""
     dummy_counts: Dict[str, Set[int]] = {}
     lines = text.splitlines()
     raw = _audit_python_ast_lineage(path, text, lines, dummy_counts)
@@ -1308,6 +1738,7 @@ def scan_python_cross_fn_and_immortal_time(path: Path, text: str) -> List[Dict[s
         if f.get("rule") in {"CROSS_FUNCTION_PRE_SPLIT_LEAKAGE", "IMMORTAL_TIME_SURVIVAL_BIAS"}:
             out.append({**f, "file": str(path)})
     out.extend(scan_python_p10_anti_cosplay(path, text))
+    out.extend(scan_python_p11_physics(path, text))
     return out
 
 
@@ -1468,6 +1899,8 @@ def _scan_script_integrity(script_paths: Sequence[Path]) -> Tuple[List[Dict[str,
             findings.extend(_audit_python_ast_lineage(sp, text, lines, unit_counts_by_file))
             for pf in scan_python_p10_anti_cosplay(sp, text):
                 findings.append({**pf, "file": sp.name})
+            for p11f in scan_python_p11_physics(sp, text):
+                findings.append({**p11f, "file": sp.name})
         elif ext == ".r":
             findings.extend(_audit_r_dataflow_lineage(sp, text, lines, unit_counts_by_file))
     return findings, unit_counts_by_file

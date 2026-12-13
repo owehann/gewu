@@ -1887,7 +1887,7 @@ def scan_r_file(
                 }
             )
 
-    # P10-R4: FUZZY_ENTITY_REGEX_MATCH
+    # P10-R4 & P11: FUZZY_ENTITY_REGEX_MATCH (bio symbols + clinical antonyms)
     if "# EXACT_ENTITY_MATCH_VERIFIED:" not in comment_text and "# REGEX_ANCHORED_OK:" not in comment_text:
         _bio_target_re = re.compile(
             r"(?:gene|cytokine|feature|marker|pathway|signature|ligand|receptor|symbol|rownames|colnames|var_names|panel|protein|analyte|cell_?type|lineage)",
@@ -1896,6 +1896,17 @@ def scan_r_file(
         _bio_symbol_pat_re = re.compile(
             r"^(?:M?CSF\d*|GMCSF|IL\d+[A-Z]?|IFNG?|TNFA?|TGFB\d*|CD\d+[A-Z]?|PDL?1|CTLA4|TIM3|LAG3|TIGIT|VEGF[A-D]?|EGF|FGF\d*|CCL\d+|CXCL\d+|CXCR\d+|CCR\d+|MYC|TP53|KRAS|EGFR|HER2|PTEN|FOXP3|SPP1|TREM2|GPNMB|ACTA2|COL1A1|ALB|AFP|EPCAM|HLA|MHC|FCGR\d*)(?:\|(?:M?CSF\d*|GMCSF|IL\d+[A-Z]?|IFNG?|TNFA?|TGFB\d*|CD\d+[A-Z]?|PDL?1|CTLA4|TIM3|LAG3|TIGIT|VEGF[A-D]?|EGF|FGF\d*|CCL\d+|CXCL\d+|CXCR\d+|CCR\d+|MYC|TP53|KRAS|EGFR|HER2|PTEN|FOXP3|SPP1|TREM2|GPNMB|ACTA2|COL1A1|ALB|AFP|EPCAM|HLA|MHC|FCGR\d*))*$"
         )
+        _p11_clinical_antonym_re = re.compile(
+            r"(?:^|[|\s])(?:Tumor|Normal|Pre|Post|Responder|Non[-_ ]?Responder|Treated|Untreated|"
+            r"Control|Case|Malignant|Benign|Primary|Metastatic|Positive|Negative)(?:$|[|\s-])",
+            re.IGNORECASE,
+        )
+        _p11_simple_clin_pat_re = re.compile(r"^[A-Za-z0-9_|\s.-]{2,64}$")
+        _p11_neg_prefix_excl_re = re.compile(
+            r"(?:~|!|\bnot\b)[^\n;]{0,90}(?:non[-_ ]?|un[-_ ]?|in[-_ ]?)",
+            re.IGNORECASE,
+        )
+        raw_lines_r = text.splitlines()
         for c in calls:
             if c.name not in {"grep", "grepl", "str_detect", "regexpr"}:
                 continue
@@ -1912,14 +1923,24 @@ def scan_r_file(
             tgt_txt = _tokens_text(tgt_toks)
             is_bio_sym = bool(_bio_symbol_pat_re.match(pat_str))
             is_short_bio_target = bool(_bio_target_re.search(tgt_txt)) and bool(re.fullmatch(r"[A-Za-z0-9_|.-]{2,40}", pat_str))
-            if is_bio_sym or is_short_bio_target:
+            is_clinical_antonym = False
+            if _p11_simple_clin_pat_re.match(pat_str) and _p11_clinical_antonym_re.search(pat_str):
+                line_win = "\n".join(raw_lines_r[max(0, c.line - 1) : min(len(raw_lines_r), c.end_line + 1)])
+                if not _p11_neg_prefix_excl_re.search(line_win):
+                    is_clinical_antonym = True
+            if is_bio_sym or is_short_bio_target or is_clinical_antonym:
+                detail_msg = (
+                    f"Unanchored clinical antonym regex {c.name}('{pat_str}', ...) risks antonym collisions (e.g. Non-Tumor / Non-Responder / Untreated); anchor with ^/$ or \\b, explicitly exclude Non-/Un-/In-, or use exact %in%/=="
+                    if is_clinical_antonym and not (is_bio_sym or is_short_bio_target)
+                    else f"Unanchored substring regex {c.name}('{pat_str}', ...) risks false biological entity collisions (e.g. GMCSF); anchor with ^/$ or \\b, or use exact %in%/=="
+                )
                 findings.append(
                     {
                         "file": str(path),
                         "line": c.line,
                         "rule": "FUZZY_ENTITY_REGEX_MATCH",
                         "severity": "CRITICAL",
-                        "detail": f"Unanchored substring regex {c.name}('{pat_str}', ...) risks false biological entity collisions (e.g. GMCSF); anchor with ^/$ or \\b, or use exact %in%/==",
+                        "detail": detail_msg,
                     }
                 )
 
