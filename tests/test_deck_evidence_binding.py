@@ -56,7 +56,11 @@ class GewuDeckBindingTest(unittest.TestCase):
         (clean_deck / "figures").mkdir()
         (clean_deck / "notes" / "slide_01_notes.txt").write_text("Spatial association across N=8 mice yields 0.6163.\n", encoding="utf-8")
         (clean_deck / "figures" / "fig01.png.canvas.json").write_text(
-            json.dumps({"schema_version": "danqing.canvas_manifest.v1.0", "canvas_strings": ["ROI-v2 Score: 0.6163"]}),
+            json.dumps({
+                "schema_version": "danqing.canvas_manifest.v1.0",
+                "claim_handles": [{"claim_id": "CLM_1", "value": 0.6163}],
+                "canvas_strings": ["ROI-v2 Score: 0.6163"],
+            }),
             encoding="utf-8",
         )
         ok = self._run_cli(

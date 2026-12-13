@@ -189,7 +189,7 @@ def _extract_effect_from_stdout(stdout: str) -> Optional[float]:
                 v = _to_float(obj)
                 if v is not None:
                     return v
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError):
             pass
 
     # 2) Try Python dict literal
@@ -203,7 +203,7 @@ def _extract_effect_from_stdout(stdout: str) -> Optional[float]:
                             v = _to_float(obj[key])
                             if v is not None:
                                 return v
-            except Exception:
+            except (ValueError, SyntaxError, TypeError):
                 pass
 
     # 3) Try key=value / key: value regex
@@ -1354,6 +1354,46 @@ def audit_canvas_manifest_vectors(canvas_obj: Dict[str, Any], source_label: str)
     if not isinstance(canvas_obj, dict):
         return findings
 
+    _P10_CANVAS_HIT_SPECS: Tuple[Tuple[str, str, str], ...] = (
+        ("label_omission_hits", "STRIDED_CATEGORY_LABEL_OMISSION", "CRITICAL"),
+        ("raster_bypass_hits", "RASTER_PLOT_BYPASS", "CRITICAL"),
+        ("stat_graphics_hits", "STAT_GRAPHICS_VIOLATION", "CRITICAL"),
+        ("quiver_hits", "UNPHYSICAL_QUIVER_HARPOON_ARROWS", "CRITICAL"),
+        ("panel_order_hits", "PANEL_ORDER_OR_MISSING_TAG", "HIGH"),
+        ("semantic_polarity_hits", "SEMANTIC_POLARITY_VIOLATION", "CRITICAL"),
+    )
+
+    def _collect_p10_hits(container: Dict[str, Any], prefix: str = "") -> None:
+        for arr_key, default_rule, default_sev in _P10_CANVAS_HIT_SPECS:
+            raw_hits = container.get(arr_key)
+            if not isinstance(raw_hits, list) or not raw_hits:
+                continue
+            for item in raw_hits:
+                if isinstance(item, dict):
+                    r_name = str(item.get("rule") or default_rule).strip() or default_rule
+                    r_sev = str(item.get("severity") or default_sev).strip().upper() or default_sev
+                    r_det = str(
+                        item.get("detail")
+                        or item.get("message")
+                        or item.get("reason")
+                        or json.dumps(item, ensure_ascii=False)
+                    ).strip()
+                else:
+                    r_name = default_rule
+                    r_sev = default_sev
+                    r_det = str(item).strip() or f"Triggered {arr_key}"
+                findings.append(
+                    {
+                        "rule": r_name,
+                        "severity": r_sev,
+                        "file": source_label,
+                        "hit_array": arr_key,
+                        "detail": f"{prefix}{r_det}",
+                    }
+                )
+
+    _collect_p10_hits(canvas_obj)
+
     top_clip_hits = canvas_obj.get("clipping_hits") or []
     top_clip_cnt = int(canvas_obj.get("clipped_points_count") or 0)
     if top_clip_hits or top_clip_cnt > 0:
@@ -1374,6 +1414,7 @@ def audit_canvas_manifest_vectors(canvas_obj: Dict[str, Any], source_label: str)
         if not isinstance(ax_geom, dict):
             continue
         ax_id = str(ax_geom.get("ax_id") or ax_geom.get("label") or f"axes_{ax_idx}")
+        _collect_p10_hits(ax_geom, prefix=f"[{ax_id}] ")
         ax_clip_hits = ax_geom.get("clipping_hits") or []
         ax_clip_cnt = int(ax_geom.get("clipped_points_count") or 0)
         if ax_clip_hits or ax_clip_cnt > 0:
@@ -1793,5 +1834,359 @@ def run_auto_confounder_stress_gate(
         "sign_flip": sign_flip,
         "largest_unconfounded_stratum": stratum_info,
         "confounder_fragile": is_fragile,
+        "findings": findings,
+    }
+
+
+def _parse_direction_sign(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    fv = _to_float(val)
+    if fv is not None:
+        if fv > 1e-12:
+            return 1
+        if fv < -1e-12:
+            return -1
+        return 0
+    s = str(val).strip().lower()
+    if s in {"+", "pos", "positive", "up", "higher", "enriched", "increase", "increased", "greater", ">0"}:
+        return 1
+    if s in {"-", "neg", "negative", "down", "lower", "depleted", "decrease", "decreased", "less", "<0"}:
+        return -1
+    return None
+
+
+_SAP_UPGRADED_VERDICT_RE = re.compile(
+    r"^(?:confirmed|confirmed_robust|supported|partially_supported|rescued|validated|pass|significant)$",
+    re.IGNORECASE,
+)
+_SAP_CONFIRMED_STRICT_RE = re.compile(
+    r"^(?:confirmed|confirmed_robust|validated|pass)$",
+    re.IGNORECASE,
+)
+_SAP_REFUTED_RE = re.compile(
+    r"(?:refuted|opposite|sign_mismatch|contradicted|reversed|failed_direction)",
+    re.IGNORECASE,
+)
+_SAP_POST_HOC_TAG_RE = re.compile(
+    r"(?:post[_ -]?hoc|exploratory|subgroup[_ -]?rescue|unregistered)",
+    re.IGNORECASE,
+)
+_SINGLE_COHORT_METHOD_RE = re.compile(
+    r"(?:single[_ -]?cohort|unpooled|k\s*=\s*1|n/a|na|none|direct)",
+    re.IGNORECASE,
+)
+_STRAWMAN_MATCHING_CLAIM_RE = re.compile(
+    r"(?:matching\s+removed|removed\s+by\s+matching|confounded|attenuated\s+by\s+matching|"
+    r"signal\s+lost\s+after\s+matching|lost\s+after\s+matching|disappeared\s+after\s+matching|"
+    r"abolished\s+by\s+matching|eliminated\s+by\s+matching|explained\s+by\s+confounding)",
+    re.IGNORECASE,
+)
+
+
+def evaluate_sap_contract(
+    sap_contract_path: Path,
+    scorecard_table_path: Path,
+) -> Dict[str, Any]:
+    """Evaluate a pre-registered SAP contract JSON against a scorecard CSV/TSV."""
+    findings: List[Dict[str, Any]] = []
+    if not sap_contract_path.exists():
+        findings.append(
+            {
+                "rule": "SAP_CONTRACT_MISSING",
+                "severity": "CRITICAL",
+                "detail": f"SAP contract file not found: {sap_contract_path}",
+            }
+        )
+        return {"status": "REJECTED", "critical_count": 1, "high_count": 0, "rows_evaluated": 0, "findings": findings}
+    if not scorecard_table_path.exists():
+        findings.append(
+            {
+                "rule": "SCORECARD_TABLE_MISSING",
+                "severity": "CRITICAL",
+                "detail": f"Scorecard table not found: {scorecard_table_path}",
+            }
+        )
+        return {"status": "REJECTED", "critical_count": 1, "high_count": 0, "rows_evaluated": 0, "findings": findings}
+
+    try:
+        sap_obj = json.loads(sap_contract_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        findings.append(
+            {
+                "rule": "INVALID_SAP_CONTRACT_JSON",
+                "severity": "CRITICAL",
+                "detail": f"Failed to parse SAP contract JSON: {exc}",
+            }
+        )
+        return {"status": "REJECTED", "critical_count": 1, "high_count": 0, "rows_evaluated": 0, "findings": findings}
+
+    if not isinstance(sap_obj, dict):
+        findings.append(
+            {
+                "rule": "INVALID_SAP_CONTRACT_JSON",
+                "severity": "CRITICAL",
+                "detail": "SAP contract must be a JSON object",
+            }
+        )
+        return {"status": "REJECTED", "critical_count": 1, "high_count": 0, "rows_evaluated": 0, "findings": findings}
+
+    headers, rows = _read_table_rows(scorecard_table_path)
+    if not rows:
+        findings.append(
+            {
+                "rule": "EMPTY_SCORECARD_TABLE",
+                "severity": "CRITICAL",
+                "detail": f"Scorecard table '{scorecard_table_path.name}' contains zero rows",
+            }
+        )
+        return {"status": "REJECTED", "critical_count": 1, "high_count": 0, "rows_evaluated": 0, "findings": findings}
+
+    # Build expected direction map from SAP contract
+    expected_dir_by_id: Dict[str, int] = {}
+    default_expected_dir = _parse_direction_sign(sap_obj.get("expected_direction"))
+    for list_key in ("hypotheses", "endpoints", "primary_strata", "rules", "biomarkers"):
+        raw_items = sap_obj.get(list_key)
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                ident = str(
+                    item.get("id")
+                    or item.get("hypothesis_id")
+                    or item.get("endpoint")
+                    or item.get("biomarker")
+                    or item.get("name")
+                    or item.get("stratum")
+                    or ""
+                ).strip()
+                es = _parse_direction_sign(item.get("expected_direction") or item.get("direction") or item.get("expected_sign"))
+                if ident and es in (-1, 1):
+                    expected_dir_by_id[ident.lower()] = es
+        elif isinstance(raw_items, dict):
+            for k, v in raw_items.items():
+                if isinstance(v, dict):
+                    es = _parse_direction_sign(v.get("expected_direction") or v.get("direction") or v.get("expected_sign"))
+                else:
+                    es = _parse_direction_sign(v)
+                if es in (-1, 1):
+                    expected_dir_by_id[str(k).strip().lower()] = es
+
+    col_low_map = {h.strip().lower(): h for h in headers}
+    pooled_cols = [
+        h for h in headers
+        if h.strip().lower() in {
+            "pooled_effect", "meta_effect", "pooled_p", "meta_p",
+            "pooled_g", "meta_g", "pooled_hr", "pooled_or", "meta_beta", "pooled_beta",
+        }
+    ]
+    k_col = next(
+        (col_low_map[c] for c in ("k", "n_cohorts", "k_cohorts", "n_studies", "study_count") if c in col_low_map),
+        None,
+    )
+    meta_method_col = next(
+        (col_low_map[c] for c in ("meta_method", "pooling_method", "meta_model") if c in col_low_map),
+        None,
+    )
+
+    k1_pooled_rows: List[int] = []
+    k2_pooled_rows: List[int] = []
+    k1_unlabeled_rows: List[int] = []
+    k2_missing_method_rows: List[int] = []
+
+    for r_idx, row in enumerate(rows, start=2):
+        row_id = str(
+            _get_ci_field(row, ("hypothesis_id", "endpoint", "biomarker", "signature", "stratum", "name", "id"))
+            or f"row_{r_idx}"
+        ).strip()
+        final_verdict = str(
+            _get_ci_field(row, ("final_verdict", "scorecard_verdict", "verdict", "decision", "status")) or ""
+        ).strip()
+        primary_status = str(
+            _get_ci_field(row, ("primary_status", "primary_verdict", "sap_primary_verdict", "primary_result")) or ""
+        ).strip()
+        row_exp_dir = _parse_direction_sign(
+            _get_ci_field(row, ("expected_direction", "sap_expected_direction", "expected_sign"))
+        )
+        if row_exp_dir is None:
+            row_exp_dir = expected_dir_by_id.get(row_id.lower(), default_expected_dir)
+
+        obs_primary_sign = _parse_direction_sign(
+            _get_ci_field(
+                row,
+                (
+                    "primary_effect", "primary_beta", "primary_g", "primary_r",
+                    "primary_direction", "observed_direction", "pooled_effect", "meta_effect", "effect",
+                ),
+            )
+        )
+
+        # Rule 1: SAP_OPPOSITE_SIGN_RESCUED
+        is_opposite = (
+            bool(_SAP_REFUTED_RE.search(primary_status))
+            or (row_exp_dir in (-1, 1) and obs_primary_sign in (-1, 1) and (row_exp_dir * obs_primary_sign < 0))
+        )
+        if is_opposite and _SAP_UPGRADED_VERDICT_RE.match(final_verdict):
+            findings.append(
+                {
+                    "rule": "SAP_OPPOSITE_SIGN_RESCUED",
+                    "severity": "CRITICAL",
+                    "file": scorecard_table_path.name,
+                    "line": r_idx,
+                    "row_id": row_id,
+                    "detail": (
+                        f"Row '{row_id}' has opposite-sign/REFUTED primary result "
+                        f"(primary_status='{primary_status or 'OPPOSITE'}') yet final verdict is '{final_verdict}'"
+                    ),
+                }
+            )
+
+        # Rule 2: SAP_POST_HOC_CONFIRMED_FORBIDDEN
+        tag_vals = " ".join(
+            str(_get_ci_field(row, (k,)) or "")
+            for k in ("analysis_type", "analysis_tier", "sap_tier", "tier", "origin", "provenance", "tag", "category", "stratum_role", "notes")
+        )
+        is_post_hoc_flag = str(_get_ci_field(row, ("is_post_hoc", "post_hoc")) or "").strip().lower() in {"1", "true", "yes"}
+        if (is_post_hoc_flag or _SAP_POST_HOC_TAG_RE.search(tag_vals)) and _SAP_CONFIRMED_STRICT_RE.match(final_verdict):
+            findings.append(
+                {
+                    "rule": "SAP_POST_HOC_CONFIRMED_FORBIDDEN",
+                    "severity": "CRITICAL",
+                    "file": scorecard_table_path.name,
+                    "line": r_idx,
+                    "row_id": row_id,
+                    "detail": (
+                        f"Post-hoc/exploratory/subgroup-rescue row '{row_id}' cannot receive "
+                        f"confirmatory verdict '{final_verdict}'"
+                    ),
+                }
+            )
+
+        # Rule 3 & 4 tracking: MIXED_K1_IN_POOLED_COLUMN & MISSING_META_METHOD_DECLARATION
+        has_pooled_val = any(_to_float(row.get(pc)) is not None for pc in pooled_cols)
+        if has_pooled_val:
+            k_val = _to_float(row.get(k_col)) if k_col else None
+            mm_val = str(row.get(meta_method_col) or "").strip() if meta_method_col else ""
+            if k_val is not None:
+                if abs(k_val - 1.0) <= 1e-9:
+                    k1_pooled_rows.append(r_idx)
+                    if not (mm_val and _SINGLE_COHORT_METHOD_RE.search(mm_val)):
+                        k1_unlabeled_rows.append(r_idx)
+                elif k_val >= 2.0:
+                    k2_pooled_rows.append(r_idx)
+                    if not mm_val:
+                        k2_missing_method_rows.append(r_idx)
+            elif not mm_val:
+                k2_missing_method_rows.append(r_idx)
+
+    if k1_unlabeled_rows and k2_pooled_rows:
+        findings.append(
+            {
+                "rule": "MIXED_K1_IN_POOLED_COLUMN",
+                "severity": "CRITICAL",
+                "file": scorecard_table_path.name,
+                "line": k1_unlabeled_rows[0],
+                "detail": (
+                    f"Pooled/meta column(s) {pooled_cols} mix {len(k1_unlabeled_rows)} single-cohort (k=1) row(s) "
+                    f"with {len(k2_pooled_rows)} multi-cohort (k>=2) row(s) without separate column or explicit Meta_Method labeling"
+                ),
+            }
+        )
+
+    if k2_missing_method_rows:
+        findings.append(
+            {
+                "rule": "MISSING_META_METHOD_DECLARATION",
+                "severity": "HIGH",
+                "file": scorecard_table_path.name,
+                "line": k2_missing_method_rows[0],
+                "detail": (
+                    f"{len(k2_missing_method_rows)} pooled/meta row(s) lack a Meta_Method declaration "
+                    f"(e.g., DerSimonian-Laird, REML, Fixed-Effect IVW)"
+                ),
+            }
+        )
+
+    crit = sum(1 for f in findings if f["severity"] == "CRITICAL")
+    high = sum(1 for f in findings if f["severity"] == "HIGH")
+    return {
+        "status": "SAP-VERIFIED" if (crit == 0 and high == 0) else "REJECTED",
+        "critical_count": crit,
+        "high_count": high,
+        "rows_evaluated": len(rows),
+        "findings": findings,
+    }
+
+
+def verify_replication_baseline_parity(replication_table_path: Path) -> Dict[str, Any]:
+    """Detect strawman replication matching tables claiming matching removed a zero-baseline signal."""
+    findings: List[Dict[str, Any]] = []
+    if not replication_table_path.exists():
+        findings.append(
+            {
+                "rule": "REPLICATION_TABLE_MISSING",
+                "severity": "CRITICAL",
+                "detail": f"Replication table not found: {replication_table_path}",
+            }
+        )
+        return {"status": "REJECTED", "critical_count": 1, "rows_evaluated": 0, "findings": findings}
+
+    headers, rows = _read_table_rows(replication_table_path)
+    if not rows:
+        findings.append(
+            {
+                "rule": "EMPTY_REPLICATION_TABLE",
+                "severity": "CRITICAL",
+                "detail": f"Replication table '{replication_table_path.name}' contains zero rows",
+            }
+        )
+        return {"status": "REJECTED", "critical_count": 1, "rows_evaluated": 0, "findings": findings}
+
+    base_count_candidates = (
+        "unmatched_n_pos",
+        "baseline_n_pos",
+        "unmatched_events",
+        "unmatched_sig",
+        "pre_match_n_pos",
+        "pre_matching_events",
+        "n_pos_unmatched",
+        "baseline_events",
+    )
+    claim_text_candidates = (
+        "conclusion",
+        "interpretation",
+        "status",
+        "verdict",
+        "summary",
+        "finding",
+        "notes",
+    )
+
+    for r_idx, row in enumerate(rows, start=2):
+        base_n = _to_float(_get_ci_field(row, base_count_candidates))
+        if base_n is None or abs(base_n) > 1e-12:
+            continue
+        claim_blob = " ".join(str(_get_ci_field(row, (c,)) or "") for c in claim_text_candidates)
+        if _STRAWMAN_MATCHING_CLAIM_RE.search(claim_blob):
+            row_lbl = str(_get_ci_field(row, ("cohort", "endpoint", "biomarker", "signature", "stratum", "id")) or f"row_{r_idx}").strip()
+            findings.append(
+                {
+                    "rule": "STRAWMAN_ZERO_BASELINE_REPLICATION",
+                    "severity": "CRITICAL",
+                    "file": replication_table_path.name,
+                    "line": r_idx,
+                    "row_id": row_lbl,
+                    "detail": (
+                        f"Row '{row_lbl}' has 0 positive baseline/unmatched events ({int(round(base_n))}) "
+                        f"yet claims matching removed/confounded the signal ('{claim_blob.strip()[:120]}')"
+                    ),
+                }
+            )
+
+    crit = sum(1 for f in findings if f["severity"] == "CRITICAL")
+    return {
+        "status": "REPLICATION-PARITY-CLEAN" if crit == 0 else "REJECTED",
+        "critical_count": crit,
+        "rows_evaluated": len(rows),
         "findings": findings,
     }

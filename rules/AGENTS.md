@@ -1,26 +1,20 @@
-# Gewu (格物) — Constitutional Rules (`rules/AGENTS.md`)
+# Gewu (格物) — Constitutional Rules (`rules/AGENTS.md`, v2.0.0)
 
-These invariants govern all empirical discovery workflows managed by **格物 (`gewu`)** across the three-pillar research suite (**格物 `gewu` · 丹青 `danqing` · 文枢 `wenshu`**):
+Invariants for **格物 (`gewu`)** across **格物 `gewu` · 丹青 `danqing` · 文枢 `wenshu`** (`SUITE_INTEROP_CONTRACT_v3`):
 
-1. **Three-Pillar Single Authority (`SUITE_INTEROP_CONTRACT_v2`)**:
-   - **格物 (`gewu`)** owns `L0–L3` upstream truth (`DAY0_CONTRACT.md`, `FROZEN_MANIFEST.tsv`, `research_world.sqlite`, `CLAIMS_LEDGER.tsv`, `CITATIONS_VERIFIED.bib`, `evidence_bundle.json`), reverse cross-examination (`verify-evidence-binding --emit-release-seal`), and `audit-privacy`.
-   - **Never** draft manuscript prose, story blueprints, or `.docx` packages in `gewu` (delegate to **文枢 `wenshu`**), and **never** recolor figures or render publication layouts/tables (delegate to **丹青 `danqing`**).
-2. **Day-0 Measurement Physics & Unit-of-Inference Lock**:
-   - Before writing analytical code, initialize `00_governance/DAY0_CONTRACT.md` via `gewu_cli.py init` and inspect raw experimental manifests (chemistry, probe design, missingness, batch/arm collinearity).
-   - Declare `# UNIT_OF_INFERENCE: <true experimental unit>` in every statistical script; never treat nested observations (cells, spots, pixels, frames) as independent experimental units.
-3. **Track A vs. Track B Quarantine**:
-   - **Track A (`results/`)** obeys SHA-256 freezing (`freeze`) and shadow evaluation (`results_shadow/` + `shadow-diff` `< 5%` drift gate) before promoting changes.
-   - **Track B (`exploratory/`)** permits bounded hill-climbing (`sandbox-step`) with byte-exact auto-rollback on non-improvement and mandatory dead-end logging in `00_governance/RESEARCH_WIKI.md`.
-4. **Zero Fabrication & Anti-Hacking Invariants (`10` AST Rules)**:
-   - Never key numeric constants/offsets to treatment or method labels; never dilute tool outputs (`0.7 * mean + 0.3 * tool`) or inject silent non-zero `.get(...)` defaults; never fabricate synthetic draws (`rnorm`, `np.random.*`) outside `# SIMULATION_ONLY:`.
-   - Never stage primary datasets under `/tmp/...` (`EPHEMERAL_TMP_DATA_PATH`) or apply fixed cutoffs to within-sample z-scores (`WITHIN_UNIT_ZSCORE_THRESHOLD_TAUTOLOGY`); use cohort-pooled treatment-blind thresholds (`# COHORT_POOLED_THRESHOLD:`).
-   - Report honest null/negative findings (`mandatory_disclosure: true` in `CLAIMS_LEDGER.tsv` / `evidence_bundle.json`).
-5. **Tiered Evidence-Bound Verdicts (Zero Bare `"PASS"`)**:
-   - Author never certifies own code or verdicts (`author != reviewer`). Use explicit deterministic tiers: `STATIC-CLEAN`, `TABLES-CLEAN`, `PROVENANCE-INTACT`, `TRAJECTORY-CLEAN`, `ADMISSIBLE`, `CLAIMS-VERIFIED`, `SMOKE-TEST-CLEAN` / `CALIBRATION-VERIFIED`, or `REJECTED`. Reserve `SCIENTIFIC-PASS` exclusively for the human investigator.
-6. **Blind Arena & Pre-Release Privacy Audit**:
-   - Register all cohorts (`world-register-cohort`), blind-evaluate prior signatures and novel hypotheses identically (`blind-seal` -> 5 Kill-Shot Gates -> `blind-unseal`), lock prospective assays (`lock-assay`), and run `audit-privacy` before external release.
-7. **Zero Internal-Audit Vocabulary Leakage into Public Artifacts**:
-   - Never allow internal Gewu/prosecutor governance tokens (`(Honest)`, `Honest Limitations`, `slide-floor honesty`, `Kill-Shot`, `Prosecutor`, `Anti-Leniency`, `Track1..7`, `Clean7`, `Admissible`, `Shadow`) to leak into public figure labels, plot legends, slide titles, table headers, or downstream **文枢 (`wenshu`)** manuscript prose (enforced by `verify-evidence-binding` and `audit-privacy --check-public-jargon`).
-   - Pass curated module/score provenance metadata (`custom_literature_curated` vs `platform_builtin`, plus biological/assay omission reasons for any absent features) via `curated_modules_provenance[]` in `evidence_bundle.json` to **丹青 (`danqing`)** and **文枢 (`wenshu`)**.
-8. **Post-Run Empirical Validity, Dimensional Commensurability & Single-Release Parity**:
-   - `TABLES-CLEAN` does not guarantee biological validity: verify non-collapsed posteriors (no `1/K` prior collapse), keep empty-stratum statistics as `NaN` (never `0.0` or `p=1.0` dilution), enforce dimensional unit commensurability on floor/threshold comparisons (`abs(delta_host) <= abs(delta_nonhost)` when marked `ABOVE` floor), use non-circular benchmark ranking criteria, and maintain single-release table/ROI homogeneity (`superseded_identifiers[]`).
+1. **Law 0 — Non-Sufficiency of Green Lights, Design Card & Fresh-Eyes Cap**:
+   - `STATIC-CLEAN`, `TABLES-CLEAN`, and `RELEASE-SEALED` are necessary checks, never sufficient proof of formula or biological validity (embedded `static_clean_disclaimer` in every `gewu.release_seal.v2.0`).
+   - Lock `FORMULA_AND_DESIGN_CARD.json` (`formula_spec`, `contrast_matrix`, `unit_of_inference`, `dof_formula`, `multiple_testing_family`, `frozen_sap_decision_rules`, distinct `author_session_fp != reviewer_session_fp`) before complex inference (`--design-card`).
+   - When `--reviewer-round > 3`, require a fresh-session `--logic-audit-verdict` (`REVIEWER_FATIGUE_FRESH_EYES_REQUIRED`).
+2. **Three-Pillar Single Authority**:
+   - **格物 (`gewu`)** owns `L0–L3` truth (`DAY0_CONTRACT.md`, `FROZEN_MANIFEST.tsv`, `research_world.sqlite`, `CLAIMS_LEDGER.tsv`, `CITATIONS_VERIFIED.bib`, `evidence_bundle.json`), `verify-evidence-binding --emit-release-seal`, and `audit-privacy`. Delegate prose/decks to **文枢 (`wenshu`)** and figures/tables to **丹青 (`danqing`)**.
+3. **Day-0 Measurement Physics, Unit-of-Inference & Track Quarantine**:
+   - Initialize `00_governance/DAY0_CONTRACT.md` via `gewu_cli.py init` and declare `# UNIT_OF_INFERENCE: <unit>` in every statistical script; code `dof` and tests must match the declared unit (`COMMENT_VS_CODE_UNIT_MISMATCH`).
+   - Track A (`results/`) uses SHA-256 `freeze` + `shadow-diff` (`< 5%`); Track B (`exploratory/`) uses `sandbox-step` auto-rollback + `RESEARCH_WIKI.md`.
+4. **Zero Fabrication, Anti-Cosplay & Deep Statistical Logic (Python, R & Shell)**:
+   - Forbid group-keyed constants, score dilution blends, silent `.get()` defaults, synthetic draws outside `# SIMULATION_ONLY:`, `/tmp` paths, within-unit z-score cutoffs, `|| true` audit suppression, and `/tmp` symlink evasion in `.sh`/`.pbs`.
+   - Forbid `SILENT_EXCEPTION_SWALLOW`, `DEAD_METHOD_OR_WEIGHT_COSPLAY`, `SILENT_UNCORRECTED_FALLBACK`, unanchored `FUZZY_ENTITY_REGEX_MATCH`, `INVALID_STOUFFER_ON_FISHER_Z`, `UNALIGNED_SHARD_PCA_CONCAT`, `CONTRAST_DESIGN_MATRIX_ALIAS`, `GENE_LEVEL_ULM_PSEUDOREPLICATION`, `DOUBLE_CENSORED_ZERO_DELTA_OLS`, `POST_HOC_SAP_SUBGROUP_RESCUE`, and `NON_DETERMINISTIC_PYTHON_HASH`.
+5. **Tables, SAP, Replication Parity & Non-Vacuous Binding**:
+   - Enforce table Rules 1–11 (`ZERO_VARIANCE_METRIC`, `DUPLICATE_SENSITIVITY_COLUMN`, `LOCAL_ONLY_SUBGROUP_FDR`, `LOW_COUNT_SUPPORT_FRAGILITY`, `BULK_SCRNA_ECOLOGICAL_DISCORDANCE`), `--sap-contract` + `--scorecard-table`, `--replication-table` (`STRAWMAN_ZERO_BASELINE_REPLICATION`), Danqing P10 `.canvas.json` hits, and `VACUOUS_EVIDENCE_BINDING` (`claims_used_count >= 1`).
+6. **Tiered Verdicts, Blind Arena & Public Voice Firewall**:
+   - Never output bare `"PASS"` or self-certify (`author != reviewer`); reserve `SCIENTIFIC-PASS` for the human investigator. Run `blind-seal`/`blind-unseal`, `lock-assay`, and `audit-privacy --check-public-jargon` to block internal governance tokens and superseded IDs from public artifacts.

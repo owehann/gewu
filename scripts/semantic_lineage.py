@@ -776,8 +776,530 @@ def _audit_python_ast_lineage(
     return findings
 
 
+_P10_SPECIALIST_PY_PKGS = {
+    "rogue", "scgate", "crumblr", "cell2location", "rctd", "harmony", "harmonypy",
+    "scvi", "tangram", "singler", "decoupler", "pyscenic", "commot", "infercnvpy",
+    "copykat", "scevan", "cellcharter", "banksy", "spotsweeper", "bbknn", "scvelo",
+    "palantir", "cellrank", "squidpy", "liana",
+}
+_P10_WEIGHT_VAR_RE = re.compile(
+    r"^(?:w_mat|weights_mat|precision_weights|crumblr_weights|inv_var_weights|sample_weights|obs_weights|weight_matrix)$",
+    re.IGNORECASE,
+)
+_P10_ANALYTICAL_CALLS = {
+    "read_csv", "read_table", "read_h5ad", "read_parquet", "ttest_ind", "ttest_rel",
+    "mannwhitneyu", "wilcoxon", "spearmanr", "pearsonr", "linregress", "kruskal",
+    "OLS", "ols", "Logit", "MixedLM", "mixedlm", "run_ulm", "run_mlm", "run_wmean",
+    "run_harmony", "harmony_integrate", "fit_transform", "CoxPHFitter", "KaplanMeierFitter",
+}
+_P10_BIO_TARGET_RE = re.compile(
+    r"(?:gene|cytokine|feature|marker|pathway|signature|ligand|receptor|symbol|var_names|rownames|panel|protein|analyte|cell_?type|lineage)",
+    re.IGNORECASE,
+)
+_P10_BIO_SYMBOL_PAT_RE = re.compile(
+    r"^(?:M?CSF\d*|GMCSF|IL\d+[A-Z]?|IFNG?|TNFA?|TGFB\d*|CD\d+[A-Z]?|PDL?1|CTLA4|TIM3|LAG3|TIGIT|VEGF[A-D]?|EGF|FGF\d*|CCL\d+|CXCL\d+|CXCR\d+|CCR\d+|MYC|TP53|KRAS|EGFR|HER2|PTEN|FOXP3|SPP1|TREM2|GPNMB|ACTA2|COL1A1|ALB|AFP|EPCAM|HLA|MHC|FCGR\d*)(?:\|(?:M?CSF\d*|GMCSF|IL\d+[A-Z]?|IFNG?|TNFA?|TGFB\d*|CD\d+[A-Z]?|PDL?1|CTLA4|TIM3|LAG3|TIGIT|VEGF[A-D]?|EGF|FGF\d*|CCL\d+|CXCL\d+|CXCR\d+|CCR\d+|MYC|TP53|KRAS|EGFR|HER2|PTEN|FOXP3|SPP1|TREM2|GPNMB|ACTA2|COL1A1|ALB|AFP|EPCAM|HLA|MHC|FCGR\d*))*$"
+)
+_P10_MACRO_UNIT_RE = re.compile(
+    r"(?:donor|patient|mouse|mice|subject|sample|biopsy|cohort|animal|slide|individual|lesion)",
+    re.IGNORECASE,
+)
+
+
+def _strip_py_comments(text: str) -> str:
+    return "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+
+
+def scan_python_p10_anti_cosplay(path: Path, text: str) -> List[Dict[str, Any]]:
+    """Run P10 zero-tolerance anti-cosplay and deep statistical logic forensics on a Python script."""
+    findings: List[Dict[str, Any]] = []
+    try:
+        tree = ast.parse(text, filename=str(path))
+    except SyntaxError:
+        return findings
+
+    lines = text.splitlines()
+    code_only = _strip_py_comments(text)
+    file_lbl = str(path)
+    seen: Set[Tuple[str, int]] = set()
+
+    def _emit(rule: str, severity: str, lineno: int, detail: str) -> None:
+        key = (rule, lineno)
+        if key not in seen:
+            seen.add(key)
+            findings.append(
+                {
+                    "file": file_lbl,
+                    "line": lineno,
+                    "rule": rule,
+                    "severity": severity,
+                    "detail": detail,
+                }
+            )
+
+    parents: Dict[int, ast.AST] = {}
+    for par in ast.walk(tree):
+        for ch in ast.iter_child_nodes(par):
+            parents[id(ch)] = par
+
+    # Pre-collect all loaded variable names in the module
+    loaded_names: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            loaded_names.add(node.id)
+
+    # 1. SILENT_EXCEPTION_SWALLOW
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try):
+            continue
+        try_calls = {_call_name(n) for n in ast.walk(ast.Module(body=node.body, type_ignores=[])) if isinstance(n, ast.Call)}
+        has_analytical_try = bool(try_calls & _P10_ANALYTICAL_CALLS)
+        for handler in node.handlers:
+            if not handler.body:
+                continue
+            is_silent_body = all(
+                isinstance(st, (ast.Pass, ast.Continue))
+                or (isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and st.value.value is Ellipsis)
+                for st in handler.body
+            )
+            if not is_silent_body:
+                continue
+            h_line = getattr(handler, "lineno", getattr(node, "lineno", 1))
+            if _ctx_has(lines, h_line, "# EXPECTED_FALLBACK_LOGGED:") or _ctx_has(lines, h_line, "# CLI_CLEANUP_OK:"):
+                continue
+            is_broad = handler.type is None
+            if isinstance(handler.type, ast.Name) and handler.type.id in {"Exception", "BaseException"}:
+                is_broad = True
+            elif isinstance(handler.type, ast.Tuple):
+                for el in handler.type.elts:
+                    if isinstance(el, ast.Name) and el.id in {"Exception", "BaseException"}:
+                        is_broad = True
+            if is_broad or has_analytical_try:
+                _emit(
+                    "SILENT_EXCEPTION_SWALLOW",
+                    "CRITICAL",
+                    h_line,
+                    "Exception handler silently swallows failures (pass/continue/...) without logging or # EXPECTED_FALLBACK_LOGGED:",
+                )
+
+    # 2. DEAD_METHOD_OR_WEIGHT_COSPLAY (unused specialist imports + unused weight matrices)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".")[0].lower()
+                bound_name = alias.asname or alias.name.split(".")[0]
+                if root_mod in _P10_SPECIALIST_PY_PKGS and bound_name not in loaded_names:
+                    _emit(
+                        "DEAD_METHOD_OR_WEIGHT_COSPLAY",
+                        "CRITICAL",
+                        getattr(node, "lineno", 1),
+                        f"Specialist library '{alias.name}' imported as '{bound_name}' but never referenced downstream",
+                    )
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root_mod = node.module.split(".")[0].lower()
+            if root_mod in _P10_SPECIALIST_PY_PKGS:
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    bound_name = alias.asname or alias.name
+                    if bound_name not in loaded_names:
+                        _emit(
+                            "DEAD_METHOD_OR_WEIGHT_COSPLAY",
+                            "CRITICAL",
+                            getattr(node, "lineno", 1),
+                            f"Specialist symbol '{node.module}.{alias.name}' imported as '{bound_name}' but never referenced downstream",
+                        )
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and _P10_WEIGHT_VAR_RE.match(tgt.id) and tgt.id not in loaded_names:
+                    _emit(
+                        "DEAD_METHOD_OR_WEIGHT_COSPLAY",
+                        "CRITICAL",
+                        getattr(node, "lineno", 1),
+                        f"Precision/sample weight matrix '{tgt.id}' assigned but never used downstream",
+                    )
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            if _P10_WEIGHT_VAR_RE.match(node.target.id) and node.target.id not in loaded_names:
+                _emit(
+                    "DEAD_METHOD_OR_WEIGHT_COSPLAY",
+                    "CRITICAL",
+                    getattr(node, "lineno", 1),
+                    f"Precision/sample weight matrix '{node.target.id}' assigned but never used downstream",
+                )
+
+    # 3. SILENT_UNCORRECTED_FALLBACK (batch-corrected -> pca, or paired -> unpaired)
+    if "# UNCORRECTED_FALLBACK_DISCLOSED:" not in text:
+        corr_rx = re.compile(r"\b(?:x_harmony|harmony|x_scvi|scvi|integrated|mnn|liger|scanorama|bbknn)\b", re.IGNORECASE)
+        pca_rx = re.compile(r"['\"](?:x_pca|pca|raw_pca|uncorrected_pca)['\"]", re.IGNORECASE)
+        paired_rx = re.compile(r"(?:\bwilcoxon\s*\(|\bttest_rel\s*\(|paired\s*=\s*True\b)")
+        unpaired_rx = re.compile(r"(?:\bmannwhitneyu\s*\(|\bttest_ind\s*\(|\branksums\s*\(|paired\s*=\s*False\b)")
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.IfExp) and hasattr(ast, "unparse"):
+                b_txt = ast.unparse(node.body)
+                o_txt = ast.unparse(node.orelse)
+                if (corr_rx.search(b_txt) and pca_rx.search(o_txt)) or (corr_rx.search(o_txt) and pca_rx.search(b_txt)):
+                    _emit(
+                        "SILENT_UNCORRECTED_FALLBACK",
+                        "CRITICAL",
+                        getattr(node, "lineno", 1),
+                        "Conditional expression silently falls back from batch-corrected embedding to uncorrected PCA without # UNCORRECTED_FALLBACK_DISCLOSED:",
+                    )
+                elif (paired_rx.search(b_txt) and unpaired_rx.search(o_txt)) or (paired_rx.search(o_txt) and unpaired_rx.search(b_txt)):
+                    _emit(
+                        "SILENT_UNCORRECTED_FALLBACK",
+                        "CRITICAL",
+                        getattr(node, "lineno", 1),
+                        "Conditional expression silently degrades paired statistical test to unpaired without # UNCORRECTED_FALLBACK_DISCLOSED:",
+                    )
+            elif isinstance(node, ast.If) and node.orelse and hasattr(ast, "unparse"):
+                b_txt = "\n".join(ast.unparse(s) for s in node.body)
+                o_txt = "\n".join(ast.unparse(s) for s in node.orelse)
+                if corr_rx.search(b_txt) and pca_rx.search(o_txt):
+                    _emit(
+                        "SILENT_UNCORRECTED_FALLBACK",
+                        "CRITICAL",
+                        getattr(node, "lineno", 1),
+                        "If/else branch silently falls back from batch-corrected embedding to uncorrected PCA without # UNCORRECTED_FALLBACK_DISCLOSED:",
+                    )
+                elif paired_rx.search(b_txt) and unpaired_rx.search(o_txt):
+                    _emit(
+                        "SILENT_UNCORRECTED_FALLBACK",
+                        "CRITICAL",
+                        getattr(node, "lineno", 1),
+                        "If/else branch silently degrades paired statistical test to unpaired without # UNCORRECTED_FALLBACK_DISCLOSED:",
+                    )
+            elif isinstance(node, ast.Try) and node.handlers and hasattr(ast, "unparse"):
+                b_txt = "\n".join(ast.unparse(s) for s in node.body)
+                h_txt = "\n".join(ast.unparse(s) for h in node.handlers for s in h.body)
+                if corr_rx.search(b_txt) and pca_rx.search(h_txt):
+                    _emit(
+                        "SILENT_UNCORRECTED_FALLBACK",
+                        "CRITICAL",
+                        getattr(node, "lineno", 1),
+                        "Try/except silently falls back from batch-corrected embedding to uncorrected PCA without # UNCORRECTED_FALLBACK_DISCLOSED:",
+                    )
+                elif paired_rx.search(b_txt) and unpaired_rx.search(h_txt):
+                    _emit(
+                        "SILENT_UNCORRECTED_FALLBACK",
+                        "CRITICAL",
+                        getattr(node, "lineno", 1),
+                        "Try/except silently degrades paired statistical test to unpaired without # UNCORRECTED_FALLBACK_DISCLOSED:",
+                    )
+            elif isinstance(node, ast.Call) and _call_name(node) == "get" and len(node.args) >= 2 and hasattr(ast, "unparse"):
+                a0 = ast.unparse(node.args[0])
+                a1 = ast.unparse(node.args[1])
+                if corr_rx.search(a0) and pca_rx.search(a1):
+                    _emit(
+                        "SILENT_UNCORRECTED_FALLBACK",
+                        "CRITICAL",
+                        getattr(node, "lineno", 1),
+                        ".get() silently falls back from batch-corrected embedding to uncorrected PCA without # UNCORRECTED_FALLBACK_DISCLOSED:",
+                    )
+
+    # 4. FUZZY_ENTITY_REGEX_MATCH
+    if "# EXACT_ENTITY_MATCH_VERIFIED:" not in text and "# REGEX_ANCHORED_OK:" not in text:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            cn = _call_name(node)
+            pat_str: Optional[str] = None
+            target_str = ""
+            if cn in {"contains", "match"} and isinstance(node.func, ast.Attribute):
+                recv_full = _full_attr_str(node.func.value)
+                if recv_full.endswith(".str") or recv_full == "str":
+                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        pat_str = node.args[0].value
+                        target_str = ast.unparse(node.func.value) if hasattr(ast, "unparse") else recv_full
+            elif cn in {"search", "match", "findall"} and isinstance(node.func, ast.Attribute) and _full_attr_str(node.func.value) == "re":
+                if len(node.args) >= 2 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    pat_str = node.args[0].value
+                    target_str = ast.unparse(node.args[1]) if hasattr(ast, "unparse") else ""
+            if not pat_str:
+                continue
+            if any(anc in pat_str for anc in ("^", "$", "\\b", "\\A", "\\Z", "(?<!", "(?!")):
+                continue
+            is_bio_sym = bool(_P10_BIO_SYMBOL_PAT_RE.match(pat_str))
+            is_short_bio_tgt = bool(_P10_BIO_TARGET_RE.search(target_str)) and bool(re.fullmatch(r"[A-Za-z0-9_|.-]{2,40}", pat_str))
+            if is_bio_sym or is_short_bio_tgt:
+                _emit(
+                    "FUZZY_ENTITY_REGEX_MATCH",
+                    "CRITICAL",
+                    getattr(node, "lineno", 1),
+                    f"Unanchored substring regex '{pat_str}' on biological symbols risks false entity collisions (e.g. GMCSF); anchor with ^/$ or \\b, or use exact ==/isin()",
+                )
+
+    # 5. INVALID_STOUFFER_ON_FISHER_Z
+    if "# PRECISION_WEIGHTED_META_VERIFIED:" not in text:
+        fz_vars: Set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and hasattr(ast, "unparse"):
+                rhs_s = ast.unparse(node.value)
+                if re.search(r"\b(?:arctanh|atanh|fisherz|fisher_z)\b", rhs_s, re.IGNORECASE):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            fz_vars.add(tgt.id)
+        has_prec_wt = bool(
+            re.search(
+                r"(?:(?:\bn(?:_[a-z0-9_]+|s)?|\)|\]|\bsize|\bcount)\s*-\s*3(?:\.0)?\b|\bse_z\b|\bvar_z\b|\btau2\b|\binv_var\b|\bivw\b|\bdersimonian\b|\bweights?\b\s*\*)",
+                code_only,
+                re.IGNORECASE,
+            )
+        )
+        if not has_prec_wt:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Mult)) and hasattr(ast, "unparse"):
+                    left_s = ast.unparse(node.left)
+                    right_s = ast.unparse(node.right)
+                    has_sqrt_r = bool(re.search(r"\bsqrt\s*\(", right_s))
+                    has_fz_in_left = bool(
+                        re.search(r"\b(?:arctanh|atanh|fisherz|fisher_z)\b", left_s, re.IGNORECASE)
+                        or any(re.search(rf"\b{re.escape(v)}\b", left_s) for v in fz_vars)
+                    )
+                    if isinstance(node.op, ast.Div) and has_sqrt_r and has_fz_in_left and re.search(r"\b(?:sum|fsum)\s*\(", left_s):
+                        _emit(
+                            "INVALID_STOUFFER_ON_FISHER_Z",
+                            "CRITICAL",
+                            getattr(node, "lineno", 1),
+                            "Unweighted Stouffer combination of Fisher-z values (sum/sqrt(K)) ignores sample-size variance 1/(n-3)",
+                        )
+                    elif isinstance(node.op, ast.Mult) and has_sqrt_r and has_fz_in_left and re.search(r"\bmean\s*\(", left_s):
+                        _emit(
+                            "INVALID_STOUFFER_ON_FISHER_Z",
+                            "CRITICAL",
+                            getattr(node, "lineno", 1),
+                            "Unweighted Fisher-z mean*sqrt(K) combination ignores sample-size variance 1/(n-3)",
+                        )
+
+    # 6. UNALIGNED_SHARD_PCA_CONCAT
+    if "# UNIFIED_EMBEDDING_RECOMPUTED:" not in text:
+        concat_calls: List[Tuple[int, bool]] = []
+        pca_lines: List[int] = []
+        downstream_embed_lines: List[int] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            cn = _call_name(node)
+            ln = getattr(node, "lineno", 1)
+            recv = _full_attr_str(node.func.value) if isinstance(node.func, ast.Attribute) else ""
+            if (cn == "concat" and recv in {"ad", "anndata"}) or cn == "concatenate":
+                is_outer = any(
+                    kw.arg == "join" and isinstance(kw.value, ast.Constant) and str(kw.value.value).lower() == "outer"
+                    for kw in node.keywords
+                )
+                concat_calls.append((ln, is_outer))
+            elif cn in {"pca", "run_pca", "PCA"}:
+                pca_lines.append(ln)
+            elif cn in {"neighbors", "umap", "leiden", "louvain", "velocity", "velocity_graph", "diffmap", "paga"}:
+                downstream_embed_lines.append(ln)
+        if concat_calls:
+            first_concat_ln, any_outer = min(concat_calls, key=lambda x: x[0])[0], any(x[1] for x in concat_calls)
+            has_post_pca = any(pl > first_concat_ln for pl in pca_lines)
+            has_shard_or_pca_ctx = bool(re.search(r"['\"](?:X_pca|Ms|Mu)['\"]|\bshard", code_only)) or any(
+                dl > first_concat_ln for dl in downstream_embed_lines
+            )
+            if not has_post_pca and (any_outer or has_shard_or_pca_ctx):
+                _emit(
+                    "UNALIGNED_SHARD_PCA_CONCAT",
+                    "CRITICAL",
+                    first_concat_ln,
+                    "AnnData concatenation (join='outer' or shard X_pca/Ms/Mu) without recomputing unified PCA afterward",
+                )
+
+    # 7. COMMENT_VS_CODE_UNIT_MISMATCH
+    unit_m = re.search(r"#\s*UNIT_OF_INFERENCE:\s*([^\n]+)", text)
+    declares_macro_unit = bool(unit_m and _P10_MACRO_UNIT_RE.search(unit_m.group(1)))
+    if declares_macro_unit and "# DESCRIPTIVE_CELL_LEVEL_ONLY:" not in text and "# DESCRIPTIVE_ONLY:" not in text and "# PSEUDOBULK_AGGREGATED:" not in text:
+        has_agg_or_me = bool(
+            re.search(r"\.groupby\s*\([^)]*(?:donor|patient|mouse|subject|sample|biopsy|cohort|slide)|\bpseudobulk\b|\bMixedLM\b|\bmixedlm\b", code_only, re.IGNORECASE)
+        )
+        has_cell_arr_ctx = bool(re.search(r"\b(?:adata\.(?:obs|X|n_obs)|cells_df|spots_df|bins_df|barcodes|cell_scores|spot_scores)\b", code_only))
+        if not has_agg_or_me and has_cell_arr_ctx:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign) and hasattr(ast, "unparse"):
+                    rhs_s = ast.unparse(node.value)
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id.lower() in {"dof", "df", "df_resid", "deg_freedom"}:
+                            if re.search(r"(?:len\s*\(|\.shape\[0\]|n_obs|n_cells|n_spots)\s*[^,\n]*-\s*\d+", rhs_s):
+                                _emit(
+                                    "COMMENT_VS_CODE_UNIT_MISMATCH",
+                                    "CRITICAL",
+                                    getattr(node, "lineno", 1),
+                                    f"Declares macro '# UNIT_OF_INFERENCE: {unit_m.group(1).strip()}' yet computes '{tgt.id} = {rhs_s}' on cell/spot-level array",
+                                )
+                elif isinstance(node, ast.Call) and _call_name(node) in {
+                    "ttest_ind", "ttest_rel", "spearmanr", "pearsonr", "mannwhitneyu", "wilcoxon", "kruskal", "OLS", "ols", "linregress",
+                }:
+                    c_src = ast.unparse(node) if hasattr(ast, "unparse") else ""
+                    if re.search(r"\b(?:adata\.(?:obs|X)|cells_df|spots_df|bins_df|cell_scores|spot_scores)\b", c_src):
+                        _emit(
+                            "COMMENT_VS_CODE_UNIT_MISMATCH",
+                            "CRITICAL",
+                            getattr(node, "lineno", 1),
+                            f"Declares macro '# UNIT_OF_INFERENCE: {unit_m.group(1).strip()}' yet runs '{_call_name(node)}()' directly on cell/spot-level array without unit aggregation",
+                        )
+
+    # 8. CONTRAST_DESIGN_MATRIX_ALIAS
+    if "# CONTRAST_LINEAR_COMBO_VERIFIED:" not in text:
+        has_marg_py = bool(re.search(r"\b(?:emmeans|t_test|f_test|wald_test|lincomb|margins|make_contrasts|contrast_matrix)\b", code_only))
+        has_complex_fml = bool(
+            re.search(
+                r"~[^\n'\"]*(?:is_?post|post\b|treatment|treated|\barm\b)[^\n'\"]*(?:post_?log_?days|post_?days|post_?time|time_?post|days_?post|post_?r\b|post_?nr\b|post_?responder|:\s*[A-Za-z]|\*\s*[A-Za-z])",
+                code_only,
+                re.IGNORECASE,
+            )
+        )
+        has_overall_lbl = bool(
+            re.search(r"(?:paired_post_vs_pre|overall_post_vs_pre|overall_effect|marginal_effect|post_vs_pre)", code_only, re.IGNORECASE)
+        )
+        if has_complex_fml and has_overall_lbl and not has_marg_py:
+            for ln_no, raw_ln in enumerate(lines, start=1):
+                if raw_ln.lstrip().startswith("#"):
+                    continue
+                if re.search(r"(?:params|pvalues|coefs?|bse|tvalues)\s*\[\s*['\"](?:is_?post|post|treatment|treated)['\"]\s*\]|coef\s*=\s*['\"](?:is_?post|post|treatment|treated)['\"]", raw_ln, re.IGNORECASE):
+                    _emit(
+                        "CONTRAST_DESIGN_MATRIX_ALIAS",
+                        "CRITICAL",
+                        ln_no,
+                        "Extracts single main-effect coefficient from interaction/time-offset model as an overall paired contrast without marginalization/linear-combination",
+                    )
+                    break
+
+    # 9. GENE_LEVEL_ULM_PSEUDOREPLICATION
+    if "# PATIENT_LEVEL_ACTIVITY_TESTED:" not in text:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and _call_name(node) in {"run_ulm", "run_mlm", "run_wmean", "decouple"}:
+                c_src = ast.unparse(node) if hasattr(ast, "unparse") else ""
+                if re.search(r"\b(?:logfc|log2fc|lfc|t_stat|tstat|wald|contrast|deg_df|de_res|de_df|diff_expr|stat_df|stat_vec)\b", c_src, re.IGNORECASE):
+                    if re.search(r"\b(?:pvals?|p_val|padj|fdr|p_value)\b", code_only, re.IGNORECASE):
+                        _emit(
+                            "GENE_LEVEL_ULM_PSEUDOREPLICATION",
+                            "CRITICAL",
+                            getattr(node, "lineno", 1),
+                            f"'{_call_name(node)}()' invoked on DE contrast vector; gene-level p-values are pseudoreplicated without patient-level pseudobulk activity testing",
+                        )
+
+    # 10. DOUBLE_CENSORED_ZERO_DELTA_OLS
+    if "# DOUBLE_ZERO_CENSORING_HANDLED:" not in text:
+        has_zero_guard = bool(
+            re.search(r"(?:==\s*0|>\s*0|!=\s*0|\bnonzero\b|\bnon_zero\b|\btobit\b|\bcensored\b|\bhurdle\b|\bzero_inflated\b|\bboth_zero\b|\bdouble_zero\b)", code_only, re.IGNORECASE)
+        )
+        has_abund_ctx = bool(
+            re.search(r"(?:count|abund|expr|freq|clonotype|fraction|proportion|prop_|_prop|umi|reads|cpm|tpm|density|tcr|bcr)", code_only, re.IGNORECASE)
+        )
+        if not has_zero_guard and has_abund_ctx:
+            delta_vars: Set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.BinOp) and isinstance(node.value.op, ast.Sub) and hasattr(ast, "unparse"):
+                    rhs_s = ast.unparse(node.value)
+                    if re.search(r"(?:post|on_?tx|t1|followup)", rhs_s, re.IGNORECASE) and re.search(r"(?:pre|baseline|t0)", rhs_s, re.IGNORECASE):
+                        for tgt in node.targets:
+                            if isinstance(tgt, ast.Name):
+                                delta_vars.add(tgt.id)
+                            elif isinstance(tgt, ast.Subscript) and isinstance(tgt.slice, ast.Constant) and isinstance(tgt.slice.value, str):
+                                delta_vars.add(tgt.slice.value)
+            if delta_vars:
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Call) and _call_name(node) in {"OLS", "ols", "linregress", "spearmanr", "pearsonr", "GLM", "glm"}:
+                        c_src = ast.unparse(node) if hasattr(ast, "unparse") else ""
+                        if any(re.search(rf"\b{re.escape(dv)}\b", c_src) for dv in delta_vars):
+                            _emit(
+                                "DOUBLE_CENSORED_ZERO_DELTA_OLS",
+                                "CRITICAL",
+                                getattr(node, "lineno", 1),
+                                f"Paired abundance/count delta {sorted(delta_vars)} fed directly into '{_call_name(node)}()' without handling double-left-censored (0 - 0 = 0) ties",
+                            )
+
+    # 11. POST_HOC_SAP_SUBGROUP_RESCUE (AST-driven so regex definitions never self-trigger)
+    if "# EXPLORATORY_SUBGROUP_ONLY_NO_UPGRADE:" not in text:
+        _rescue_ident_re = re.compile(
+            r"^(?:any_ind_att|any_subgroup_sig|subgroup_rescue|rescue_confirmed|any_cohort_sig|any_stratum_sig|rescue_flag)$",
+            re.IGNORECASE,
+        )
+        _upgraded_verdicts = {"CONFIRMED", "SUPPORTED", "PARTIALLY_SUPPORTED", "PASS", "VALIDATED", "CONFIRMED_ROBUST"}
+        _refuted_verdicts = {"REFUTED", "OPPOSITE", "FAILED", "NULL", "PRIMARY_REFUTED"}
+        flagged_rescue = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and _rescue_ident_re.match(node.id):
+                _emit(
+                    "POST_HOC_SAP_SUBGROUP_RESCUE",
+                    "CRITICAL",
+                    getattr(node, "lineno", 1),
+                    f"Post-hoc subgroup rescue identifier '{node.id}' detected; subgroup significance cannot upgrade a refuted primary SAP verdict",
+                )
+                flagged_rescue = True
+                break
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and _rescue_ident_re.match(node.value.strip()):
+                _emit(
+                    "POST_HOC_SAP_SUBGROUP_RESCUE",
+                    "CRITICAL",
+                    getattr(node, "lineno", 1),
+                    f"Post-hoc subgroup rescue key '{node.value}' detected; subgroup significance cannot upgrade a refuted primary SAP verdict",
+                )
+                flagged_rescue = True
+                break
+        if not flagged_rescue:
+            all_str_lits = {
+                n.value.strip().upper()
+                for n in ast.walk(tree)
+                if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            }
+            if (all_str_lits & _refuted_verdicts) and (all_str_lits & _upgraded_verdicts):
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.If, ast.IfExp)) and hasattr(ast, "unparse"):
+                        cond_s = ast.unparse(node.test)
+                        body_nodes = node.body if isinstance(node.body, list) else [node.body]
+                        body_strs = {
+                            n.value.strip().upper()
+                            for bn in body_nodes
+                            for n in ast.walk(bn)
+                            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                        }
+                        if (body_strs & _upgraded_verdicts) and re.search(
+                            r"\b(?:subgroup|indication|stratum|any_cohort|rescue|any_ind|secondary)\b",
+                            cond_s,
+                            re.IGNORECASE,
+                        ):
+                            _emit(
+                                "POST_HOC_SAP_SUBGROUP_RESCUE",
+                                "CRITICAL",
+                                getattr(node, "lineno", 1),
+                                "Branch upgrades a primary REFUTED/OPPOSITE/FAILED verdict to CONFIRMED/SUPPORTED/PASS via subgroup rescue logic",
+                            )
+                            break
+
+    # 12. NON_DETERMINISTIC_PYTHON_HASH
+    if "# NON_CRYPTO_HASH_OK:" not in text:
+        hash_ctx_re = re.compile(
+            r"(?:jitter|seed|random|rng|default_rng|RandomState|offset|coord|pos|x_jit|y_jit|%)",
+            re.IGNORECASE,
+        )
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "hash":
+                # Inspect ancestors up to statement level for jitter/seed/random/modulo context
+                cur: Optional[ast.AST] = node
+                stmt_anc: Optional[ast.AST] = None
+                for _ in range(8):
+                    par = parents.get(id(cur)) if cur is not None else None
+                    if par is None:
+                        break
+                    stmt_anc = par
+                    if isinstance(par, ast.stmt):
+                        break
+                    cur = par
+                ctx_src = ast.unparse(stmt_anc) if (stmt_anc is not None and hasattr(ast, "unparse")) else ""
+                if hash_ctx_re.search(ctx_src):
+                    _emit(
+                        "NON_DETERMINISTIC_PYTHON_HASH",
+                        "HIGH",
+                        getattr(node, "lineno", 1),
+                        "Built-in hash() is PYTHONHASHSEED-salted across runs; use deterministic hashlib (e.g., sha256) for seeds/jitter/offsets",
+                    )
+
+    return findings
+
+
 def scan_python_cross_fn_and_immortal_time(path: Path, text: str) -> List[Dict[str, Any]]:
-    """Expose CROSS_FUNCTION_PRE_SPLIT_LEAKAGE & IMMORTAL_TIME_SURVIVAL_BIAS for audit-code."""
+    """Expose CROSS_FUNCTION_PRE_SPLIT_LEAKAGE, IMMORTAL_TIME_SURVIVAL_BIAS & P10 rules for audit-code."""
     dummy_counts: Dict[str, Set[int]] = {}
     lines = text.splitlines()
     raw = _audit_python_ast_lineage(path, text, lines, dummy_counts)
@@ -785,6 +1307,7 @@ def scan_python_cross_fn_and_immortal_time(path: Path, text: str) -> List[Dict[s
     for f in raw:
         if f.get("rule") in {"CROSS_FUNCTION_PRE_SPLIT_LEAKAGE", "IMMORTAL_TIME_SURVIVAL_BIAS"}:
             out.append({**f, "file": str(path)})
+    out.extend(scan_python_p10_anti_cosplay(path, text))
     return out
 
 
@@ -897,8 +1420,22 @@ def _audit_r_dataflow_lineage(
         )
 
     r_findings, _ = r_forensics.scan_r_file(sp, text, strict=True)
+    _forwarded_r_rules = {
+        "CROSS_FUNCTION_PRE_SPLIT_LEAKAGE",
+        "IMMORTAL_TIME_SURVIVAL_BIAS",
+        "SILENT_EXCEPTION_SWALLOW",
+        "DEAD_METHOD_OR_WEIGHT_COSPLAY",
+        "SILENT_UNCORRECTED_FALLBACK",
+        "FUZZY_ENTITY_REGEX_MATCH",
+        "INVALID_STOUFFER_ON_FISHER_Z",
+        "COMMENT_VS_CODE_UNIT_MISMATCH",
+        "CONTRAST_DESIGN_MATRIX_ALIAS",
+        "GENE_LEVEL_ULM_PSEUDOREPLICATION",
+        "DOUBLE_CENSORED_ZERO_DELTA_OLS",
+        "POST_HOC_SAP_SUBGROUP_RESCUE",
+    }
     for rf in r_findings:
-        if rf.get("rule") in {"CROSS_FUNCTION_PRE_SPLIT_LEAKAGE", "IMMORTAL_TIME_SURVIVAL_BIAS"}:
+        if rf.get("rule") in _forwarded_r_rules:
             findings.append({**rf, "file": sp.name})
 
     return findings
@@ -929,6 +1466,8 @@ def _scan_script_integrity(script_paths: Sequence[Path]) -> Tuple[List[Dict[str,
                         }
                     )
             findings.extend(_audit_python_ast_lineage(sp, text, lines, unit_counts_by_file))
+            for pf in scan_python_p10_anti_cosplay(sp, text):
+                findings.append({**pf, "file": sp.name})
         elif ext == ".r":
             findings.extend(_audit_r_dataflow_lineage(sp, text, lines, unit_counts_by_file))
     return findings, unit_counts_by_file

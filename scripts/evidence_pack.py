@@ -56,6 +56,21 @@ SCHEMA_VERSION_V1_1 = "gewu.evidence_bundle.v1.1"
 SCHEMA_VERSION_V2_0 = "gewu.evidence_bundle.v2.0"
 SUPPORTED_BUNDLE_SCHEMAS: Tuple[str, ...] = (SCHEMA_VERSION, SCHEMA_VERSION_V1_1, SCHEMA_VERSION_V2_0)
 RELEASE_SEAL_SCHEMA = "gewu.release_seal.v2.0"
+STATIC_CLEAN_DISCLAIMER = (
+    "STATIC-CLEAN, TABLES-CLEAN, and RELEASE-SEALED verify necessary schema, provenance, and forensic gates only; "
+    "they do not substitute for formula/design-matrix inspection or fresh-eyes scientific logic review "
+    "(SUITE_INTEROP_CONTRACT_v3 Law 0)."
+)
+DESIGN_CARD_REQUIRED_FIELDS: Tuple[str, ...] = (
+    "formula_spec",
+    "contrast_matrix",
+    "unit_of_inference",
+    "dof_formula",
+    "multiple_testing_family",
+    "frozen_sap_decision_rules",
+    "author_session_fp",
+    "reviewer_session_fp",
+)
 DEFECT_TICKET_SCHEMA = "suite.defect_ticket.v1.1"
 ROCRATE_CONTEXT = "https://w3id.org/ro/crate/1.1/context"
 DANQING_CERT_SCHEMA = "danqing.fidelity_certificate.v1.0"
@@ -193,7 +208,7 @@ def _candidate_claim_value_tokens(claim: Dict[str, Any], extra_formats: Sequence
                     cands.append(format(int(round(fval)), fmt))
                 else:
                     cands.append(format(fval, fmt))
-            except Exception:
+            except (ValueError, TypeError):
                 pass
         for c in cands:
             if c and c not in seen:
@@ -1193,7 +1208,7 @@ def cmd_export_evidence_pack(
     to_float: Callable[[Any], Optional[float]],
     sha256_file: Callable[[Path], str],
     verify_freeze_manifest: Callable[[Path, Path], Dict[str, Any]],
-    version: str = "1.5.0",
+    version: str = "2.0.0",
 ) -> int:
     proj = Path(args.project_dir).resolve()
     ledger_p = Path(args.ledger).resolve() if args.ledger else (proj / "00_governance" / "CLAIMS_LEDGER.tsv").resolve()
@@ -2056,7 +2071,7 @@ def cmd_verify_evidence_binding(
                     try:
                         t_obj = json.loads(txt)
                         claims_used.update(_extract_claim_ids_from_titles(t_obj))
-                    except Exception:
+                    except (json.JSONDecodeError, ValueError):
                         pass
             deck_files.append((rel_lbl, txt))
 
@@ -2078,6 +2093,111 @@ def cmd_verify_evidence_binding(
     unknown_used = sorted(cid for cid in claims_used if cid not in bundle_claim_ids)
     if unknown_used:
         defects.append({"rule": "UNKNOWN_CLAIMS_REFERENCED", "detail": f"Claims absent from evidence bundle: {unknown_used}"})
+
+    # P10 Vacuous Evidence Binding Gate
+    has_deliverable = bool(
+        args.template
+        or args.compiled
+        or args.manifest
+        or (getattr(args, "deck_dirs", None) or [])
+        or (getattr(args, "figures_dir", None) or [])
+    )
+    if has_deliverable and len(bundle_claim_ids) >= 1 and len(claims_used) == 0:
+        defects.append(
+            {
+                "rule": "VACUOUS_EVIDENCE_BINDING",
+                "severity": "CRITICAL",
+                "detail": (
+                    f"Audited deliverable(s) bound 0 of {len(bundle_claim_ids)} bundle claim(s) "
+                    "(claims_used_count == 0); fail-closed against vacuous binding"
+                ),
+            }
+        )
+
+    # P10 SAP Contract & Scorecard Gate
+    sap_contract_arg = getattr(args, "sap_contract", None)
+    scorecard_arg = getattr(args, "scorecard_table", None)
+    if sap_contract_arg or scorecard_arg:
+        if not (sap_contract_arg and scorecard_arg):
+            defects.append(
+                {
+                    "rule": "SAP_CONTRACT_INPUT_MISSING",
+                    "severity": "CRITICAL",
+                    "detail": "Both --sap-contract and --scorecard-table are required together for SAP contract verification",
+                }
+            )
+        else:
+            sap_res = recompute_oracle.evaluate_sap_contract(
+                Path(sap_contract_arg).resolve(),
+                Path(scorecard_arg).resolve(),
+            )
+            defects.extend(sap_res.get("findings") or [])
+
+    # P10 Replication Baseline Parity Gate
+    rep_table_arg = getattr(args, "replication_table", None)
+    if rep_table_arg:
+        rep_res = recompute_oracle.verify_replication_baseline_parity(Path(rep_table_arg).resolve())
+        defects.extend(rep_res.get("findings") or [])
+
+    # P10 Pre-Compute FORMULA_AND_DESIGN_CARD.json Gate
+    design_card_author_fp = ""
+    design_card_reviewer_fp = ""
+    design_card_arg = getattr(args, "design_card", None)
+    if design_card_arg:
+        dc_p = Path(design_card_arg).resolve()
+        if not dc_p.exists():
+            defects.append(
+                {
+                    "rule": "MISSING_OR_INVALID_DESIGN_CARD",
+                    "severity": "CRITICAL",
+                    "detail": f"Pre-compute design card missing: {dc_p.name}",
+                }
+            )
+        else:
+            try:
+                dc_obj = json.loads(dc_p.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError) as exc:
+                dc_obj = None
+                defects.append(
+                    {
+                        "rule": "MISSING_OR_INVALID_DESIGN_CARD",
+                        "severity": "CRITICAL",
+                        "detail": f"Invalid JSON in design card '{dc_p.name}': {exc}",
+                    }
+                )
+            if isinstance(dc_obj, dict):
+                missing_dc_fields: List[str] = []
+                for req_k in DESIGN_CARD_REQUIRED_FIELDS:
+                    val = dc_obj.get(req_k)
+                    if val is None or (isinstance(val, (str, list, dict)) and len(val) == 0):
+                        missing_dc_fields.append(req_k)
+                if missing_dc_fields:
+                    defects.append(
+                        {
+                            "rule": "MISSING_OR_INVALID_DESIGN_CARD",
+                            "severity": "CRITICAL",
+                            "detail": f"Design card '{dc_p.name}' missing required non-empty field(s): {missing_dc_fields}",
+                        }
+                    )
+                else:
+                    design_card_author_fp = str(dc_obj.get("author_session_fp") or "").strip()
+                    design_card_reviewer_fp = str(dc_obj.get("reviewer_session_fp") or "").strip()
+                    if design_card_author_fp == design_card_reviewer_fp:
+                        defects.append(
+                            {
+                                "rule": "DESIGN_CARD_SELF_SIGNED",
+                                "severity": "CRITICAL",
+                                "detail": "FORMULA_AND_DESIGN_CARD.json author_session_fp equals reviewer_session_fp",
+                            }
+                        )
+            elif dc_obj is not None:
+                defects.append(
+                    {
+                        "rule": "MISSING_OR_INVALID_DESIGN_CARD",
+                        "severity": "CRITICAL",
+                        "detail": f"Design card '{dc_p.name}' must be a JSON object",
+                    }
+                )
 
     # Live Canvas-Vector Geometry Oracle across all .canvas.json manifests
     for c_lbl, c_obj in canvas_manifests:
@@ -2296,6 +2416,97 @@ def cmd_verify_evidence_binding(
                     }
                 )
 
+    # P10 Fresh-Eyes Multi-Round Reviewer Fatigue Cap (reviewer_round > 3)
+    reviewer_round = int(getattr(args, "reviewer_round", 1) or 1)
+    logic_verdict_arg = getattr(args, "logic_audit_verdict", None)
+    if reviewer_round > 3:
+        author_fps = {
+            x for x in (
+                str((bundle.get("producer") or {}).get("author_session_fp") or "").strip(),
+                design_card_author_fp,
+            )
+            if x
+        }
+        prior_reviewer_fps = {
+            x for x in (
+                session_fp(sealer_cid) if sealer_cid else "",
+                design_card_reviewer_fp,
+            )
+            if x
+        }
+        if not logic_verdict_arg:
+            defects.append(
+                {
+                    "rule": "REVIEWER_FATIGUE_FRESH_EYES_REQUIRED",
+                    "severity": "CRITICAL",
+                    "detail": (
+                        f"reviewer_round={reviewer_round} > 3 requires an independent --logic-audit-verdict "
+                        "from a fresh session distinct from author and iterative reviewer"
+                    ),
+                }
+            )
+        else:
+            lv_p = Path(logic_verdict_arg).resolve()
+            if not lv_p.exists():
+                defects.append(
+                    {
+                        "rule": "REVIEWER_FATIGUE_FRESH_EYES_REQUIRED",
+                        "severity": "CRITICAL",
+                        "detail": f"Logic audit verdict file missing: {lv_p.name}",
+                    }
+                )
+            else:
+                lv_raw = lv_p.read_text(encoding="utf-8", errors="replace").strip()
+                lv_fp = ""
+                lv_status = ""
+                lv_iter_fp = ""
+                if lv_p.suffix.lower() == ".json" or lv_raw.startswith("{"):
+                    try:
+                        lv_obj = json.loads(lv_raw)
+                        if isinstance(lv_obj, dict):
+                            lv_fp = str(lv_obj.get("logic_audit_session_fp") or "").strip()
+                            lv_status = str(lv_obj.get("status") or lv_obj.get("verdict") or lv_obj.get("tier") or "").strip()
+                            lv_iter_fp = str(lv_obj.get("iterative_reviewer_session_fp") or lv_obj.get("reviewer_session_fp") or "").strip()
+                    except json.JSONDecodeError:
+                        lv_fp = ""
+                else:
+                    m_lfp = re.search(r"logic_audit_session_fp\s*[:=]\s*`?([A-Za-z0-9._-]+)`?", lv_raw, re.IGNORECASE)
+                    if m_lfp:
+                        lv_fp = m_lfp.group(1).strip()
+                    m_irfp = re.search(r"iterative_reviewer_session_fp\s*[:=]\s*`?([A-Za-z0-9._-]+)`?", lv_raw, re.IGNORECASE)
+                    if m_irfp:
+                        lv_iter_fp = m_irfp.group(1).strip()
+                    v_sec = _extract_verdict_section(lv_raw)
+                    for cand_st in ("REJECTED", "INADMISSIBLE", "ADMISSIBLE", "CLEAN", "LOGIC-AUDIT-CLEAN", "STATIC-CLEAN", "CLAIMS-VERIFIED"):
+                        if re.search(rf"\b{re.escape(cand_st)}\b", v_sec, re.IGNORECASE):
+                            lv_status = cand_st
+                            break
+                if lv_iter_fp:
+                    prior_reviewer_fps.add(lv_iter_fp)
+                ok_statuses = {"CLEAN", "ADMISSIBLE", "LOGIC-AUDIT-CLEAN", "STATIC-CLEAN", "CLAIMS-VERIFIED"}
+                if not lv_fp or lv_status.upper() not in ok_statuses:
+                    defects.append(
+                        {
+                            "rule": "REVIEWER_FATIGUE_FRESH_EYES_REQUIRED",
+                            "severity": "CRITICAL",
+                            "detail": (
+                                f"Logic audit verdict '{lv_p.name}' must provide a valid logic_audit_session_fp "
+                                f"and CLEAN/ADMISSIBLE status (got status='{lv_status or 'MISSING'}')"
+                            ),
+                        }
+                    )
+                elif lv_fp in author_fps or lv_fp in prior_reviewer_fps:
+                    defects.append(
+                        {
+                            "rule": "REVIEWER_FATIGUE_FRESH_EYES_REQUIRED",
+                            "severity": "CRITICAL",
+                            "detail": (
+                                "Logic audit verdict logic_audit_session_fp is not distinct from "
+                                "author_session_fp and reviewer_session_fp"
+                            ),
+                        }
+                    )
+
     emit_tickets_arg = getattr(args, "emit_defect_tickets", None)
     if emit_tickets_arg and defects:
         et_p = Path(emit_tickets_arg).resolve()
@@ -2361,6 +2572,7 @@ def cmd_verify_evidence_binding(
             "claims_total": len(bundle_claim_ids),
             "claims_used_count": len(claims_used),
             "canvas_manifests_verified": len(canvas_manifests),
+            "static_clean_disclaimer": STATIC_CLEAN_DISCLAIMER,
         }
         seal_obj["seal_sha256"] = canonical_payload_sha256(seal_obj, "seal_sha256")
         seal_p.parent.mkdir(parents=True, exist_ok=True)

@@ -675,7 +675,7 @@ def parse_r_tokens(path: Path, text: str, r_parser: str = "auto") -> Tuple[List[
             try:
                 toks, err = _tokenize_treesitter(text)
                 return toks, "tree-sitter", err
-            except Exception:
+            except (OSError, RuntimeError, ValueError):
                 pass
         toks, err = _tokenize_fallback(text)
         return toks, "fallback", err
@@ -687,13 +687,13 @@ def parse_r_tokens(path: Path, text: str, r_parser: str = "auto") -> Tuple[List[
         try:
             toks, err = _tokenize_rscript(path)
             return toks, "rscript", err
-        except Exception:
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
             pass
     if _HAS_TREE_SITTER_R:
         try:
             toks, err = _tokenize_treesitter(text)
             return toks, "tree-sitter", err
-        except Exception:
+        except (OSError, RuntimeError, ValueError):
             pass
     toks, err = _tokenize_fallback(text)
     return toks, "fallback", err
@@ -1723,5 +1723,409 @@ def scan_r_file(
                         ),
                     }
                 )
+
+    # P10 Zero-Tolerance Anti-Cosplay & Deep Statistical Logic Rules (R)
+    code_only_lines: List[Tuple[int, str]] = []
+    for ln_idx, raw_ln in enumerate(text.splitlines(), start=1):
+        stripped_ln = raw_ln.lstrip()
+        if not stripped_ln.startswith("#"):
+            code_only_lines.append((ln_idx, raw_ln))
+    code_joined = "\n".join(ln for _, ln in code_only_lines)
+
+    # P10-R1: SILENT_EXCEPTION_SWALLOW
+    if "# EXPECTED_FALLBACK_LOGGED:" not in comment_text:
+        for c in calls:
+            if c.name == "tryCatch":
+                err_toks = c.kwargs.get("error") or []
+                err_txt = _tokens_text(err_toks)
+                if err_toks and re.search(
+                    r"function\s*\([^)]*\)\s*(?:NULL|NA|NA_real_|NA_character_|invisible\s*\(\s*NULL\s*\)|\{\s*(?:NULL|NA)?\s*\})\s*$",
+                    err_txt,
+                ):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": c.line,
+                            "rule": "SILENT_EXCEPTION_SWALLOW",
+                            "severity": "CRITICAL",
+                            "detail": "tryCatch() silently swallows errors returning NULL/NA/empty block without logging or # EXPECTED_FALLBACK_LOGGED:",
+                        }
+                    )
+
+    # P10-R2: DEAD_METHOD_OR_WEIGHT_COSPLAY
+    _r_specialist_pkg_syms: Dict[str, Set[str]] = {
+        "rogue": {"rogue", "se_fun", "entropy", "ent_res", "matr.filter", "rogue_plot", "calculate_rogue"},
+        "scgate": {"scgate", "gating_model", "get_scgatedb", "plot_ucell_scores"},
+        "crumblr": {"crumblr", "dream", "treetest", "crumblr_fit"},
+        "cell2location": {"cell2location"},
+        "rctd": {"create.rctd", "run.rctd", "spatialrna", "reference", "rctd"},
+        "spacexr": {"create.rctd", "run.rctd", "spatialrna", "reference"},
+        "harmony": {"runharmony", "harmonymatrix", "harmony"},
+        "harmonypy": {"run_harmony", "harmonypy"},
+        "scvi": {"scvi"},
+        "tangram": {"tangram"},
+        "singler": {"singler", "trainsingler", "classifysingler"},
+        "decoupler": {"run_ulm", "run_mlm", "run_wmean", "decouple", "get_collectri", "get_progeny"},
+        "pyscenic": {"pyscenic"},
+        "commot": {"commot"},
+        "infercnv": {"createinfercnvobject", "run", "infercnv"},
+        "infercnvpy": {"infercnvpy"},
+        "copykat": {"copykat"},
+        "scevan": {"pipelinecna", "multisamplecomparisonclonalcn", "scevan"},
+        "cellcharter": {"cellcharter"},
+        "banksy": {"runbanksy", "computebanksy", "runbanksypca", "banksy"},
+        "spotsweeper": {"localoutliers", "findartifacts", "spotsweeper"},
+        "dreamlet": {"processassays", "dreamlet", "aggregatetopseudobulk"},
+        "variancepartition": {"dream", "fitextractvarpartmodel", "voomwithdreamweights"},
+    }
+    non_lib_call_names = {c.name.lower() for c in calls if c.name not in {"library", "require", "requireNamespace"}}
+    non_lib_pkgs = {c.pkg.lower() for c in calls if c.pkg}
+    for c in calls:
+        if c.name in {"library", "require", "requireNamespace"} and c.args:
+            pkg_raw = _unquote(_tokens_text(c.args[0]).strip())
+            pkg_low = pkg_raw.lower()
+            if pkg_low in _r_specialist_pkg_syms:
+                expected_syms = _r_specialist_pkg_syms[pkg_low]
+                used = (
+                    pkg_low in non_lib_pkgs
+                    or bool(non_lib_call_names & expected_syms)
+                    or any(pkg_low in cn for cn in non_lib_call_names)
+                )
+                if not used:
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": c.line,
+                            "rule": "DEAD_METHOD_OR_WEIGHT_COSPLAY",
+                            "severity": "CRITICAL",
+                            "detail": f"Specialist package '{pkg_raw}' loaded via {c.name}() but never referenced downstream",
+                        }
+                    )
+
+    _r_weight_var_re = re.compile(
+        r"^(?:w_mat|weights_mat|precision_weights|crumblr_weights|inv_var_weights|sample_weights|obs_weights|weight_matrix)$",
+        re.IGNORECASE,
+    )
+    for a in assigns:
+        if _r_weight_var_re.match(a.target):
+            used_after = any(
+                t.kind == "IDENT" and t.text == a.target and t.line > a.line
+                for t in tokens
+            ) or any(
+                t.kind == "IDENT" and t.text == a.target
+                for a2 in assigns
+                if a2.line != a.line
+                for t in a2.rhs_tokens
+            )
+            if not used_after:
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": a.line,
+                        "rule": "DEAD_METHOD_OR_WEIGHT_COSPLAY",
+                        "severity": "CRITICAL",
+                        "detail": f"Weight matrix '{a.target}' assigned at line {a.line} is never referenced downstream",
+                    }
+                )
+
+    # P10-R3: SILENT_UNCORRECTED_FALLBACK
+    if "# UNCORRECTED_FALLBACK_DISCLOSED:" not in comment_text:
+        _corr_red_re = re.compile(r"\b(?:harmony|x_harmony|scvi|x_scvi|integrated|mnn|liger|scanorama|cca)\b", re.IGNORECASE)
+        _raw_pca_re = re.compile(r"['\"](?:pca|x_pca|uncorrected_pca|raw_pca)['\"]|\bRunPCA\b", re.IGNORECASE)
+        for c in calls:
+            if c.name in {"ifelse", "if_else", "tryCatch"}:
+                c_txt = _tokens_text(c.raw_tokens)
+                if _corr_red_re.search(c_txt) and _raw_pca_re.search(c_txt):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": c.line,
+                            "rule": "SILENT_UNCORRECTED_FALLBACK",
+                            "severity": "CRITICAL",
+                            "detail": f"'{c.name}()' silently falls back from batch-corrected reduction to uncorrected PCA without # UNCORRECTED_FALLBACK_DISCLOSED:",
+                        }
+                    )
+                elif re.search(r"paired\s*=\s*(?:TRUE|T)\b", c_txt) and re.search(r"paired\s*=\s*(?:FALSE|F)\b", c_txt):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": c.line,
+                            "rule": "SILENT_UNCORRECTED_FALLBACK",
+                            "severity": "CRITICAL",
+                            "detail": f"'{c.name}()' silently falls back from paired=TRUE to paired=FALSE without # UNCORRECTED_FALLBACK_DISCLOSED:",
+                        }
+                    )
+        # Multi-line if/else reduction or paired fallback
+        for m_fb in re.finditer(
+            r"\bif\s*\([^\n]*?(?:harmony|scvi|integrated|mnn|liger)[^\n]*?\)\s*\{?[^{}]*?\belse\b[^{}]*?(?:['\"](?:pca|x_pca)['\"]|RunPCA)",
+            code_joined,
+            re.IGNORECASE | re.DOTALL,
+        ):
+            fb_line = code_joined[: m_fb.start()].count("\n") + 1
+            findings.append(
+                {
+                    "file": str(path),
+                    "line": fb_line,
+                    "rule": "SILENT_UNCORRECTED_FALLBACK",
+                    "severity": "CRITICAL",
+                    "detail": "Conditional branch silently falls back from batch-corrected embedding to uncorrected PCA without # UNCORRECTED_FALLBACK_DISCLOSED:",
+                }
+            )
+        for m_pf in re.finditer(
+            r"paired\s*=\s*(?:TRUE|T)\b[^{}]{0,240}\belse\b[^{}]{0,240}paired\s*=\s*(?:FALSE|F)\b",
+            code_joined,
+            re.DOTALL,
+        ):
+            pf_line = code_joined[: m_pf.start()].count("\n") + 1
+            findings.append(
+                {
+                    "file": str(path),
+                    "line": pf_line,
+                    "rule": "SILENT_UNCORRECTED_FALLBACK",
+                    "severity": "CRITICAL",
+                    "detail": "Paired statistical test silently degrades to unpaired (paired=FALSE) in else branch without # UNCORRECTED_FALLBACK_DISCLOSED:",
+                }
+            )
+
+    # P10-R4: FUZZY_ENTITY_REGEX_MATCH
+    if "# EXACT_ENTITY_MATCH_VERIFIED:" not in comment_text and "# REGEX_ANCHORED_OK:" not in comment_text:
+        _bio_target_re = re.compile(
+            r"(?:gene|cytokine|feature|marker|pathway|signature|ligand|receptor|symbol|rownames|colnames|var_names|panel|protein|analyte|cell_?type|lineage)",
+            re.IGNORECASE,
+        )
+        _bio_symbol_pat_re = re.compile(
+            r"^(?:M?CSF\d*|GMCSF|IL\d+[A-Z]?|IFNG?|TNFA?|TGFB\d*|CD\d+[A-Z]?|PDL?1|CTLA4|TIM3|LAG3|TIGIT|VEGF[A-D]?|EGF|FGF\d*|CCL\d+|CXCL\d+|CXCR\d+|CCR\d+|MYC|TP53|KRAS|EGFR|HER2|PTEN|FOXP3|SPP1|TREM2|GPNMB|ACTA2|COL1A1|ALB|AFP|EPCAM|HLA|MHC|FCGR\d*)(?:\|(?:M?CSF\d*|GMCSF|IL\d+[A-Z]?|IFNG?|TNFA?|TGFB\d*|CD\d+[A-Z]?|PDL?1|CTLA4|TIM3|LAG3|TIGIT|VEGF[A-D]?|EGF|FGF\d*|CCL\d+|CXCL\d+|CXCR\d+|CCR\d+|MYC|TP53|KRAS|EGFR|HER2|PTEN|FOXP3|SPP1|TREM2|GPNMB|ACTA2|COL1A1|ALB|AFP|EPCAM|HLA|MHC|FCGR\d*))*$"
+        )
+        for c in calls:
+            if c.name not in {"grep", "grepl", "str_detect", "regexpr"}:
+                continue
+            fixed_toks = c.kwargs.get("fixed") or []
+            if any(t.text in {"TRUE", "T"} for t in fixed_toks):
+                continue
+            pat_toks = c.kwargs.get("pattern") or (c.args[1] if c.name == "str_detect" and len(c.args) >= 2 else (c.args[0] if c.args else []))
+            tgt_toks = c.kwargs.get("x") or c.kwargs.get("string") or (c.args[0] if c.name == "str_detect" and c.args else (c.args[1] if len(c.args) >= 2 else c.pipe_lhs))
+            if len(pat_toks) != 1 or pat_toks[0].kind != "STRING":
+                continue
+            pat_str = _unquote(pat_toks[0].text)
+            if not pat_str or any(anc in pat_str for anc in ("^", "$", "\\b", "\\<", "\\>", "(?<!", "(?!")):
+                continue
+            tgt_txt = _tokens_text(tgt_toks)
+            is_bio_sym = bool(_bio_symbol_pat_re.match(pat_str))
+            is_short_bio_target = bool(_bio_target_re.search(tgt_txt)) and bool(re.fullmatch(r"[A-Za-z0-9_|.-]{2,40}", pat_str))
+            if is_bio_sym or is_short_bio_target:
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": c.line,
+                        "rule": "FUZZY_ENTITY_REGEX_MATCH",
+                        "severity": "CRITICAL",
+                        "detail": f"Unanchored substring regex {c.name}('{pat_str}', ...) risks false biological entity collisions (e.g. GMCSF); anchor with ^/$ or \\b, or use exact %in%/==",
+                    }
+                )
+
+    # P10-R5: INVALID_STOUFFER_ON_FISHER_Z
+    if "# PRECISION_WEIGHTED_META_VERIFIED:" not in comment_text:
+        has_fisher_z = bool(re.search(r"\b(?:atanh|fisherz|fisher_z)\b", code_joined, re.IGNORECASE))
+        has_precision_wt = bool(
+            re.search(
+                r"(?:(?:\bn(?:_[a-z0-9_]+|s)?|\)|\]|\bsize|\bcount)\s*-\s*3(?:\.0)?\b|\bse_z\b|\bvar_z\b|\btau2\b|\brma\s*\(|\bmetacor\s*\(|\bivw\b)",
+                code_joined,
+                re.IGNORECASE,
+            )
+        )
+        if has_fisher_z and not has_precision_wt:
+            for ln_no, raw_ln in code_only_lines:
+                if re.search(
+                    r"sum\s*\((?:[^()]|\([^()]*\))*(?:atanh|fisherz|fisher_z|\bfz\b|\bz_vals?\b|\bz\b)(?:[^()]|\([^()]*\))*\)\s*/\s*sqrt\s*\(",
+                    raw_ln,
+                    re.IGNORECASE,
+                ) or re.search(
+                    r"mean\s*\((?:[^()]|\([^()]*\))*(?:atanh|fisherz|fisher_z|\bfz\b)(?:[^()]|\([^()]*\))*\)\s*\*\s*sqrt\s*\(",
+                    raw_ln,
+                    re.IGNORECASE,
+                ):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": ln_no,
+                            "rule": "INVALID_STOUFFER_ON_FISHER_Z",
+                            "severity": "CRITICAL",
+                            "detail": "Unweighted Stouffer combination of Fisher-z values (sum/sqrt(K)) ignores sample-size variance 1/(n-3)",
+                        }
+                    )
+                    break
+
+    # P10-R6: COMMENT_VS_CODE_UNIT_MISMATCH
+    if declares_subject_unit and not has_desc_only and "# DESCRIPTIVE_CELL_LEVEL_ONLY:" not in comment_text:
+        has_pb_r = any(c.name in _AGGREGATION_FUNCS for c in calls) or (
+            any(c.name == "group_by" for c in calls) and any(c.name in {"summarise", "summarize"} for c in calls)
+        )
+        has_me_r = any(
+            c.name in {"lmer", "glmer", "glmmTMB", "lme"} and any(t.text == "|" for t in c.raw_tokens)
+            for c in calls
+        )
+        all_id_r = {t.text for t in tokens if t.kind in {"IDENT", "FUNC_CALL"}}
+        has_cell_r = bool(all_id_r & _CELL_CONSTRUCT_TOKENS) or bool(
+            re.search(r"\b(?:cells_df|spots_df|bins_df|cell_scores|spot_scores)\b|@meta\.data", code_joined)
+        )
+        if not has_pb_r and not has_me_r and has_cell_r:
+            for a in assigns:
+                if a.target.lower() in {"dof", "df", "df_resid", "deg_freedom"}:
+                    rt = _tokens_text(a.rhs_tokens)
+                    if re.search(r"(?:nrow|length|ncol)\s*\([^)]*(?:meta\.data|coldata|cells|spots|bins|seu|sce|expr)[^)]*\)\s*-\s*\d+", rt, re.IGNORECASE):
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": a.line,
+                                "rule": "COMMENT_VS_CODE_UNIT_MISMATCH",
+                                "severity": "CRITICAL",
+                                "detail": f"Declares subject-level # UNIT_OF_INFERENCE yet computes degrees of freedom '{a.target}' on cell/spot-level rows",
+                            }
+                        )
+            for c in calls:
+                if c.name in {"cor.test", "lm", "wilcox.test", "t.test"}:
+                    ct = _tokens_text(c.raw_tokens)
+                    if re.search(r"(?:meta\.data|coldata|cells_df|spots_df|bins_df|SingleCellExperiment|GetAssayData|FetchData)", ct, re.IGNORECASE):
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": c.line,
+                                "rule": "COMMENT_VS_CODE_UNIT_MISMATCH",
+                                "severity": "CRITICAL",
+                                "detail": f"Declares subject-level # UNIT_OF_INFERENCE yet runs '{c.name}()' directly on cell/spot/bin-level data without pseudobulk aggregation",
+                            }
+                        )
+
+    # P10-R7: CONTRAST_DESIGN_MATRIX_ALIAS
+    if "# CONTRAST_LINEAR_COMBO_VERIFIED:" not in comment_text:
+        has_marg_r = any(c.name in {"emmeans", "contrast", "glht", "makeContrasts", "contrasts.fit", "avg_comparisons"} for c in calls)
+        if not has_marg_r:
+            has_complex_formula = bool(
+                re.search(
+                    r"~[^\n]*(?:is_?post|post\b|treatment|treated|\barm\b)[^\n]*(?:post_?log_?days|post_?days|post_?time|time_?post|days_?post|post_?r\b|post_?nr\b|post_?responder|:\s*[A-Za-z]|\*\s*[A-Za-z])",
+                    code_joined,
+                    re.IGNORECASE,
+                )
+            )
+            has_overall_label = bool(
+                re.search(r"(?:paired_post_vs_pre|overall_post_vs_pre|overall_effect|marginal_effect|post_vs_pre)", code_joined, re.IGNORECASE)
+            )
+            if has_complex_formula and has_overall_label:
+                flagged_contrast_r = False
+                for c in calls:
+                    if c.name in {"results", "topTable", "coef", "summary", "lfcShrink"}:
+                        ct = _tokens_text(c.raw_tokens)
+                        if re.search(r"(?:coef|name)\s*=\s*['\"](?:is_?post|post|treatment|treated)['\"]", ct, re.IGNORECASE):
+                            findings.append(
+                                {
+                                    "file": str(path),
+                                    "line": c.line,
+                                    "rule": "CONTRAST_DESIGN_MATRIX_ALIAS",
+                                    "severity": "CRITICAL",
+                                    "detail": f"Extracts single main-effect term in '{c.name}()' from an interaction/time-offset design matrix as an overall paired contrast without emmeans/makeContrasts",
+                                }
+                            )
+                            flagged_contrast_r = True
+                            break
+                if not flagged_contrast_r and any(c.name in {"results", "topTable", "coef", "summary", "lfcShrink"} for c in calls):
+                    m_br = re.search(r"\[{1,2}\s*['\"](?:is_?post|post|treatment|treated)['\"]\s*\]{1,2}", code_joined, re.IGNORECASE)
+                    if m_br:
+                        br_line = code_joined[: m_br.start()].count("\n") + 1
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": br_line,
+                                "rule": "CONTRAST_DESIGN_MATRIX_ALIAS",
+                                "severity": "CRITICAL",
+                                "detail": "Bracket-extracts single main-effect term from an interaction/time-offset design matrix as an overall paired contrast without emmeans/makeContrasts",
+                            }
+                        )
+
+    # P10-R8: GENE_LEVEL_ULM_PSEUDOREPLICATION
+    if "# PATIENT_LEVEL_ACTIVITY_TESTED:" not in comment_text:
+        for c in calls:
+            if c.name in {"run_ulm", "run_mlm", "run_wmean", "decouple"}:
+                ct = _tokens_text(c.raw_tokens)
+                if re.search(r"\b(?:logfc|log2fc|lfc|t_stat|tstat|wald|contrast|deg_df|de_res|de_df|diff_expr|toptable|stat_vec)\b", ct, re.IGNORECASE):
+                    if re.search(r"\b(?:p_value|p_val|pval|padj|fdr|score)\b", code_joined, re.IGNORECASE):
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": c.line,
+                                "rule": "GENE_LEVEL_ULM_PSEUDOREPLICATION",
+                                "severity": "CRITICAL",
+                                "detail": f"'{c.name}()' runs on DE contrast vector; its gene-level p-values are pseudoreplicated without patient-level pseudobulk activity tests",
+                            }
+                        )
+
+    # P10-R9: DOUBLE_CENSORED_ZERO_DELTA_OLS
+    if "# DOUBLE_ZERO_CENSORING_HANDLED:" not in comment_text:
+        has_zero_guard_r = bool(
+            re.search(r"(?:==\s*0|>\s*0|!=\s*0|\bnonzero\b|\bnon_zero\b|\btobit\b|\bcensored\b|\bhurdle\b|\bzero_inflated\b|\bboth_zero\b|\bdouble_zero\b)", code_joined, re.IGNORECASE)
+        )
+        has_abund_ctx_r = bool(
+            re.search(r"(?:count|abund|expr|freq|clonotype|fraction|proportion|prop_|_prop|umi|reads|cpm|tpm|density|tcr|bcr)", code_joined, re.IGNORECASE)
+        )
+        if not has_zero_guard_r and has_abund_ctx_r:
+            delta_vars_r: Set[str] = set()
+            for a in assigns:
+                rt = _tokens_text(a.rhs_tokens)
+                if "-" in rt and (
+                    re.search(r"(?:post|on_?tx|t1|followup)", rt, re.IGNORECASE)
+                    and re.search(r"(?:pre|baseline|t0)", rt, re.IGNORECASE)
+                ):
+                    delta_vars_r.add(a.target)
+            if delta_vars_r:
+                for c in calls:
+                    if c.name in {"lm", "glm", "cor.test"}:
+                        c_ids = {t.text for t in c.raw_tokens if t.kind == "IDENT"}
+                        if c_ids & delta_vars_r:
+                            findings.append(
+                                {
+                                    "file": str(path),
+                                    "line": c.line,
+                                    "rule": "DOUBLE_CENSORED_ZERO_DELTA_OLS",
+                                    "severity": "CRITICAL",
+                                    "detail": f"Paired delta {sorted(c_ids & delta_vars_r)} fed into '{c.name}()' without filtering/modeling double-left-censored (0 - 0 = 0) ties",
+                                }
+                            )
+
+    # P10-R10: POST_HOC_SAP_SUBGROUP_RESCUE
+    if "# EXPLORATORY_SUBGROUP_ONLY_NO_UPGRADE:" not in comment_text:
+        _r_rescue_id_re = re.compile(
+            r"^(?:any_ind_att|any_subgroup_sig|subgroup_rescue|rescue_confirmed|any_cohort_sig|any_stratum_sig|rescue_flag)$",
+            re.IGNORECASE,
+        )
+        flagged_r_rescue = False
+        for tok in tokens:
+            if tok.kind == "IDENT" and _r_rescue_id_re.match(tok.text):
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": tok.line,
+                        "rule": "POST_HOC_SAP_SUBGROUP_RESCUE",
+                        "severity": "CRITICAL",
+                        "detail": f"Post-hoc subgroup rescue flag '{tok.text}' detected; subgroup significance cannot override a refuted primary SAP verdict",
+                    }
+                )
+                flagged_r_rescue = True
+                break
+        if not flagged_r_rescue:
+            str_vals_r = {_unquote(t.text).strip().upper() for t in tokens if t.kind == "STRING"}
+            if (str_vals_r & {"REFUTED", "OPPOSITE", "FAILED"}) and (str_vals_r & {"CONFIRMED", "SUPPORTED", "PASS", "VALIDATED"}):
+                if re.search(
+                    r"\b(?:subgroup|indication|stratum|any_cohort|rescue)\b[^\n]{0,140}['\"](?:CONFIRMED|SUPPORTED|PASS|VALIDATED)['\"]",
+                    code_joined,
+                    re.IGNORECASE | re.DOTALL,
+                ):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": 1,
+                            "rule": "POST_HOC_SAP_SUBGROUP_RESCUE",
+                            "severity": "CRITICAL",
+                            "detail": "Code upgrades a primary REFUTED/OPPOSITE/FAILED verdict to CONFIRMED/SUPPORTED/PASS via subgroup rescue logic",
+                        }
+                    )
 
     return findings, engine_used

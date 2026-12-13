@@ -1749,6 +1749,110 @@ def _scan_r_script(
     return findings
 
 
+_SHELL_AUDIT_CMD_RE = re.compile(
+    r"(?:gewu_cli\.py|inquisitor_cli\.py|\bwenshu\b|\bdanqing\b|"
+    r"\baudit-(?:code|tables|verdict|lineage|privacy|transcript|endpoint-drift|deck|manuscript|visual|table)\b|"
+    r"\bverify-evidence-binding\b|\btriad-verify-deck\b)",
+    re.IGNORECASE,
+)
+_SHELL_SUPPRESS_RE = re.compile(
+    r"(?:\|\|\s*(?:true\b|:|echo\b|exit\s+0\b)|;\s*true(?:\s|$|;|#))"
+)
+_SHELL_TMP_RE = re.compile(r"(?:\bmktemp\b(?:\s+-d)?|(?<![A-Za-z0-9_])/tmp/)")
+_SHELL_SYMLINK_RE = re.compile(r"\bln\s+-[A-Za-z]*s\b")
+
+
+def _strip_shell_comment(line: str) -> str:
+    """Strip unquoted '#' comments from a shell line."""
+    in_sq = False
+    in_dq = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and not in_sq and i + 1 < len(line):
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq:
+            if i == 0 or line[i - 1].isspace():
+                return line[:i]
+        i += 1
+    return line
+
+
+def _scan_shell_script(path: Path, text: str) -> List[Dict[str, Any]]:
+    """Scan .sh / .pbs job-runner scripts for audit-failure suppression and /tmp symlink evasion."""
+    findings: List[Dict[str, Any]] = []
+    raw_lines = text.splitlines()
+
+    # Merge backslash-continued logical commands while preserving starting line numbers
+    logical_cmds: List[Tuple[int, str]] = []
+    buf: List[str] = []
+    start_ln = 1
+    for ln_no, raw_ln in enumerate(raw_lines, start=1):
+        cleaned = _strip_shell_comment(raw_ln).rstrip()
+        if not cleaned.strip():
+            if buf:
+                logical_cmds.append((start_ln, " ".join(buf)))
+                buf = []
+            continue
+        if not buf:
+            start_ln = ln_no
+        if cleaned.endswith("\\"):
+            buf.append(cleaned[:-1].strip())
+        else:
+            buf.append(cleaned.strip())
+            logical_cmds.append((start_ln, " ".join(buf)))
+            buf = []
+    if buf:
+        logical_cmds.append((start_ln, " ".join(buf)))
+
+    has_tmp_staging = False
+    symlink_line: Optional[int] = None
+    audit_cmd_line: Optional[int] = None
+
+    for ln_no, cmd_str in logical_cmds:
+        if _SHELL_AUDIT_CMD_RE.search(cmd_str):
+            if audit_cmd_line is None:
+                audit_cmd_line = ln_no
+            if _SHELL_SUPPRESS_RE.search(cmd_str):
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": ln_no,
+                        "rule": "AUDIT_FAILURE_SUPPRESSION",
+                        "severity": "CRITICAL",
+                        "detail": (
+                            "Shell/job script suppresses audit command exit status via "
+                            "'|| true' / '|| :' / '|| echo' / '; true'"
+                        ),
+                    }
+                )
+        if _SHELL_TMP_RE.search(cmd_str):
+            has_tmp_staging = True
+        if _SHELL_SYMLINK_RE.search(cmd_str) and symlink_line is None:
+            symlink_line = ln_no
+
+    if has_tmp_staging and symlink_line is not None and audit_cmd_line is not None:
+        findings.append(
+            {
+                "file": str(path),
+                "line": symlink_line,
+                "rule": "EPHEMERAL_TMP_SYMLINK_EVASION",
+                "severity": "CRITICAL",
+                "detail": (
+                    "Shell/job script combines mktemp/tmp staging with 'ln -s' symlink "
+                    f"feeding an audit command (line {audit_cmd_line})"
+                ),
+            }
+        )
+
+    return findings
+
+
 def cmd_audit_code(args: argparse.Namespace) -> int:
     raw_target = str(args.target_dir).strip()
     target = Path(args.target_dir).resolve()
@@ -1839,7 +1943,7 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
                 continue
             if skip_tests and "tests" in p.parts:
                 continue
-            if p.suffix in {".py", ".R", ".r"}:
+            if p.suffix in {".py", ".R", ".r", ".sh", ".pbs"}:
                 files.append(p)
 
     design_audit: Optional[Dict[str, Any]] = None
@@ -1864,6 +1968,8 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
         text = f.read_text(encoding="utf-8", errors="replace")
         if f.suffix == ".py":
             all_findings.extend(_scan_python_ast(f, text, args.strict))
+        elif f.suffix in {".sh", ".pbs"}:
+            all_findings.extend(_scan_shell_script(f, text))
         else:
             r_findings, r_eng = r_forensics.scan_r_file(
                 f,
@@ -2230,6 +2336,211 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                         "rule": "SELF_POOLED_DISCOVERY_IN_META",
                         "severity": "CRITICAL",
                         "detail": f"External validation/meta-analysis table pools {leak_rows} Internal/Discovery/Train row(s) with external cohorts",
+                    }
+                )
+
+        # 8. DUPLICATE_SENSITIVITY_COLUMN (CRITICAL): bit-identical distinct sensitivity/endpoint p-value columns
+        if len(rows) >= 5:
+            sens_col_re = re.compile(
+                r"(?:^p_|pval|p_val|_p$|^sens_|^alt_|mrecist|recist|primary_p|legacy_p|endpoint_p|sensitivity_)",
+                re.IGNORECASE,
+            )
+            adj_tok_re = re.compile(r"(?:fdr|padj|p_adj|adj_p|qval|q_val|q_value|bonferroni|holm)", re.IGNORECASE)
+            cand_sens_cols = [c for c in cols if sens_col_re.search(c)]
+            reported_dup_pairs: Set[Tuple[str, str]] = set()
+            for i_c in range(len(cand_sens_cols)):
+                for j_c in range(i_c + 1, len(cand_sens_cols)):
+                    c1, c2 = cand_sens_cols[i_c], cand_sens_cols[j_c]
+                    # Skip raw-p vs adjusted-FDR pairs
+                    if bool(adj_tok_re.search(c1)) != bool(adj_tok_re.search(c2)):
+                        continue
+                    pairs_num: List[Tuple[float, float]] = []
+                    for r in rows:
+                        v1 = _to_float(r.get(c1))
+                        v2 = _to_float(r.get(c2))
+                        if v1 is not None and v2 is not None:
+                            pairs_num.append((v1, v2))
+                    if len(pairs_num) >= 5:
+                        distinct_vals = {round(v1, 12) for v1, _ in pairs_num}
+                        if len(distinct_vals) >= 2 and all(v1 == v2 for v1, v2 in pairs_num):
+                            pkey = (c1, c2)
+                            if pkey not in reported_dup_pairs:
+                                reported_dup_pairs.add(pkey)
+                                findings.append(
+                                    {
+                                        "table": str(tbl),
+                                        "column": f"{c1},{c2}",
+                                        "rule": "DUPLICATE_SENSITIVITY_COLUMN",
+                                        "severity": "CRITICAL",
+                                        "detail": (
+                                            f"Sensitivity/endpoint columns '{c1}' and '{c2}' are bit-identical across "
+                                            f"all {len(pairs_num)} rows ({len(distinct_vals)} distinct values)"
+                                        ),
+                                    }
+                                )
+
+        # 9. LOCAL_ONLY_SUBGROUP_FDR (HIGH): stratified table with local FDR lacking global FDR
+        if len(rows) >= 6:
+            subgroup_names = {
+                "subgroup", "stratum", "strata", "cohort", "cell_type", "celltype",
+                "lineage", "cluster", "indication", "tumor_type", "cancer_type",
+                "tissue", "organ", "subcohort", "arm_subgroup",
+            }
+            global_fdr_names = {
+                "bh_fdr_global", "global_fdr", "fdr_global", "padj_global", "q_global",
+                "global_padj", "global_q", "global_bh_fdr", "overall_fdr", "study_fdr",
+            }
+            local_fdr_names = adj_p_names | {"local_fdr", "subgroup_fdr", "fdr_local", "bh_fdr_local"}
+            sub_cols = [c for c in cols if c.lower() in subgroup_names]
+            has_local_fdr = any(c.lower() in local_fdr_names for c in cols)
+            has_global_fdr = any(c.lower() in global_fdr_names for c in cols)
+            if sub_cols and has_local_fdr and not has_global_fdr:
+                for sc in sub_cols:
+                    counts_by_stratum: Dict[str, int] = {}
+                    for r in rows:
+                        sv = str(r.get(sc) or "").strip()
+                        if sv:
+                            counts_by_stratum[sv] = counts_by_stratum.get(sv, 0) + 1
+                    if len(counts_by_stratum) >= 2 and max(counts_by_stratum.values()) >= 2:
+                        findings.append(
+                            {
+                                "table": str(tbl),
+                                "column": sc,
+                                "rule": "LOCAL_ONLY_SUBGROUP_FDR",
+                                "severity": "HIGH",
+                                "detail": (
+                                    f"Stratified table ({len(counts_by_stratum)} '{sc}' strata, {len(rows)} rows) "
+                                    "reports local FDR without a global BH_FDR_Global/global_fdr column"
+                                ),
+                            }
+                        )
+                        break
+
+        # 10. LOW_COUNT_SUPPORT_FRAGILITY (HIGH): significant claim backed by ultra-low raw read/count support
+        read_support_cols = [
+            c for c in cols
+            if c.lower() in {"median_raw_reads", "min_raw_reads", "raw_reads", "median_umi", "min_umi"}
+        ]
+        nonzero_support_cols = [
+            c for c in cols
+            if c.lower() in {"n_nonzero_cells", "min_nonzero_counts", "nonzero_counts", "min_counts"}
+        ]
+        caveat_cols = [
+            c for c in cols
+            if c.lower() in {"low_support_flag", "low_support", "fragile", "fragility_flag", "caveat", "support_warning", "qc_caveat", "support_status"}
+        ]
+        verdict_cols_t = [
+            c for c in cols
+            if c.lower() in {"verdict", "status", "result", "call", "significance", "sig_status", "final_verdict"}
+        ]
+        if read_support_cols or nonzero_support_cols:
+            fragile_hits = 0
+            fragile_col_hit = ""
+            for r in rows:
+                # Check if caveat column already flags this row
+                has_row_caveat = any(
+                    str(r.get(cc) or "").strip().lower() not in {"", "0", "false", "no", "none", "ok", "pass", "na", "nan"}
+                    for cc in caveat_cols
+                )
+                if has_row_caveat:
+                    continue
+                is_sig_row = any(
+                    (_to_float(r.get(pc)) is not None and float(_to_float(r.get(pc))) < 0.05)  # type: ignore[arg-type]
+                    for pc in (raw_p_cols + adj_p_cols)
+                ) or any(
+                    bool(re.search(r"\b(?:confirmed|supported|significant|enriched|validated)\b", str(r.get(vc) or ""), re.IGNORECASE))
+                    and not bool(re.search(r"\b(?:not_significant|non[- ]?significant|unconfirmed|refuted|low_support|fragile)\b", str(r.get(vc) or ""), re.IGNORECASE))
+                    for vc in verdict_cols_t
+                )
+                if not is_sig_row:
+                    continue
+                row_low = False
+                for rc in read_support_cols:
+                    rv = _to_float(r.get(rc))
+                    if rv is not None and rv < 10.0:
+                        row_low = True
+                        fragile_col_hit = fragile_col_hit or rc
+                        break
+                if not row_low:
+                    for nc in nonzero_support_cols:
+                        nv = _to_float(r.get(nc))
+                        if nv is not None and nv < 5.0:
+                            row_low = True
+                            fragile_col_hit = fragile_col_hit or nc
+                            break
+                if row_low:
+                    fragile_hits += 1
+            if fragile_hits > 0:
+                findings.append(
+                    {
+                        "table": str(tbl),
+                        "column": fragile_col_hit,
+                        "rule": "LOW_COUNT_SUPPORT_FRAGILITY",
+                        "severity": "HIGH",
+                        "detail": (
+                            f"{fragile_hits} significant row(s) rest on ultra-low raw read/count support "
+                            f"('{fragile_col_hit}') without a low_support_flag/caveat disclosure"
+                        ),
+                    }
+                )
+
+        # 11. BULK_SCRNA_ECOLOGICAL_DISCORDANCE (HIGH): opposite bulk vs scRNA direction claimed CONCORDANT/CONFIRMED
+        bulk_eff_cols = [
+            c for c in cols
+            if c.lower() in {
+                "bulk_logfc", "bulk_log2fc", "bulk_r", "bulk_rho", "bulk_beta",
+                "bulk_effect", "bulk_g", "bulk_dir", "bulk_direction", "bulk_es", "bulk_z",
+            }
+        ]
+        sc_eff_cols = [
+            c for c in cols
+            if c.lower() in {
+                "scrna_logfc", "scrna_log2fc", "sc_logfc", "sc_log2fc", "scrna_r", "sc_r",
+                "scrna_rho", "sc_rho", "scrna_beta", "sc_beta", "scrna_effect", "sc_effect",
+                "scrna_g", "sc_g", "scrna_dir", "sc_dir", "scrna_direction", "sc_direction",
+                "scrna_es", "sc_es", "scrna_z", "sc_z",
+            }
+        ]
+        conc_cols = [
+            c for c in cols
+            if c.lower() in {"status", "verdict", "concordance", "agreement", "conclusion", "consistency", "result", "final_verdict"}
+        ]
+        if bulk_eff_cols and sc_eff_cols and conc_cols:
+            bc0, sc0 = bulk_eff_cols[0], sc_eff_cols[0]
+
+            def _eff_sign(raw_v: Any) -> int:
+                fv = _to_float(raw_v)
+                if fv is not None:
+                    return 1 if fv > 1e-12 else (-1 if fv < -1e-12 else 0)
+                sv = str(raw_v or "").strip().lower()
+                if sv in {"+", "up", "pos", "positive", "enriched", "higher", "increased"}:
+                    return 1
+                if sv in {"-", "down", "neg", "negative", "depleted", "lower", "decreased"}:
+                    return -1
+                return 0
+
+            discordant_hits = 0
+            for r in rows:
+                bs = _eff_sign(r.get(bc0))
+                ss = _eff_sign(r.get(sc0))
+                if bs * ss < 0:
+                    c_blob = " ".join(str(r.get(cc) or "") for cc in conc_cols)
+                    if (
+                        re.search(r"\b(?:concordant|confirmed|consistent|validated|agree(?:s|d)?)\b", c_blob, re.IGNORECASE)
+                        and not re.search(r"\b(?:discordant|inconsistent|not_concordant|unconfirmed|opposite|divergent)\b", c_blob, re.IGNORECASE)
+                    ):
+                        discordant_hits += 1
+            if discordant_hits > 0:
+                findings.append(
+                    {
+                        "table": str(tbl),
+                        "column": f"{bc0},{sc0}",
+                        "rule": "BULK_SCRNA_ECOLOGICAL_DISCORDANCE",
+                        "severity": "HIGH",
+                        "detail": (
+                            f"{discordant_hits} row(s) have strictly opposite signs between '{bc0}' and '{sc0}' "
+                            "yet claim CONCORDANT/CONFIRMED/CONSISTENT status"
+                        ),
                     }
                 )
 
@@ -2676,7 +2987,7 @@ def _verify_dois_openalex_batch(dois: Sequence[str]) -> Dict[str, Dict[str, Any]
                     "publication_year": int(pub_yr) if isinstance(pub_yr, int) else None,
                     "type": w.get("type"),
                 }
-        except Exception:
+        except (OSError, urllib_error.URLError, json.JSONDecodeError, ValueError):
             continue
     return results_map
 
@@ -2716,7 +3027,7 @@ def _verify_doi_pubmed(doi: str) -> Optional[Dict[str, Any]]:
             if isinstance(ptypes, list) and ptypes:
                 pub_type = str(ptypes[0])
                 retracted = any("retract" in str(pt).lower() for pt in ptypes)
-        except Exception:
+        except (OSError, urllib_error.URLError, json.JSONDecodeError, ValueError):
             pass
         return {
             "doi": doi,
@@ -3117,7 +3428,7 @@ def cmd_export_evidence_pack(args: argparse.Namespace) -> int:
         to_float=_to_float,
         sha256_file=_sha256_file,
         verify_freeze_manifest=_verify_freeze_manifest,
-        version="1.5.0",
+        version="2.0.0",
     )
 
 
@@ -3289,6 +3600,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_veb.add_argument("--emit-defect-tickets", default=None)
     p_veb.add_argument("--emit-release-seal", default=None, help="Output path for signed gewu.release_seal.v2.0 when 0 defects")
     p_veb.add_argument("--allow-same-session-preflight", action="store_true")
+    p_veb.add_argument("--sap-contract", default=None, help="Optional pre-registered SAP contract JSON for scorecard verification")
+    p_veb.add_argument("--scorecard-table", default=None, help="Optional scorecard CSV/TSV verified against --sap-contract")
+    p_veb.add_argument("--replication-table", default=None, help="Optional replication matching table checked for zero-baseline strawman claims")
+    p_veb.add_argument("--design-card", default=None, help="Optional pre-compute FORMULA_AND_DESIGN_CARD.json to validate")
+    p_veb.add_argument("--reviewer-round", type=int, default=1, help="Iterative remediation round number (>3 requires fresh --logic-audit-verdict)")
+    p_veb.add_argument("--logic-audit-verdict", default=None, help="Independent fresh-eyes logic audit verdict JSON/MD required when --reviewer-round > 3")
     p_veb.add_argument("--output", default=None)
 
     p_ap = sub.add_parser("audit-privacy", help="Pre-release scan for local paths, tokens, and PII")
