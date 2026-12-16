@@ -29,12 +29,13 @@ An agent that writes analytical code or drafts claims must never unilaterally ce
    - `run-calibration --vault-dir <EXT_DIR>` validates unseen external vaults (`CALIBRATION-VERIFIED`), while in-repo smoke checks emit at most `SMOKE-TEST-CLEAN`.
    - For the detailed post-run empirical/AST audit checklist and calibrated false-positive exemptions, read [references/empirical_postrun_checklist.md](references/empirical_postrun_checklist.md).
 
-3. **Independent Adversarial Critique**:
+3. **Independent Adversarial Critique & R2+ Anti-Over-Correction QC Back-Check**:
    - Invoke an isolated subagent (`gewu-prosecutor` or `steward-inquisitor`) with zero shared authoring history.
+   - Before endorsing any promoted, relabeled, or merged cluster/finding in R2+ remediation, require an upstream QC back-check (single-sample dominance, UMI tail, S/G2M cell-cycle fraction, gene-set collinearity, and verification that cluster merges do not wash out significant sub-states) plus explicit directional paradox reconciliation (e.g. post-treatment decrease paired with higher=better survival).
    - Require explicit sections: `## Fatal Flaws`, `## Verification Evidence`, and `## Verdict` citing exact disk paths (`file:line`) and `CLAIM:<ID>` identifiers.
    - Forbid ungrounded bare `"PASS"` verdicts; assign explicit tiered states (`STATIC-CLEAN`, `TABLES-CLEAN`, `PROVENANCE-INTACT`, `ADMISSIBLE`, `CLAIMS-VERIFIED`, `SMOKE-TEST-CLEAN` / `CALIBRATION-VERIFIED`, or `REJECTED`). Reserve `SCIENTIFIC-PASS` strictly for human investigators.
 
-4. **Verdict Disk-Grounding Gate (`audit-verdict`)**:
+4. **Verdict Disk-Grounding Gate (`audit-verdict`, Non-Empty Ledger Required)**:
    ```bash
    python3 scripts/gewu_cli.py audit-verdict \
      --verdict 00_governance/review_verdict.md \
@@ -43,4 +44,4 @@ An agent that writes analytical code or drafts claims must never unilaterally ce
      --enforce-runtime-isolation \
      --output 00_governance/audit_verdict.json
    ```
-   Any missing file path, nonexistent claim ID, missing required section, or bare `"PASS"` yields `INADMISSIBLE` (`exit 1`).
+   Always pass `--ledger` and confirm `checked_claims_count >= 1`. Any missing file path, nonexistent claim ID, missing required section, or bare `"PASS"` yields `INADMISSIBLE` (`exit 1`).

@@ -21,8 +21,8 @@ Per `SUITE_INTEROP_CONTRACT_v1`, **`gewu` does NOT write manuscript prose or ren
        --output 00_governance/cite_check.json
      ```
 
-2. **Signed Evidence Pack Export (`export-evidence-pack`, `gewu.evidence_bundle.v1.0` / `v1.1` + `RO-Crate 1.1`)**:
-   - Recompute and verify `CLAIMS_LEDGER.tsv`, attach `design_constraints`, `negative_and_null_findings[]` (`mandatory_disclosure: true`), `danqing.fidelity_certificate.v1.0` receipts, optional `v1.1` blocks (`--recompute-report`, `--timestamp-anchor`, `--curated-modules-json` -> `curated_modules_provenance[]`, `--superseded-identifiers-json` -> `superseded_identifiers[]`, `--domain-kb-json` -> `domain_knowledge_context`), Contract E `--defect-tickets`, and `--ro-crate-out` (`RO-Crate 1.1` / `W3C PROV-O`), signing canonical `bundle_sha256`. Confirm post-run `Tool_Status` reference re-sync and single-release table homogeneity prior to export:
+2. **Signed Evidence Pack Export (`export-evidence-pack`, `gewu.evidence_bundle.v1.0` / `v1.1` / `v2.0` + `RO-Crate 1.1`)**:
+   - Recompute and verify `CLAIMS_LEDGER.tsv`, attach `design_constraints`, `negative_and_null_findings[]` (`mandatory_disclosure: true`), `danqing.fidelity_certificate.v1.0` receipts, optional `v1.1`/`v2.2` blocks (`--recompute-report`, `--timestamp-anchor`, `--curated-modules-json`, `--superseded-identifiers-json`, `--domain-kb-json`, `--visual-intent-json` -> `visual_intent_hints[]` mapping `stat_type` to canonical Danqing `recipe_id`s + `cutpoint_policy` so Wenshu and Danqing skip mundane default plots), Contract E `--defect-tickets`, and `--ro-crate-out` (`RO-Crate 1.1` / `W3C PROV-O`), signing canonical `bundle_sha256`. Confirm monotonic DAG order (`Data/Stats < PNG < Notes < Cloud < Freeze < Bundle`), post-run `Tool_Status` reference re-sync, and single-release table homogeneity prior to export:
      ```bash
      python3 scripts/domain_kb.py export-context \
        --db 00_governance/research_world.sqlite \

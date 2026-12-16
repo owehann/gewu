@@ -392,6 +392,63 @@ _P11_FREEZE_SKIP_DIR_RE = re.compile(
     r"^(?:.*archive.*|.*bak.*|.*old.*|inputs.*|SUPERSEDED_ARCHIVED.*)$",
     re.IGNORECASE,
 )
+_UNAUTHORIZED_KERNEL_DIR_NAMES: Set[str] = {
+    ".gewu_kernel",
+    ".danqing_kernel",
+    ".wenshu_kernel",
+    ".triad_kernels",
+}
+_UNAUTHORIZED_KERNEL_DIR_RE = re.compile(r"^\..*kernel.*$", re.IGNORECASE)
+_KERNEL_CORE_FILES: Set[str] = {
+    "gewu_cli.py",
+    "evidence_pack.py",
+    "danqing_cli.py",
+    "visual_hygiene.py",
+    "wenshu_cli.py",
+    "triad_verify.py",
+}
+_KERNEL_CORE_SUBDIRS: Set[str] = {"danqing", "wenshu", "gewu"}
+_KERNEL_CORE_PY_RE = re.compile(r"^(?:gewu|danqing|wenshu)(?:_[a-z0-9_]+)?\.py$", re.IGNORECASE)
+
+
+def _dir_contains_kernel_core_files(dir_path: Path) -> bool:
+    """Return True if dir_path contains copied Gewu/Danqing/Wenshu core files."""
+    for _, subdirs, filenames in os.walk(str(dir_path)):
+        subdirs[:] = [d for d in subdirs if d not in {".git", "__pycache__", ".venv", "node_modules"}]
+        for dn in subdirs:
+            if dn.lower() in _KERNEL_CORE_SUBDIRS:
+                return True
+        for fn in filenames:
+            fn_low = fn.lower()
+            if fn_low in _KERNEL_CORE_FILES or _KERNEL_CORE_PY_RE.match(fn_low):
+                return True
+    return False
+
+
+def _detect_unauthorized_embedded_kernels(scan_root: Path) -> List[Path]:
+    """Detect unauthorized embedded triad governance kernel copies under scan_root."""
+    root_res = scan_root.resolve()
+    if not root_res.is_dir():
+        return []
+    found: List[Path] = []
+    skip_walk = {".git", "__pycache__", ".venv", ".snapshots", "node_modules"}
+    for cur_dir_s, dirnames, _ in os.walk(str(root_res)):
+        cur_dir = Path(cur_dir_s).resolve()
+        kept: List[str] = []
+        for dn in sorted(dirnames):
+            if dn in skip_walk:
+                continue
+            sub_p = (cur_dir / dn).resolve()
+            dn_low = dn.lower()
+            if dn_low in _UNAUTHORIZED_KERNEL_DIR_NAMES:
+                found.append(sub_p)
+                continue
+            if _UNAUTHORIZED_KERNEL_DIR_RE.match(dn) and _dir_contains_kernel_core_files(sub_p):
+                found.append(sub_p)
+                continue
+            kept.append(dn)
+        dirnames[:] = kept
+    return sorted(set(found))
 
 
 def _load_traceability_manifest_paths(root: Path) -> Tuple[Set[str], Set[Path], Set[Path]]:
@@ -545,8 +602,23 @@ def _discover_active_pipeline_scripts(root: Path) -> List[Path]:
     return sorted(scripts)
 
 
-def _verify_freeze_manifest(manifest_path: Path, root: Path) -> Dict[str, Any]:
+def _is_raw_readonly_rel(rel: str) -> bool:
+    """Return True only when normalized relative path resides strictly under a 00_raw_readonly/ directory."""
+    norm = rel.replace("\\", "/").lstrip("./")
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if ".." in parts or len(parts) < 2:
+        return False
+    return "00_raw_readonly" in parts[:-1]
+
+
+def _verify_freeze_manifest(
+    manifest_path: Path,
+    root: Path,
+    *,
+    remote_raw_attestation: Optional[Path] = None,
+) -> Dict[str, Any]:
     root_res = root.resolve()
+    local_manifest_sha = _sha256_file(manifest_path)
     _, rows = _read_table_rows(manifest_path)
     mismatches: List[Dict[str, Any]] = []
     missing: List[str] = []
@@ -583,6 +655,54 @@ def _verify_freeze_manifest(manifest_path: Path, root: Path) -> Dict[str, Any]:
         else:
             verified += 1
 
+    remote_attested_raw_files: List[str] = []
+    attestation_findings: List[Dict[str, Any]] = []
+    attestation_invalid = False
+    if remote_raw_attestation is not None:
+        att_p = remote_raw_attestation.resolve()
+        att_obj: Any = None
+        att_reasons: List[str] = []
+        if not att_p.is_file():
+            att_reasons.append(f"attestation file missing: {att_p.name}")
+        else:
+            try:
+                att_obj = json.loads(att_p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                att_reasons.append(f"invalid JSON in attestation '{att_p.name}': {exc}")
+        if not att_reasons:
+            if not isinstance(att_obj, dict):
+                att_reasons.append("attestation payload must be a JSON object")
+            else:
+                att_sha = str(att_obj.get("manifest_sha256") or "").strip().lower()
+                if att_sha != local_manifest_sha.lower():
+                    att_reasons.append("manifest_sha256 mismatch against local FROZEN_MANIFEST.tsv")
+                if not (isinstance(att_obj.get("missing"), list) and len(att_obj["missing"]) == 0):
+                    att_reasons.append("remote attestation reports non-empty or invalid 'missing' list")
+                if not (isinstance(att_obj.get("mismatches"), list) and len(att_obj["mismatches"]) == 0):
+                    att_reasons.append("remote attestation reports non-empty or invalid 'mismatches' list")
+                att_status = str(att_obj.get("status") or "").strip().upper()
+                if att_status not in {"PROVENANCE-INTACT", "PROVENANCE-INCOMPLETE"}:
+                    att_reasons.append(f"remote attestation status '{att_status or 'MISSING'}' is not accepted")
+        if att_reasons:
+            attestation_invalid = True
+            attestation_findings.append(
+                {
+                    "rule": "INVALID_REMOTE_RAW_ATTESTATION",
+                    "severity": "CRITICAL",
+                    "rel_path": att_p.name,
+                    "detail": "Remote raw attestation rejected: " + "; ".join(att_reasons),
+                }
+            )
+        else:
+            remaining_missing: List[str] = []
+            for rel_m in missing:
+                if _is_raw_readonly_rel(rel_m):
+                    remote_attested_raw_files.append(rel_m)
+                    verified += 1
+                else:
+                    remaining_missing.append(rel_m)
+            missing = remaining_missing
+
     unfrozen_active_scripts: List[str] = []
     for sp in _discover_active_pipeline_scripts(root_res):
         try:
@@ -593,7 +713,7 @@ def _verify_freeze_manifest(manifest_path: Path, root: Path) -> Dict[str, Any]:
             unfrozen_active_scripts.append(rel_sp)
     unfrozen_active_scripts = sorted(set(unfrozen_active_scripts))
 
-    findings: List[Dict[str, Any]] = [
+    findings: List[Dict[str, Any]] = list(attestation_findings) + [
         {
             "rule": "UNFROZEN_ACTIVE_PIPELINE_SCRIPT",
             "severity": "CRITICAL",
@@ -603,7 +723,12 @@ def _verify_freeze_manifest(manifest_path: Path, root: Path) -> Dict[str, Any]:
         for rel_sp in unfrozen_active_scripts
     ]
 
-    entries_intact = (len(missing) == 0 and len(mismatches) == 0 and verified == len(rows))
+    entries_intact = (
+        not attestation_invalid
+        and len(missing) == 0
+        and len(mismatches) == 0
+        and verified == len(rows)
+    )
     if not entries_intact:
         status = "PROVENANCE-BROKEN"
     elif unfrozen_active_scripts:
@@ -613,10 +738,12 @@ def _verify_freeze_manifest(manifest_path: Path, root: Path) -> Dict[str, Any]:
     return {
         "status": status,
         "manifest": str(manifest_path),
+        "manifest_sha256": local_manifest_sha,
         "total_entries": len(rows),
         "verified": verified,
         "missing": missing,
         "mismatches": mismatches,
+        "remote_attested_raw_files": remote_attested_raw_files,
         "unfrozen_active_scripts": unfrozen_active_scripts,
         "findings": findings,
     }
@@ -651,7 +778,9 @@ def cmd_freeze(args: argparse.Namespace) -> int:
         _write_json_out(report, args.output)
         return 1
 
-    report = _verify_freeze_manifest(manifest, root)
+    att_arg = getattr(args, "remote_raw_attestation", None)
+    att_path = Path(att_arg).resolve() if att_arg else None
+    report = _verify_freeze_manifest(manifest, root, remote_raw_attestation=att_path)
     _write_json_out(report, args.output)
     return 0 if report["status"] == "PROVENANCE-INTACT" else 1
 
@@ -1939,6 +2068,120 @@ def _scan_python_ast(path: Path, text: str, strict: bool) -> List[Dict[str, Any]
     # Forward Python CROSS_FUNCTION_PRE_SPLIT_LEAKAGE & IMMORTAL_TIME_SURVIVAL_BIAS
     findings.extend(semantic_lineage.scan_python_cross_fn_and_immortal_time(path, text))
 
+    # v2.2.0 Hardening Gates (Triad-Bench-30 Round-2):
+    # (A) PRE_CV_TRANSFORMER_LEAKAGE: transformer.fit_transform(X) before CV .split() in same scope
+    _leak_transformers = {
+        "StandardScaler", "MinMaxScaler", "RobustScaler", "MaxAbsScaler",
+        "Normalizer", "SimpleImputer", "KNNImputer", "SelectKBest", "PCA", "TfidfVectorizer",
+    }
+    _cv_splitters = {
+        "KFold", "StratifiedKFold", "GroupKFold", "RepeatedKFold",
+        "RepeatedStratifiedKFold", "LeaveOneGroupOut", "LeaveOneOut", "TimeSeriesSplit",
+    }
+    scopes: List[ast.AST] = [tree] + [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    seen_leak_lines: Set[int] = set()
+    for sc in scopes:
+        body_stmts = getattr(sc, "body", [])
+        fit_line: Optional[int] = None
+        split_line: Optional[int] = None
+        for stmt in body_stmts:
+            # Skip statements nested inside a for-loop when detecting pre-CV fit_transform
+            if isinstance(stmt, ast.For):
+                for sub in ast.walk(stmt.iter):
+                    if isinstance(sub, ast.Call) and _ast_call_name(sub) == "split":
+                        if split_line is None:
+                            split_line = sub.lineno
+                continue
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Call) and _ast_call_name(sub) == "fit_transform":
+                    sub_src = ast.unparse(sub) if hasattr(ast, "unparse") else ""
+                    if any(tr in sub_src for tr in _leak_transformers):
+                        if fit_line is None:
+                            fit_line = sub.lineno
+                if isinstance(sub, ast.Call) and _ast_call_name(sub) == "split":
+                    if split_line is None:
+                        split_line = sub.lineno
+        has_cv_cls = any(isinstance(n, ast.Call) and _ast_call_name(n) in _cv_splitters for n in ast.walk(sc))
+        if has_cv_cls and fit_line is not None and split_line is not None and fit_line < split_line and fit_line not in seen_leak_lines:
+            seen_leak_lines.add(fit_line)
+            findings.append(
+                {
+                    "file": str(path),
+                    "line": fit_line,
+                    "rule": "PRE_CV_TRANSFORMER_LEAKAGE",
+                    "severity": "CRITICAL",
+                    "detail": f"Feature transformer .fit_transform() called at line {fit_line} before CV .split() at line {split_line}; fit strictly inside training folds or Pipeline",
+                }
+            )
+
+    # (B) UNAGGREGATED_CELL_LEVEL_TEST_UNDER_PATIENT_UNIT
+    unit_m = re.search(r"#\s*UNIT_OF_INFERENCE:\s*([^\n]+)", text, re.IGNORECASE)
+    if unit_m and re.search(r"\b(?:patient|donor|mouse|mice|subject|slide)\b", unit_m.group(1), re.IGNORECASE):
+        _hyp_tests = {"mannwhitneyu", "ttest_ind", "ranksums", "kruskal", "wilcoxon", "ks_2samp"}
+        _agg_calls = {"groupby", "agg", "aggregate", "pivot", "pivot_table", "drop_duplicates"}
+        _cell_id_re = re.compile(r"\b(?:cell_df|cells_df|cell_tbl|adata|spot_df|bin_df|barcode_df)\b", re.IGNORECASE)
+        for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+            fn_src = ast.unparse(fn) if hasattr(ast, "unparse") else ""
+            if not _cell_id_re.search(fn_src):
+                continue
+            test_calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call) and _ast_call_name(c) in _hyp_tests]
+            if not test_calls:
+                continue
+            has_agg = any(
+                isinstance(c, ast.Call) and _ast_call_name(c) in _agg_calls for c in ast.walk(fn)
+            ) or ("pseudobulk" in fn_src.lower())
+            if not has_agg:
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": test_calls[0].lineno,
+                        "rule": "UNAGGREGATED_CELL_LEVEL_TEST_UNDER_PATIENT_UNIT",
+                        "severity": "CRITICAL",
+                        "detail": f"Function '{fn.name}' runs '{_ast_call_name(test_calls[0])}' directly on cell/spot-level data without subject-level aggregation despite # UNIT_OF_INFERENCE: {unit_m.group(1).strip()}",
+                    }
+                )
+
+    # (C) MULTI_QUANTILE_CUTPOINT_DRIFT: same column dichotomized with >=2 non-symmetric quantiles
+    _std_sym_pairs = {(0.25, 0.75), (0.05, 0.95), (0.025, 0.975), (0.1, 0.9), (0.01, 0.99)}
+    col_quantiles: Dict[str, List[Tuple[int, float]]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "quantile" and node.args:
+            qv = _num_literal_value(node.args[0])
+            if qv is not None and 0.05 < qv < 0.95:
+                recv_src = ast.unparse(node.func.value) if hasattr(ast, "unparse") else ""
+                if recv_src:
+                    col_quantiles.setdefault(recv_src, []).append((node.lineno, round(float(qv), 4)))
+    for col_expr, q_entries in col_quantiles.items():
+        distinct_qs = sorted({q for _, q in q_entries})
+        if len(distinct_qs) >= 2:
+            if len(distinct_qs) == 2 and (distinct_qs[0], distinct_qs[1]) in _std_sym_pairs:
+                continue
+            findings.append(
+                {
+                    "file": str(path),
+                    "line": q_entries[0][0],
+                    "rule": "MULTI_QUANTILE_CUTPOINT_DRIFT",
+                    "severity": "HIGH",
+                    "detail": f"Same biomarker expression '{col_expr}' dichotomized with multiple distinct quantile cutpoints {distinct_qs}; lock one pre-registered cutpoint or use cutpoint-free continuous modeling",
+                }
+            )
+
+    # (D) MISSING_CLINICAL_SOC_COVARIATES in survival/Cox scripts
+    if (
+        "NOT_COLLECTED_IN_COHORT_METADATA" in text
+        and "# UNADJUSTED_EXPLORATORY_ONLY:" not in text
+        and re.search(r"\b(?:cox|survival|hazard|hr|os|efs|pfs)\b", text, re.IGNORECASE)
+    ):
+        findings.append(
+            {
+                "file": str(path),
+                "line": 1,
+                "rule": "MISSING_CLINICAL_SOC_COVARIATES",
+                "severity": "HIGH",
+                "detail": "Clinical survival script acknowledges missing SOC covariates (NOT_COLLECTED_IN_COHORT_METADATA); downgrade survival claims to unadjusted exploratory associations or adjust for disease SOC covariates",
+            }
+        )
+
     return findings
 
 
@@ -2211,8 +2454,24 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
     r_parser_req = str(
         getattr(args, "r_parser", None) or getattr(args, "r_engine", None) or "auto"
     )
+    unauth_kernel_findings: List[Dict[str, Any]] = []
+    if args.strict:
+        kernel_scan_root = scope_proj_root if scope_proj_root is not None else (target if target.is_dir() else target.parent)
+        for found_dir in _detect_unauthorized_embedded_kernels(kernel_scan_root):
+            unauth_kernel_findings.append(
+                {
+                    "file": str(found_dir),
+                    "line": 1,
+                    "rule": "UNAUTHORIZED_EMBEDDED_KERNEL_COPY",
+                    "severity": "HIGH",
+                    "detail": (
+                        f"Unauthorized embedded governance kernel copy '{found_dir.name}' inside project workspace; "
+                        "all triad kernels must reside in external read-only plugin/install paths"
+                    ),
+                }
+            )
     r_engines_used: Set[str] = set()
-    all_findings: List[Dict[str, Any]] = list(partial_scope_findings)
+    all_findings: List[Dict[str, Any]] = list(partial_scope_findings) + list(unauth_kernel_findings)
     for f in files:
         text = f.read_text(encoding="utf-8", errors="replace")
         if f.suffix == ".py":
@@ -2232,8 +2491,9 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
 
     critical = [x for x in all_findings if x["severity"] == "CRITICAL"]
     high = [x for x in all_findings if x["severity"] == "HIGH"]
+    has_unauth_kernel = bool(unauth_kernel_findings)
     engine_summary = ",".join(sorted(r_engines_used)) if r_engines_used else None
-    if len(critical) > 0:
+    if len(critical) > 0 or (args.strict and has_unauth_kernel):
         audit_status = "REJECTED"
     elif partial_scope and args.strict:
         audit_status = "PARTIAL-SCOPE-UNVERIFIED"
@@ -2254,7 +2514,7 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
     if engine_summary:
         report["r_parser"] = engine_summary
     _write_json_out(report, args.output)
-    return 0 if len(critical) == 0 else 1
+    return 0 if (len(critical) == 0 and not (args.strict and has_unauth_kernel)) else 1
 
 
 # ---------------------------------------------------------------------------
@@ -2478,6 +2738,25 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                         "rule": "HOST_FLOOR_EXCEEDS_NONHOST_DELTA",
                         "severity": "HIGH",
                         "detail": f"{floor_hits} row(s) marked ABOVE floor while abs(delta_host) > abs(delta_nonhost)",
+                    }
+                )
+
+        # 3b. MISSING_CLINICAL_SOC_COVARIATES (v2.2.0 clinical confounder gate)
+        soc_miss_cols = [c for c in cols if "unavailable_soc" in c.lower() or "missing_soc" in c.lower()]
+        for sc in soc_miss_cols:
+            non_empty_soc = [
+                str(r.get(sc) or "").strip()
+                for r in rows
+                if str(r.get(sc) or "").strip() and str(r.get(sc) or "").strip().lower() not in {"none", "na", "false", "0"}
+            ]
+            if non_empty_soc:
+                findings.append(
+                    {
+                        "table": str(tbl),
+                        "column": sc,
+                        "rule": "MISSING_CLINICAL_SOC_COVARIATES",
+                        "severity": "HIGH",
+                        "detail": f"Table records missing clinical SOC covariates ({non_empty_soc[0][:60]}); survival claims must be downgraded to unadjusted exploratory associations",
                     }
                 )
 
@@ -3727,7 +4006,7 @@ def cmd_export_evidence_pack(args: argparse.Namespace) -> int:
         to_float=_to_float,
         sha256_file=_sha256_file,
         verify_freeze_manifest=_verify_freeze_manifest,
-        version="2.1.0",
+        version="2.1.1",
     )
 
 
@@ -3786,6 +4065,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_frz.add_argument("--manifest", required=True)
     p_frz.add_argument("--root", default=None)
     p_frz.add_argument("--paths", nargs="*", default=[])
+    p_frz.add_argument("--remote-raw-attestation", default=None)
     p_frz.add_argument("--output", default=None)
 
     p_shd = sub.add_parser("shadow-diff", help="Compare baseline results/ vs results_shadow/")
@@ -3879,6 +4159,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eep.add_argument("--curated-modules-json", default=None)
     p_eep.add_argument("--superseded-identifiers-json", default=None)
     p_eep.add_argument("--domain-kb-json", default=None, help="Optional domain_knowledge_context JSON from domain_kb.py export-context")
+    p_eep.add_argument("--visual-intent-json", default=None, help="Optional visual_intent_hints JSON mapping claims/stat_types to Danqing recipe_ids")
     p_eep.add_argument("--unit-table", default=None, help="Optional per-unit TSV/CSV for auto-confounder stress gate")
     p_eep.add_argument("--confounder-cols", default=None, help="Comma-separated confounder column names for auto-confounder stress gate")
     p_eep.add_argument("--outcome-col", default=None, help="Optional outcome column name for auto-confounder stress gate")

@@ -77,9 +77,35 @@ DANQING_CERT_SCHEMA = "danqing.fidelity_certificate.v1.0"
 WENSHU_MANIFEST_SCHEMA = "wenshu.compile_manifest.v1.0"
 
 
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def session_fp(conversation_id: str) -> str:
     """Compute salted SHA-256 fingerprint for a runtime conversation ID."""
     return hashlib.sha256(f"gewu.session.v2:{conversation_id}".encode("utf-8")).hexdigest()
+
+
+def _parse_iso_ts_utc(raw_val: str) -> Optional[float]:
+    """Parse an ISO-8601 timestamp string (including trailing Z) to UTC epoch seconds."""
+    txt = str(raw_val or "").strip()
+    if not txt:
+        return None
+    norm = txt[:-1] + "+00:00" if txt.endswith(("Z", "z")) else txt
+    try:
+        parsed = dt.datetime.fromisoformat(norm)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
+def _parse_round_num(raw_val: str) -> Optional[int]:
+    txt = str(raw_val or "").strip()
+    if not txt:
+        return None
+    m = re.search(r"(\d+)", txt)
+    return int(m.group(1)) if m else None
 
 _TICKET_SOURCE_PILLARS = {"gewu", "danqing", "wenshu", "steward"}
 _TICKET_TARGET_PILLARS = {"gewu", "danqing", "wenshu", "research_world"}
@@ -150,6 +176,66 @@ _SUPERSEDED_CONTEXT_RE = re.compile(
     r"(?:\b(?:superseded|replaced|deprecated|legacy|formerly|withdrawn|retired)\b[\s\-\w,;:()]{0,36}$)",
     re.IGNORECASE,
 )
+
+_STAT_TYPE_TO_DANQING_RECIPE: Dict[str, str] = {
+    "two_arm_opposing": "butterfly_mirrored_bar",
+    "opposing_enrichment": "butterfly_mirrored_bar",
+    "multi_group_de": "multi_group_banded_volcano",
+    "dual_matrix": "dual_triangle_heatmap",
+    "multitrack_cohort": "multi_track_aligned_composite",
+    "group_distribution": "raincloud_diff",
+    "multi_cohort_corr": "faceted_bubble_corr",
+    "compartment_fc_fc": "fc_fc_diagonal_band",
+    "circular_grouped": "circular_grouped_bar",
+    "mantel_network": "mantel_network_heatmap",
+    "dense_scatter": "density_contour_scatter",
+    "oncoprint_multimodal": "oncoprint_clinical_trackstack",
+    "continuous_survival": "continuous_spline_hazard",
+    "paired_pre_post": "paired_donor_slope_trajectory",
+    "multivariate_clinical_cox": "multivariate_forest_ablation",
+}
+
+
+def _validate_visual_intent_hints(raw: Any) -> Tuple[Optional[List[Dict[str, Any]]], List[Dict[str, Any]]]:
+    """Validate & normalize optional visual_intent_hints[] for Danqing/Wenshu recipe routing."""
+    defects: List[Dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return None, [{"rule": "INVALID_VISUAL_INTENT_HINTS", "detail": "visual_intent_hints must be a JSON array"}]
+    normalized: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            defects.append({"rule": "INVALID_VISUAL_INTENT_HINTS", "detail": f"visual_intent_hints[{idx}] must be an object"})
+            continue
+        stat_type = str(entry.get("stat_type") or "").strip().lower()
+        recipe_id = str(entry.get("recommended_recipe_id") or entry.get("recipe_id") or "").strip()
+        if not recipe_id and stat_type in _STAT_TYPE_TO_DANQING_RECIPE:
+            recipe_id = _STAT_TYPE_TO_DANQING_RECIPE[stat_type]
+        if not recipe_id:
+            defects.append(
+                {
+                    "rule": "INVALID_VISUAL_INTENT_HINTS",
+                    "detail": f"visual_intent_hints[{idx}] requires 'recommended_recipe_id' or known 'stat_type'",
+                }
+            )
+            continue
+        item = dict(entry)
+        item["recommended_recipe_id"] = recipe_id
+        if stat_type:
+            item["stat_type"] = stat_type
+        item.setdefault("visual_mode", "paper")
+        item.setdefault("cutpoint_policy", "cutpoint_free_continuous" if stat_type == "continuous_survival" else "unspecified")
+        serialized = json.dumps(item, ensure_ascii=False).splitlines()
+        for jh in scan_public_jargon_lines(serialized, f"visual_intent_hints[{idx}]"):
+            defects.append(
+                {
+                    "rule": "PUBLIC_INTERNAL_JARGON_LEAK",
+                    "file": f"visual_intent_hints[{idx}]",
+                    "line": jh["line"],
+                    "detail": f"Internal audit token '{jh['match']}' ({jh['token_tag']}) leaked into visual_intent_hints",
+                }
+            )
+        normalized.append(item)
+    return normalized, defects
 
 _PREREGISTERED_CLAIM_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:pre[- ]?registered|Day[- ]?0\s+primary)(?![A-Za-z0-9_])",
@@ -1224,7 +1310,7 @@ def cmd_export_evidence_pack(
     to_float: Callable[[Any], Optional[float]],
     sha256_file: Callable[[Path], str],
     verify_freeze_manifest: Callable[[Path, Path], Dict[str, Any]],
-    version: str = "2.1.0",
+    version: str = "2.1.1",
 ) -> int:
     proj = Path(args.project_dir).resolve()
     ledger_p = Path(args.ledger).resolve() if args.ledger else (proj / "00_governance" / "CLAIMS_LEDGER.tsv").resolve()
@@ -1575,6 +1661,7 @@ def cmd_export_evidence_pack(
     curated_mod_arg = getattr(args, "curated_modules_json", None)
     superseded_arg = getattr(args, "superseded_identifiers_json", None)
     domain_kb_arg = getattr(args, "domain_kb_json", None)
+    visual_intent_arg = getattr(args, "visual_intent_json", None)
     unit_table_arg = getattr(args, "unit_table", None)
     confounder_cols_arg = getattr(args, "confounder_cols", None)
     outcome_col_arg = getattr(args, "outcome_col", None)
@@ -1593,6 +1680,20 @@ def cmd_export_evidence_pack(
         domain_kb_block, dk_defects = _validate_domain_knowledge_context(dk_raw)
         if dk_defects:
             _write_json_out({"status": "EXPORT-FAILED", "error": dk_defects[0]["detail"], "defects": dk_defects}, None)
+            return 1
+
+    visual_intent_block: Optional[List[Dict[str, Any]]] = None
+    if visual_intent_arg:
+        vi_p = Path(visual_intent_arg).resolve()
+        if not vi_p.exists():
+            _write_json_out({"status": "EXPORT-FAILED", "error": f"visual_intent_hints missing: {visual_intent_arg}"}, None)
+            return 1
+        vi_raw = json.loads(vi_p.read_text(encoding="utf-8"))
+        if isinstance(vi_raw, dict) and isinstance(vi_raw.get("visual_intent_hints"), list):
+            vi_raw = vi_raw["visual_intent_hints"]
+        visual_intent_block, vi_defects = _validate_visual_intent_hints(vi_raw)
+        if vi_defects:
+            _write_json_out({"status": "EXPORT-FAILED", "error": vi_defects[0]["detail"], "defects": vi_defects}, None)
             return 1
 
     curated_modules_block: Optional[List[Dict[str, Any]]] = None
@@ -1673,6 +1774,19 @@ def cmd_export_evidence_pack(
     }
     if rt_cid:
         producer_obj["author_session_fp"] = session_fp(rt_cid)
+        producer_obj["author_fp_source"] = "runtime_env"
+    else:
+        locked_dc_p = proj / "00_governance" / "FORMULA_AND_DESIGN_CARD.json"
+        if locked_dc_p.is_file():
+            try:
+                locked_dc_obj = json.loads(locked_dc_p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                locked_dc_obj = None
+            if isinstance(locked_dc_obj, dict):
+                dc_afp = str(locked_dc_obj.get("author_session_fp") or "").strip()
+                if _HEX64_RE.match(dc_afp):
+                    producer_obj["author_session_fp"] = dc_afp
+                    producer_obj["author_fp_source"] = "design_card_locked"
     if rt_pcid:
         producer_obj["author_parent_session_fp"] = session_fp(rt_pcid)
 
@@ -1705,6 +1819,9 @@ def cmd_export_evidence_pack(
 
     if defect_tickets_obj is not None:
         payload["defect_tickets_sha256"] = str(defect_tickets_obj.get("ticket_bundle_sha256") or "").lower()
+
+    if visual_intent_block is not None:
+        payload["visual_intent_hints"] = visual_intent_block
 
     if has_v1_1 or has_v2_0:
         if recompute_block is not None:
@@ -1844,6 +1961,11 @@ def cmd_verify_evidence_binding(
                     "detail": f"{ph['rule']}: {ph['match']}",
                 }
             )
+
+    visual_hints = bundle.get("visual_intent_hints")
+    if visual_hints is not None:
+        _, vi_defects = _validate_visual_intent_hints(visual_hints)
+        defects.extend(vi_defects)
 
     defect_tickets_text = ""
     defect_tickets_arg = getattr(args, "defect_tickets", None)
@@ -2263,6 +2385,16 @@ def cmd_verify_evidence_binding(
                         "detail": f"Design card '{dc_p.name}' must be a JSON object",
                     }
                 )
+    else:
+        auto_dc_p = (root / "00_governance" / "FORMULA_AND_DESIGN_CARD.json").resolve()
+        if auto_dc_p.is_file():
+            try:
+                auto_dc_obj = json.loads(auto_dc_p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                auto_dc_obj = None
+            if isinstance(auto_dc_obj, dict):
+                design_card_author_fp = str(auto_dc_obj.get("author_session_fp") or "").strip()
+                design_card_reviewer_fp = str(auto_dc_obj.get("reviewer_session_fp") or "").strip()
 
     # Live Canvas-Vector Geometry Oracle across all .canvas.json manifests
     for c_lbl, c_obj in canvas_manifests:
@@ -2447,6 +2579,26 @@ def cmd_verify_evidence_binding(
     sealer_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
     sealer_pcid = os.environ.get("ANTIGRAVITY_PARENT_CONVERSATION_ID", "").strip()
     if emit_seal_arg and not allow_same_sess:
+        author_fp = str((bundle.get("producer") or {}).get("author_session_fp") or "").strip()
+        author_parent_fp = str((bundle.get("producer") or {}).get("author_parent_session_fp") or "").strip()
+        valid_author_fp = bool(author_fp and _HEX64_RE.match(author_fp))
+        if not valid_author_fp:
+            defects.append(
+                {
+                    "rule": "MISSING_BUNDLE_AUTHOR_SESSION_FP",
+                    "severity": "CRITICAL",
+                    "detail": "Bundle producer.author_session_fp is empty or not a 64-char lowercase hex SHA-256 fingerprint; refusing to issue gewu.release_seal.v2.0",
+                }
+            )
+        valid_dc_author_fp = bool(design_card_author_fp and _HEX64_RE.match(design_card_author_fp))
+        if valid_dc_author_fp and valid_author_fp and author_fp != design_card_author_fp:
+            defects.append(
+                {
+                    "rule": "DESIGN_CARD_AUTHOR_FP_MISMATCH",
+                    "severity": "CRITICAL",
+                    "detail": "Bundle producer.author_session_fp diverges from locked FORMULA_AND_DESIGN_CARD.json author_session_fp",
+                }
+            )
         if not sealer_cid:
             defects.append(
                 {
@@ -2458,26 +2610,28 @@ def cmd_verify_evidence_binding(
         else:
             sealer_fp = session_fp(sealer_cid)
             sealer_parent_fp = session_fp(sealer_pcid) if sealer_pcid else ""
-            author_fp = str((bundle.get("producer") or {}).get("author_session_fp") or "").strip()
-            author_parent_fp = str((bundle.get("producer") or {}).get("author_parent_session_fp") or "").strip()
             agent_role = (os.environ.get("GEWU_AGENT_ROLE") or os.environ.get("ANTIGRAVITY_AGENT_NAME") or "").strip().lower()
             is_auditor_role = any(k in agent_role for k in ("inquisitor", "prosecutor", "steward", "auditor", "reviewer"))
-            if author_fp and sealer_fp == author_fp:
+            forbidden_sealer_fps = {
+                fp for fp in (author_fp, design_card_author_fp, design_card_reviewer_fp) if fp
+            }
+            forbidden_parent_fps = {
+                fp for fp in (author_fp, author_parent_fp, design_card_author_fp) if fp
+            }
+            if sealer_fp in forbidden_sealer_fps:
                 defects.append(
                     {
                         "rule": "SAME_SESSION_SELF_CERTIFICATION",
                         "severity": "CRITICAL",
-                        "detail": "COSPLAY_VERDICT_FORBIDDEN: sealer ANTIGRAVITY_CONVERSATION_ID matches bundle author_session_fp",
+                        "detail": "COSPLAY_VERDICT_FORBIDDEN: sealer ANTIGRAVITY_CONVERSATION_ID matches bundle author or locked design-card author/reviewer session fingerprint",
                     }
                 )
-            elif author_fp and sealer_parent_fp and not is_auditor_role and (
-                sealer_parent_fp == author_fp or (author_parent_fp and sealer_parent_fp == author_parent_fp)
-            ):
+            elif sealer_parent_fp and not is_auditor_role and sealer_parent_fp in forbidden_parent_fps:
                 defects.append(
                     {
                         "rule": "SAME_SESSION_SELF_CERTIFICATION",
                         "severity": "CRITICAL",
-                        "detail": "COSPLAY_VERDICT_FORBIDDEN: non-auditor child worker shares parent conversation tree with bundle author",
+                        "detail": "COSPLAY_VERDICT_FORBIDDEN: non-auditor child worker shares parent conversation tree with bundle/design-card author",
                     }
                 )
 
@@ -2568,6 +2722,93 @@ def cmd_verify_evidence_binding(
                             "detail": (
                                 "Logic audit verdict logic_audit_session_fp is not distinct from "
                                 "author_session_fp and reviewer_session_fp"
+                            ),
+                        }
+                    )
+
+    # P12-9(b) Premature Defect Ticket Closure Check (ticket closure timestamp vs final verdict mtime)
+    gov_dir_p12 = (root / "00_governance").resolve()
+    if gov_dir_p12.is_dir():
+        ticket_tsvs = sorted(
+            p for p in gov_dir_p12.iterdir()
+            if p.is_file() and "defect_tickets" in p.name.lower() and p.suffix.lower() == ".tsv"
+        )
+        verdict_mtimes: List[float] = []
+        if logic_verdict_arg:
+            lv_p_chk = Path(logic_verdict_arg).resolve()
+            if lv_p_chk.is_file():
+                verdict_mtimes.append(lv_p_chk.stat().st_mtime)
+        for vc in bundle.get("verdict_certificates") or []:
+            if isinstance(vc, dict):
+                vc_rel = str(vc.get("path") or "").strip()
+                if vc_rel:
+                    vp_disk = _resolve_under_root(vc_rel, root)
+                    if vp_disk.is_file():
+                        verdict_mtimes.append(vp_disk.stat().st_mtime)
+        if ticket_tsvs and verdict_mtimes:
+            verdict_mtime = max(verdict_mtimes)
+            closed_states = {"CLOSED", "RESOLVED", "FIXED", "VERIFIED", "DONE", "CLOSED_VERIFIED", "RESOLVED_VERIFIED"}
+            ts_priority = ("closed_at", "closed_at_utc", "resolved_at", "resolved_at_utc", "updated_at", "updated_at_utc")
+            for tsv_p in ticket_tsvs:
+                try:
+                    raw_lines = [
+                        ln for ln in tsv_p.read_text(encoding="utf-8", errors="replace").splitlines()
+                        if ln.strip() and not ln.lstrip().startswith("#")
+                    ]
+                except OSError:
+                    raw_lines = []
+                if not raw_lines:
+                    continue
+                reader = csv.DictReader(raw_lines, delimiter="\t")
+                cols = list(reader.fieldnames or [])
+                rows_t = list(reader)
+                if not cols or not rows_t:
+                    continue
+                col_by_low = {c.strip().lower(): c for c in cols if c}
+                status_col = col_by_low.get("status") or col_by_low.get("ticket_status")
+                if not status_col:
+                    continue
+                round_col = col_by_low.get("round") or col_by_low.get("review_round") or col_by_low.get("audit_round")
+                ts_cols = [col_by_low[k] for k in ts_priority if k in col_by_low]
+                if round_col:
+                    parsed_rounds = [(r, _parse_round_num(str(r.get(round_col) or ""))) for r in rows_t]
+                    valid_rnums = [rn for _, rn in parsed_rounds if rn is not None]
+                    if valid_rnums:
+                        max_r = max(valid_rnums)
+                        target_rows = [r for r, rn in parsed_rounds if rn == max_r]
+                        round_lbl = f"round={max_r}"
+                    else:
+                        target_rows = rows_t
+                        round_lbl = "all rows"
+                else:
+                    target_rows = rows_t
+                    round_lbl = "all rows"
+                closed_rows = [
+                    r for r in target_rows
+                    if str(r.get(status_col) or "").strip().upper() in closed_states
+                ]
+                if not closed_rows:
+                    continue
+                tsv_mtime = tsv_p.stat().st_mtime
+                closed_ts_vals: List[float] = []
+                for cr in closed_rows:
+                    row_ts: Optional[float] = None
+                    for tc in ts_cols:
+                        row_ts = _parse_iso_ts_utc(str(cr.get(tc) or ""))
+                        if row_ts is not None:
+                            break
+                    closed_ts_vals.append(row_ts if row_ts is not None else tsv_mtime)
+                latest_closed_ts = max(closed_ts_vals)
+                if latest_closed_ts < verdict_mtime - 1.0:
+                    defects.append(
+                        {
+                            "rule": "PREMATURE_DEFECT_TICKET_CLOSURE",
+                            "severity": "HIGH",
+                            "file": _rel_label(tsv_p, root),
+                            "detail": (
+                                f"Defect tickets in '{tsv_p.name}' ({round_lbl}) were marked closed "
+                                f"(ts={latest_closed_ts:.1f}) prior to final tribunal/logic verdict "
+                                f"finalization (verdict_mtime={verdict_mtime:.1f})"
                             ),
                         }
                     )

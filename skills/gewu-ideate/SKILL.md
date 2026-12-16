@@ -43,6 +43,7 @@ description: Phase 0-1 ideation and Day-0 gating skill for Gewu (格物). Combin
      ```
    - **Meta-Review & Export**: Rank recurring failure modes, select `PRIMARY` + `CONTROL`, export `HYPOTHESIS_TOURNAMENT.tsv`, and sync Living KB verdicts via `record-replication --wiki-md 00_governance/RESEARCH_WIKI.md`:
      `python3 scripts/domain_kb.py meta-review --db $DB --domain "<dom>" --round 2 --tsv-out 00_governance/HYPOTHESIS_TOURNAMENT.tsv`
-4. **Day-0 Measurement-Physics & Automated Design Probe**:
+4. **Day-0 Measurement-Physics, Clinical SOC & Design Probe**:
    - Run `python3 scripts/gewu_cli.py probe-design --metadata data/metadata.tsv --arm-col treatment --unit-col patient_id --batch-col slide_id --phenotype-col response --output 00_governance/DESIGN_AUDIT.json` to lock `n_per_arm`, `Cramér's V` collinearity, paired units, and `allowed_claim_scope`.
+   - For clinical survival cohorts, lock disease SOC covariates at Day 0 (e.g., ALBI/AFP/BCLC/PVTT/ALC in HCC) and single/cutpoint-free policy (`continuous_spline_hazard`, `multivariate_forest_ablation`); missing SOC caps claims to exploratory.
    - Fill all `[REQUIRED: ...]` slots in `00_governance/DAY0_CONTRACT.md`, lock irreversible choices in `00_governance/DECISIONS.md`, and verify `gewu_cli.py status --project-dir /path/to/proj` reports `day0_contract_ready: true`.

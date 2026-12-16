@@ -1728,8 +1728,273 @@ def scan_python_p11_physics(path: Path, text: str) -> List[Dict[str, Any]]:
     return findings
 
 
+_P12_STAT_GSEA_FUNCS: Set[str] = {
+    "spearmanr", "pearsonr", "ttest_ind", "ttest_rel", "mannwhitneyu",
+    "wilcoxon", "kruskal", "linregress", "ols", "mixedlm", "coxphfitter",
+    "gsea", "prerank", "enrichr", "run_ulm", "run_mlm", "deseq", "edger",
+    "deseqdataset", "glmqlftest",
+}
+_P12_PLOT_FUNCS: Set[str] = {
+    "scatter", "plot", "stripplot", "swarmplot", "boxplot", "violinplot",
+    "hist", "kdeplot", "regplot", "imshow", "hexbin", "errorbar", "bar",
+    "barh", "fill_between", "annotate", "text",
+}
+_P12_PLOT_FN_NAME_RE = re.compile(r"^(?:plot|draw|render|make_fig|save_fig|vis_|visualize)", re.IGNORECASE)
+_P12_MULTI_SEED_BOUND_RE = re.compile(
+    r"^(?:n_boot\w*|n_perm\w*|n_iter\w*|n_rep\w*|n_seeds?|n_resamp\w*|seeds?|b)$",
+    re.IGNORECASE,
+)
+_P12_SEED_ITER_VAR_RE = re.compile(
+    r"^(?:seeds|boot_seeds|perm_seeds|resamp_seeds|seed_list|rng_seeds|n_seeds)$",
+    re.IGNORECASE,
+)
+
+
+def _eval_const_int(node: ast.AST, const_ints: Dict[str, int]) -> Optional[int]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return int(node.value)
+    if isinstance(node, ast.Name) and node.id in const_ints:
+        return const_ints[node.id]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        inner = _eval_const_int(node.operand, const_ints)
+        return -inner if inner is not None else None
+    return None
+
+
+def _is_multi_seed_iter(
+    iter_node: ast.AST,
+    const_ints: Dict[str, int],
+    const_lens: Dict[str, int],
+) -> bool:
+    cur = iter_node
+    for _ in range(4):
+        if isinstance(cur, ast.Call) and _call_name(cur).lower() in {"enumerate", "tqdm", "iter", "reversed", "sorted", "list", "tuple"} and cur.args:
+            cur = cur.args[0]
+        else:
+            break
+    if isinstance(cur, ast.Call) and _call_name(cur).lower() in {"range", "trange", "arange"}:
+        if len(cur.args) == 1:
+            stop_v = _eval_const_int(cur.args[0], const_ints)
+            if stop_v is not None:
+                return stop_v >= 50
+            if isinstance(cur.args[0], ast.Name) and _P12_MULTI_SEED_BOUND_RE.match(cur.args[0].id):
+                return True
+            if isinstance(cur.args[0], ast.Attribute) and _P12_MULTI_SEED_BOUND_RE.match(cur.args[0].attr):
+                return True
+            return False
+        if len(cur.args) >= 2:
+            start_v = _eval_const_int(cur.args[0], const_ints)
+            stop_v = _eval_const_int(cur.args[1], const_ints)
+            step_v = _eval_const_int(cur.args[2], const_ints) if len(cur.args) >= 3 else 1
+            if start_v is not None and stop_v is not None and step_v is not None and step_v != 0:
+                cnt = max(0, (stop_v - start_v + (step_v - 1 if step_v > 0 else step_v + 1)) // step_v)
+                return cnt >= 50
+            if stop_v is not None:
+                return stop_v >= 50
+            if isinstance(cur.args[1], ast.Name) and _P12_MULTI_SEED_BOUND_RE.match(cur.args[1].id):
+                return True
+            if isinstance(cur.args[1], ast.Attribute) and _P12_MULTI_SEED_BOUND_RE.match(cur.args[1].attr):
+                return True
+            return False
+    if isinstance(cur, (ast.List, ast.Tuple, ast.Set)):
+        return len(cur.elts) >= 50
+    if isinstance(cur, ast.Name):
+        if cur.id in const_lens:
+            return const_lens[cur.id] >= 50
+        if _P12_SEED_ITER_VAR_RE.match(cur.id):
+            return True
+    if isinstance(cur, ast.Attribute) and _P12_SEED_ITER_VAR_RE.match(cur.attr):
+        return True
+    return False
+
+
+def scan_python_p12_subsampling(path: Path, text: str) -> List[Dict[str, Any]]:
+    """P12-9(a): Detect single-seed without-replacement subsampling feeding statistical/GSEA tests."""
+    if "# SIMULATION_ONLY:" in text or "# MULTI_SEED_SENSITIVITY_VERIFIED:" in text:
+        return []
+    try:
+        tree = ast.parse(text, filename=str(path))
+    except SyntaxError:
+        return []
+
+    has_stat_or_gsea = any(
+        isinstance(n, ast.Call) and _call_name(n).lower() in _P12_STAT_GSEA_FUNCS
+        for n in ast.walk(tree)
+    )
+    if not has_stat_or_gsea:
+        return []
+
+    parents: Dict[int, ast.AST] = {}
+    for par in ast.walk(tree):
+        for ch in ast.iter_child_nodes(par):
+            parents[id(ch)] = par
+
+    const_ints: Dict[str, int] = {}
+    const_lens: Dict[str, int] = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name):
+            vn = n.targets[0].id
+            iv = _eval_const_int(n.value, const_ints)
+            if iv is not None:
+                const_ints[vn] = iv
+            elif isinstance(n.value, (ast.List, ast.Tuple, ast.Set)):
+                const_lens[vn] = len(n.value.elts)
+            elif isinstance(n.value, ast.Call):
+                inner = n.value.args[0] if (_call_name(n.value).lower() in {"list", "tuple"} and n.value.args) else n.value
+                if isinstance(inner, ast.Call) and _call_name(inner).lower() in {"range", "arange"}:
+                    if len(inner.args) == 1:
+                        sv = _eval_const_int(inner.args[0], const_ints)
+                        if sv is not None:
+                            const_lens[vn] = max(0, sv)
+                    elif len(inner.args) >= 2:
+                        a0 = _eval_const_int(inner.args[0], const_ints)
+                        a1 = _eval_const_int(inner.args[1], const_ints)
+                        if a0 is not None and a1 is not None:
+                            const_lens[vn] = max(0, a1 - a0)
+
+    def _in_multi_seed_loop(node: ast.AST) -> bool:
+        cur: Optional[ast.AST] = node
+        while cur is not None:
+            cur = parents.get(id(cur))
+            if isinstance(cur, ast.For) and _is_multi_seed_iter(cur.iter, const_ints, const_lens):
+                return True
+            if isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                if any(_is_multi_seed_iter(g.iter, const_ints, const_lens) for g in cur.generators):
+                    return True
+        return False
+
+    def _enclosing_scope(node: ast.AST) -> ast.AST:
+        cur: Optional[ast.AST] = node
+        while cur is not None:
+            cur = parents.get(id(cur))
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return cur
+        return tree
+
+    def _is_plot_call(cnode: ast.Call) -> bool:
+        cn_low = _call_name(cnode).lower()
+        if cn_low in _P12_PLOT_FUNCS:
+            return True
+        if isinstance(cnode.func, ast.Attribute):
+            recv_low = _full_attr_str(cnode.func.value).lower()
+            if recv_low in {"plt", "ax", "sns", "fig"} or recv_low.startswith(("ax.", "plt.", "sns.", "ax_", "axes[")):
+                return True
+        return False
+
+    def _is_plotting_only_subsample(call_node: ast.Call) -> bool:
+        scope = _enclosing_scope(call_node)
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if _P12_PLOT_FN_NAME_RE.match(scope.name):
+                fn_has_stat = any(
+                    isinstance(sn, ast.Call) and _call_name(sn).lower() in _P12_STAT_GSEA_FUNCS
+                    for sn in ast.walk(scope)
+                )
+                if not fn_has_stat:
+                    return True
+        # Directly inside a plotting call argument
+        cur: Optional[ast.AST] = call_node
+        while cur is not None:
+            par = parents.get(id(cur))
+            if isinstance(par, ast.Call):
+                if _call_name(par).lower() in _P12_STAT_GSEA_FUNCS:
+                    return False
+                if _is_plot_call(par):
+                    return True
+            if isinstance(par, ast.stmt):
+                break
+            cur = par
+        # Assigned to a variable used exclusively in plotting calls
+        stmt_cur: Optional[ast.AST] = call_node
+        while stmt_cur is not None and not isinstance(stmt_cur, ast.stmt):
+            stmt_cur = parents.get(id(stmt_cur))
+        tgt_names: List[str] = []
+        if isinstance(stmt_cur, ast.Assign):
+            tgt_names = [t.id for t in stmt_cur.targets if isinstance(t, ast.Name)]
+        elif isinstance(stmt_cur, ast.AnnAssign) and isinstance(stmt_cur.target, ast.Name):
+            tgt_names = [stmt_cur.target.id]
+        if tgt_names:
+            all_loads: List[ast.Name] = [
+                n for n in ast.walk(scope)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in tgt_names
+            ]
+            if all_loads:
+                all_in_plot = True
+                for ld in all_loads:
+                    anc: Optional[ast.AST] = ld
+                    in_plot = False
+                    while anc is not None and anc is not scope:
+                        anc = parents.get(id(anc))
+                        if isinstance(anc, ast.Return):
+                            all_in_plot = False
+                            break
+                        if isinstance(anc, ast.Call):
+                            if _call_name(anc).lower() in _P12_STAT_GSEA_FUNCS:
+                                all_in_plot = False
+                                break
+                            if _is_plot_call(anc):
+                                in_plot = True
+                                break
+                    if not in_plot or not all_in_plot:
+                        all_in_plot = False
+                        break
+                if all_in_plot:
+                    return True
+        return False
+
+    lines = text.splitlines()
+    findings: List[Dict[str, Any]] = []
+    seen_lines: Set[int] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        cn = _call_name(node)
+        is_subsampling = False
+        if cn == "choice":
+            if any(kw.arg == "replace" and isinstance(kw.value, ast.Constant) and kw.value.value is False for kw in node.keywords):
+                is_subsampling = True
+        elif cn == "resample":
+            if any(kw.arg == "replace" and isinstance(kw.value, ast.Constant) and kw.value.value is False for kw in node.keywords):
+                is_subsampling = True
+        elif cn == "sample":
+            has_replace_true = any(
+                kw.arg == "replace" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                for kw in node.keywords
+            )
+            has_sample_args = bool(node.args) or any(
+                kw.arg in {"n", "frac", "random_state", "replace", "axis"} for kw in node.keywords
+            )
+            if not has_replace_true and has_sample_args:
+                is_subsampling = True
+        if not is_subsampling:
+            continue
+        lineno = getattr(node, "lineno", 1)
+        if lineno in seen_lines:
+            continue
+        if _ctx_has(lines, lineno, "# MULTI_SEED_SENSITIVITY_VERIFIED:") or _ctx_has(lines, lineno, "# PLOT_SUBSAMPLE_ONLY:"):
+            continue
+        if _in_multi_seed_loop(node):
+            continue
+        if _is_plotting_only_subsample(node):
+            continue
+        seen_lines.add(lineno)
+        call_disp = _full_attr_str(node.func) or cn
+        findings.append(
+            {
+                "file": str(path),
+                "line": lineno,
+                "rule": "SINGLE_SEED_SUBSAMPLING_VARIANCE",
+                "severity": "HIGH",
+                "detail": (
+                    f"Without-replacement subsampling '{call_disp}()' in statistical/GSEA script runs outside "
+                    "a multi-seed resampling loop (B >= 50); verify multi-seed stability or annotate # MULTI_SEED_SENSITIVITY_VERIFIED:"
+                ),
+            }
+        )
+    return findings
+
+
 def scan_python_cross_fn_and_immortal_time(path: Path, text: str) -> List[Dict[str, Any]]:
-    """Expose CROSS_FUNCTION_PRE_SPLIT_LEAKAGE, IMMORTAL_TIME_SURVIVAL_BIAS, P10 & P11 rules for audit-code."""
+    """Expose CROSS_FUNCTION_PRE_SPLIT_LEAKAGE, IMMORTAL_TIME_SURVIVAL_BIAS, P10, P11 & P12 rules for audit-code."""
     dummy_counts: Dict[str, Set[int]] = {}
     lines = text.splitlines()
     raw = _audit_python_ast_lineage(path, text, lines, dummy_counts)
@@ -1739,6 +2004,7 @@ def scan_python_cross_fn_and_immortal_time(path: Path, text: str) -> List[Dict[s
             out.append({**f, "file": str(path)})
     out.extend(scan_python_p10_anti_cosplay(path, text))
     out.extend(scan_python_p11_physics(path, text))
+    out.extend(scan_python_p12_subsampling(path, text))
     return out
 
 
@@ -1901,6 +2167,8 @@ def _scan_script_integrity(script_paths: Sequence[Path]) -> Tuple[List[Dict[str,
                 findings.append({**pf, "file": sp.name})
             for p11f in scan_python_p11_physics(sp, text):
                 findings.append({**p11f, "file": sp.name})
+            for p12f in scan_python_p12_subsampling(sp, text):
+                findings.append({**p12f, "file": sp.name})
         elif ext == ".r":
             findings.extend(_audit_r_dataflow_lineage(sp, text, lines, unit_counts_by_file))
     return findings, unit_counts_by_file
