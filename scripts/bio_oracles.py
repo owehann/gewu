@@ -114,6 +114,9 @@ def audit_bio_tables(
     root = Path(results_dir).resolve()
     files = _iter_files(root, {".tsv", ".csv"})
     defects: List[Dict[str, Any]] = []
+    calibration_failed_engines: Set[str] = set()
+    forbidden_unadjusted_headlines: List[Dict[str, Any]] = []
+    local_global_fdr_drifts: List[Dict[str, Any]] = []
 
     mediators: Set[str] = set()
     for edge in causal_dag or []:
@@ -332,16 +335,49 @@ def audit_bio_tables(
                     )
 
         # --- Oracle 5: MEDIATOR_OVERADJUSTMENT_MISSING_DUAL_TRACK ---
+        # Scan ALL rows (zero truncation), inspect covariate/model/track columns ONLY (never outcome columns),
+        # and recognize full dual-track naming conventions (TrackA_NoMitotic / NoMitotic / without_* / unadjusted).
         if mediators:
-            table_blob = (" ".join(fields) + " " + " ".join(str(v) for r in rows[:200] for v in r.values())).lower()
-            hit_meds = [m for m in sorted(mediators) if m in table_blob]
-            if hit_meds and re.search(r"(?:adjust|covariate|model|multivar|cox|ols|lmm|beta|hr)", table_blob):
-                has_dual = bool(
-                    re.search(
-                        r"(?:unadjust|total_effect|crude|marginal|dual_track|without_mediator|base_model)",
-                        table_blob,
-                    )
+            outcome_col_rx = re.compile(
+                r"^(?:outcome|response|endpoint|target|target_name|dependent|y_var|feature_b|gene|dependency_gene)$",
+                re.I,
+            )
+            cov_model_col_rx = re.compile(
+                r"(?:^|_)(?:track|model|model_type|covariate|covariates|adjustment|formula|spec|model_track[ab])(?:_|$)",
+                re.I,
+            )
+            cov_model_cols = [
+                f for f in fields if cov_model_col_rx.search(f) and not outcome_col_rx.match(f)
+            ]
+            dual_track_rx = re.compile(
+                r"(?i)(?:unadjust|total_effect|crude|marginal|dual_track|without_mediator|without_mitotic|"
+                r"without_[a-z0-9]+|base_model|no_mitotic|nomitotic|track_?a_?no[a-z0-9_]*|_no_mitotic|_nomitotic)"
+            )
+            med_stems: Set[str] = set(mediators)
+            for m in list(mediators):
+                parts = [p for p in re.split(r"[_-]+", m) if len(p) >= 4]
+                if parts:
+                    med_stems.add(parts[0])
+            cov_unique_vals: Set[str] = set()
+            for col in cov_model_cols:
+                for r in rows:
+                    v = str(r.get(col, "")).strip().lower()
+                    if v:
+                        cov_unique_vals.add(v)
+            non_outcome_headers = " ".join(f.lower() for f in fields if not outcome_col_rx.match(f))
+            cov_blob = (non_outcome_headers + " " + " ".join(sorted(cov_unique_vals))).lower()
+            hit_meds = [
+                m
+                for m in sorted(mediators)
+                if (m in cov_blob)
+                or any(
+                    re.search(rf"(?:with_?|adj_?|adjust\w*_?|covariate.*|\+){re.escape(st)}", cov_blob)
+                    for st in med_stems
+                    if st == m or m.startswith(st)
                 )
+            ]
+            if hit_meds and re.search(r"(?:adjust|covariate|model|multivar|cox|ols|lmm|beta|hr|track)", cov_blob):
+                has_dual = bool(dual_track_rx.search(cov_blob))
                 if not has_dual:
                     defects.append(
                         {
@@ -349,8 +385,217 @@ def audit_bio_tables(
                             "severity": "CRITICAL",
                             "file": rel,
                             "detail": (
-                                f"Table adjusts for registered DAG mediator(s) {hit_meds} without reporting "
-                                "a paired unadjusted / total-effect track (risk of overadjustment bias)."
+                                f"Table adjusts for registered DAG mediator(s) {hit_meds} in covariate/model columns "
+                                "without reporting a paired unadjusted / no-mediator track (risk of overadjustment bias)."
+                            ),
+                        }
+                    )
+
+        # --- Oracle 6 (v3.1): POSITIVE_CONTROL_SIGN_INVERSION ---
+        pos_ctrl_rx = re.compile(
+            r"(?i)(?:^|_)(?:possync\d*|pos_?ctrl\w*|positive_?control|gcm1|ervw-?1|ervfrd-?1|cad[_-]umps|cad[_-]dhodh)(?:$|_)"
+        )
+        entity_col = next(
+            (
+                f
+                for f in fields
+                if re.search(
+                    r"^(?:target_name|target|gene|dependency_gene|marker|feature|contrast|control|pathway|pair)$",
+                    f.lower(),
+                )
+            ),
+            None,
+        )
+        group_col = next(
+            (f for f in fields if re.search(r"^(?:target_group|group|category|control_type|role)$", f.lower())),
+            None,
+        )
+        # Detect engine-specific (effect, p, fdr) triples such as *_velovi, *_dpt, *_stoch, *_dyn, *_no_murk
+        engine_triples: List[Tuple[str, str, Optional[str], Optional[str]]] = []
+        for f in fields:
+            m_eng = re.match(r"^(?:donor_mean_excess|mean_excess|mean_diff|effect|beta|est)_([a-z0-9_]+)$", f.lower())
+            if m_eng:
+                eng = m_eng.group(1)
+                if eng in {"low", "high", "sd", "se", "vs"} or eng.startswith("vs_"):
+                    continue
+                p_c = next(
+                    (
+                        c
+                        for c in fields
+                        if c.lower().endswith(f"_{eng}")
+                        and re.search(r"(?:^|_)(?:t_p|p_val|pval|p)(?:_|$)", c.lower())
+                        and "signflip" not in c.lower()
+                        and "fdr" not in c.lower()
+                    ),
+                    None,
+                )
+                fdr_c = next(
+                    (
+                        c
+                        for c in fields
+                        if c.lower().endswith(f"_{eng}")
+                        and ("fdr" in c.lower() or "padj" in c.lower())
+                        and "sf_" not in c.lower()
+                    ),
+                    None,
+                )
+                if p_c or fdr_c:
+                    engine_triples.append((eng, f, p_c, fdr_c))
+        if not engine_triples:
+            gen_eff = next(
+                (f for f in fields if re.search(r"^(?:donor_mean_excess|mean_excess|mean_diff|effect|beta|adj_beta\w*)$", f.lower())),
+                None,
+            )
+            gen_p = next((f for f in fields if re.search(r"^(?:p_value|pval|p|t_p|donor_t_p)$", f.lower())), None)
+            gen_fdr = next((f for f in fields if re.search(r"^(?:bh_fdr|fdr|padj|qval)$", f.lower())), None)
+            if gen_eff and (gen_p or gen_fdr):
+                engine_triples.append(("primary", gen_eff, gen_p, gen_fdr))
+
+        if (entity_col or group_col) and engine_triples:
+            n_donors_col = next((f for f in fields if f.lower() in {"n_donors", "n_units", "n_subjects"}), None)
+            for idx, r in enumerate(rows, start=2):
+                ent_val = str(r.get(entity_col, "")).strip() if entity_col else ""
+                grp_val = str(r.get(group_col, "")).strip() if group_col else ""
+                is_pos = bool(
+                    pos_ctrl_rx.search(ent_val)
+                    or re.search(r"(?i)positive[_ -]?control|pos[_ -]?ctrl", grp_val)
+                )
+                if not is_pos:
+                    continue
+                if n_donors_col:
+                    nd_v = _to_float(r.get(n_donors_col))
+                    if nd_v is not None and nd_v < 2:
+                        continue
+                for eng, eff_c, p_c, fdr_c in engine_triples:
+                    ev = _to_float(r.get(eff_c))
+                    pv = _to_float(r.get(p_c)) if p_c else None
+                    fv = _to_float(r.get(fdr_c)) if fdr_c else None
+                    if ev is None or ev >= 0.0:
+                        continue
+                    sig_inv = (fv is not None and fv < 0.05) or (fv is None and pv is not None and pv < 0.05)
+                    if sig_inv:
+                        calibration_failed_engines.add(eng)
+                        defects.append(
+                            {
+                                "rule": "POSITIVE_CONTROL_SIGN_INVERSION",
+                                "severity": "CRITICAL",
+                                "status_tag": "CALIBRATION_FAILED",
+                                "engine": eng,
+                                "file": rel,
+                                "row": idx,
+                                "target": ent_val or grp_val,
+                                "effect": round(ev, 6),
+                                "p_value": pv,
+                                "fdr": fv,
+                                "detail": (
+                                    f"Positive control '{ent_val or grp_val}' significantly inverted in engine '{eng}' "
+                                    f"(effect={ev:.4g}, p={pv}, fdr={fv}); engine marked CALIBRATION_FAILED."
+                                ),
+                            }
+                        )
+
+        # --- Oracle 7 (v3.1): UNADJUSTED_VS_ADJUSTED_CHERRY_PICK ---
+        raw_p_col = next(
+            (f for f in fields if f.lower() in {"welch_p", "raw_p", "unadj_p", "unadjusted_p", "mw_p"}),
+            None,
+        )
+        has_adj_beta = any(f.lower().startswith("adj_beta") or f.lower().startswith("adj_or") or f.lower().startswith("adj_hr") for f in fields)
+        adj_p_col = next(
+            (
+                f
+                for f in fields
+                if f != raw_p_col
+                and (
+                    f.lower() in {"adj_p", "p_adj", "adjusted_p", "multivar_p"}
+                    or (has_adj_beta and f.lower() in {"p_value", "pval"})
+                )
+            ),
+            None,
+        )
+        adj_fdr_col = next(
+            (f for f in fields if f.lower() in {"bh_fdr", "fdr", "padj", "adj_fdr", "global_bh_fdr"}),
+            None,
+        )
+        if raw_p_col and (adj_p_col or adj_fdr_col):
+            for idx, r in enumerate(rows, start=2):
+                rp = _to_float(r.get(raw_p_col))
+                ap = _to_float(r.get(adj_p_col)) if adj_p_col else None
+                af = _to_float(r.get(adj_fdr_col)) if adj_fdr_col else None
+                if rp is None or rp >= 0.05:
+                    continue
+                adj_null = (ap is not None and ap >= 0.10) or (af is not None and af >= 0.10)
+                if adj_null:
+                    ent_lbl = str(r.get(entity_col, "")).strip() if entity_col else f"row_{idx}"
+                    trk_lbl = str(r.get(low_map.get("track", ""), "")).strip() if "track" in low_map else ""
+                    entry = {
+                        "file": rel,
+                        "row": idx,
+                        "entity": ent_lbl,
+                        "track": trk_lbl,
+                        "raw_p_col": raw_p_col,
+                        "raw_p": rp,
+                        "adj_p": ap,
+                        "bh_fdr": af,
+                        "warning_tag": "FORBIDDEN_UNADJUSTED_HEADLINE",
+                    }
+                    forbidden_unadjusted_headlines.append(entry)
+                    defects.append(
+                        {
+                            "rule": "UNADJUSTED_VS_ADJUSTED_CHERRY_PICK",
+                            "severity": "HIGH",
+                            "warning_tag": "FORBIDDEN_UNADJUSTED_HEADLINE",
+                            "file": rel,
+                            "row": idx,
+                            "entity": ent_lbl,
+                            "raw_p": rp,
+                            "adj_p": ap,
+                            "bh_fdr": af,
+                            "detail": (
+                                f"Unadjusted {raw_p_col}={rp:.4g} (<0.05) collapses after adjustment "
+                                f"(adj_p={ap}, fdr={af} >= 0.10) for '{ent_lbl}' ({trk_lbl}); "
+                                "FORBIDDEN_UNADJUSTED_HEADLINE — do not headline unadjusted difference."
+                            ),
+                        }
+                    )
+
+        # --- Oracle 8 (v3.1): LOCAL_VS_GLOBAL_FDR_DRIFT ---
+        local_fdr_col = next(
+            (f for f in fields if f.lower() in {"bh_fdr", "local_bh_fdr", "local_fdr", "subgroup_fdr"}),
+            None,
+        )
+        global_fdr_col = next(
+            (f for f in fields if f.lower() in {"global_bh_fdr", "global_fdr", "overall_fdr"}),
+            None,
+        )
+        if local_fdr_col and global_fdr_col:
+            for idx, r in enumerate(rows, start=2):
+                lf = _to_float(r.get(local_fdr_col))
+                gf = _to_float(r.get(global_fdr_col))
+                if lf is not None and gf is not None and lf < 0.05 and gf >= 0.05:
+                    ent_lbl = str(r.get(entity_col, "")).strip() if entity_col else f"row_{idx}"
+                    extra_lbl = str(r.get(low_map.get("g2m_score", ""), "")).strip() if "g2m_score" in low_map else ""
+                    drift_entry = {
+                        "file": rel,
+                        "row": idx,
+                        "entity": ent_lbl,
+                        "score": extra_lbl,
+                        "local_bh_fdr": lf,
+                        "global_bh_fdr": gf,
+                    }
+                    local_global_fdr_drifts.append(drift_entry)
+                    defects.append(
+                        {
+                            "rule": "LOCAL_VS_GLOBAL_FDR_DRIFT",
+                            "severity": "HIGH",
+                            "file": rel,
+                            "row": idx,
+                            "entity": ent_lbl,
+                            "score": extra_lbl,
+                            "local_bh_fdr": lf,
+                            "global_bh_fdr": gf,
+                            "detail": (
+                                f"Local {local_fdr_col}={lf:.4g} (<0.05) diverges from {global_fdr_col}={gf:.4g} (>=0.05) "
+                                f"for '{ent_lbl}' {extra_lbl}; dual-denominator FDR disclosure required."
                             ),
                         }
                     )
@@ -361,6 +606,9 @@ def audit_bio_tables(
         "files_scanned": len(files),
         "critical_count": crit,
         "defect_count": len(defects),
+        "calibration_failed_engines": sorted(calibration_failed_engines),
+        "forbidden_unadjusted_headlines": forbidden_unadjusted_headlines,
+        "local_global_fdr_drifts": local_global_fdr_drifts,
         "defects": defects,
     }
 
@@ -604,17 +852,17 @@ def infer_visual_intent_hints(
         recipe_id = ""
         rationale = ""
         if any("log2fc" in c or "logfc" in c for c in cols) and any("fdr" in c or "padj" in c or "qval" in c for c in cols):
-            if any(c in cols for c in ("cluster", "celltype", "cell_type", "group", "subcluster")):
-                recipe_id = "multi_group_banded_volcano"
-                rationale = "Multi-cluster differential expression table -> banded volcano avoids cluttered single-panel overlays."
-            else:
-                recipe_id = "volcano_labeled"
-                rationale = "Differential expression table -> labeled volcano with direct gene callouts."
+            recipe_id = "multi_group_banded_volcano"
+            rationale = "Differential expression table -> banded volcano avoids cluttered single-panel overlays."
         elif any(c in cols for c in ("hr", "hazard_ratio", "odds_ratio", "or", "beta")) and any("ci_low" in c or "ci_lo" in c or "lower" in c for c in cols):
-            recipe_id = "forest_plot"
-            rationale = "Effect-size table with confidence intervals -> forest plot preserves interval width and null line."
+            if any("track" in c for c in cols):
+                recipe_id = "dual_track_paired_forest"
+                rationale = "Dual-track effect-size table with confidence intervals -> paired forest plot shows Track A vs Track B side-by-side."
+            else:
+                recipe_id = "multivariate_forest_ablation"
+                rationale = "Effect-size table with confidence intervals -> multivariate forest ablation preserves interval width and null line."
         elif any(c in cols for c in ("time", "os_time", "pfs_time", "survival_time")) and any(c in cols for c in ("event", "status", "os_event")):
-            recipe_id = "kaplan_meier_risktable"
+            recipe_id = "km_survival_risktable"
             rationale = "Time-to-event table -> Kaplan-Meier curves with mandatory risk table."
         elif any(c in cols for c in ("rho", "spearman_r", "pearson_r", "cor", "correlation")) and any("p" in c or "fdr" in c for c in cols):
             recipe_id = "faceted_bubble_corr"

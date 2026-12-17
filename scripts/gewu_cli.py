@@ -4525,6 +4525,9 @@ def cmd_gate_project(args: argparse.Namespace) -> int:
         "freeze_status": freeze_status,
         "bio_code": bio_code_rep,
         "bio_tables": bio_tbl_rep,
+        "calibration_failed_engines": bio_tbl_rep.get("calibration_failed_engines", []),
+        "forbidden_unadjusted_headlines": bio_tbl_rep.get("forbidden_unadjusted_headlines", []),
+        "local_global_fdr_drifts": bio_tbl_rep.get("local_global_fdr_drifts", []),
         "cross_round_regression": reg_rep,
         "visual_intent_hints": visual_hints,
     }
