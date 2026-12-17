@@ -568,7 +568,7 @@ class GewuPhaseP9Test(unittest.TestCase):
     def test_p9_07_subcommand_count_26_and_version_150_and_doc_budget(self) -> None:
         parser = gewu_cli.build_parser()
         sub_actions = [a for a in parser._actions if getattr(a, "choices", None) is not None]
-        self.assertEqual(len(sub_actions[0].choices), 26)
+        self.assertEqual(len(sub_actions[0].choices), 28)
         self.assertLess((REPO_ROOT / "rules" / "AGENTS.md").stat().st_size, 5120)
         self.assertEqual(json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], "2.2.0")
 

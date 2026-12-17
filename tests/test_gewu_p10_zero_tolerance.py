@@ -684,7 +684,7 @@ class GewuPhaseP10ZeroToleranceTest(unittest.TestCase):
     def test_p10_07_invariants_26_subcommands_v200_and_doc_budget(self) -> None:
         parser = gewu_cli.build_parser()
         sub_actions = [a for a in parser._actions if getattr(a, "choices", None) is not None]
-        self.assertEqual(len(sub_actions[0].choices), 26)
+        self.assertEqual(len(sub_actions[0].choices), 28)
         agents_bytes = (REPO_ROOT / "rules" / "AGENTS.md").stat().st_size
         self.assertLess(agents_bytes, 5120)
         self.assertEqual(json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], "2.2.0")

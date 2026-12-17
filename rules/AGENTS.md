@@ -1,24 +1,18 @@
-# Gewu (格物) — Constitutional Rules (`rules/AGENTS.md`, v2.2.0)
+# Gewu (格物) — Constitutional Rules (`rules/AGENTS.md`, v3.0)
 
-Invariants for **格物 (`gewu`)** across **格物 `gewu` · 丹青 `danqing` · 文枢 `wenshu`** (`SUITE_INTEROP_CONTRACT_v3`, P11–P12 + v2.2.0):
+Invariants for **格物 (`gewu`)** across **格物 `gewu` · 丹青 `danqing` · 文枢 `wenshu`**:
 
-1. **Law 0 — Non-Sufficiency of Green Lights, Full-Scope Audits, Design Card & Fresh-Eyes Cap**:
-   - `STATIC-CLEAN`, `TABLES-CLEAN`, and `RELEASE-SEALED` are necessary, never sufficient proof of formula/biological validity (`static_clean_disclaimer` in `gewu.release_seal.v2.0`).
-   - Strict `audit-code` scans ALL active code dirs (`PARTIAL_SCOPE_AUDIT_BYPASS`, never skipping `.dot_dir`/`.*_kernel`) and rejects embedded kernel copies (`UNAUTHORIZED_EMBEDDED_KERNEL_COPY`); `--allow-partial-scope` emits `PARTIAL-SCOPE-UNVERIFIED` and blocks sealing (`PARTIAL_SCOPE_SEAL_FORBIDDEN`).
-   - Lock `FORMULA_AND_DESIGN_CARD.json` (`formula_spec`, `contrast_matrix`, `unit_of_inference`, `dof_formula`, `multiple_testing_family`, `frozen_sap_decision_rules`, `author_session_fp != reviewer_session_fp`) via `--design-card`; fail closed on `MISSING_BUNDLE_AUTHOR_SESSION_FP`, `DESIGN_CARD_AUTHOR_FP_MISMATCH`, or `PREMATURE_DEFECT_TICKET_CLOSURE`; `--reviewer-round > 3` requires `--logic-audit-verdict` (`REVIEWER_FATIGUE_FRESH_EYES_REQUIRED`).
-2. **Three-Pillar Single Authority**:
-   - **格物 (`gewu`)** owns `L0–L3` truth (`DAY0_CONTRACT.md`, `FROZEN_MANIFEST.tsv`, `research_world.sqlite`, `CLAIMS_LEDGER.tsv`, `CITATIONS_VERIFIED.bib`, `evidence_bundle.json`), `verify-evidence-binding --emit-release-seal`, and `audit-privacy`. Delegate prose/decks to **文枢 (`wenshu`)** and figures/tables to **丹青 (`danqing`)**.
-3. **Day-0 Measurement Physics, Unit-of-Inference & Track Quarantine**:
-   - Init `00_governance/DAY0_CONTRACT.md` (`gewu_cli.py init`) and declare `# UNIT_OF_INFERENCE: <unit>` in every stats script; code `dof`/tests must match (`COMMENT_VS_CODE_UNIT_MISMATCH`).
-   - Track A (`results/`): SHA-256 `freeze` (`--remote-raw-attestation` limited to `00_raw_readonly/` with matching `manifest_sha256`) + `shadow-diff` (`< 5%`), flagging unfrozen scripts as `PROVENANCE-INCOMPLETE` (`UNFROZEN_ACTIVE_PIPELINE_SCRIPT`); Track B (`exploratory/`): `sandbox-step` auto-rollback + `RESEARCH_WIKI.md`.
-4. **Zero Fabrication, Anti-Cosplay, Measurement Physics & Deep Stats (Python, R & Shell)**:
-   - Forbid group-keyed constants, score dilution blends, silent `.get()` defaults, synthetic draws outside `# SIMULATION_ONLY:`, `/tmp` paths, within-unit z-cutoffs, `|| true` audit suppression, and `/tmp` symlink evasion.
-   - Forbid `SILENT_EXCEPTION_SWALLOW`, `DEAD_METHOD_OR_WEIGHT_COSPLAY`, `SILENT_UNCORRECTED_FALLBACK`, unanchored/antonym `FUZZY_ENTITY_REGEX_MATCH`, `UNNORMALIZED_ANNDATA_RAW_MEAN`, `UNSCALED_SPATIAL_PIXEL_AS_MICRON`, `INVALID_STOUFFER_ON_FISHER_Z`, `UNALIGNED_SHARD_PCA_CONCAT`, `CONTRAST_DESIGN_MATRIX_ALIAS`, `GENE_LEVEL_ULM_PSEUDOREPLICATION`, `DOUBLE_CENSORED_ZERO_DELTA_OLS`, `POST_HOC_SAP_SUBGROUP_RESCUE`, `SINGLE_SEED_SUBSAMPLING_VARIANCE`, and `NON_DETERMINISTIC_PYTHON_HASH`.
-5. **Tables, SAP, Replication Parity & Non-Vacuous Binding**:
-   - Enforce table Rules 1–11 (`ZERO_VARIANCE_METRIC`, `DUPLICATE_SENSITIVITY_COLUMN`, `LOCAL_ONLY_SUBGROUP_FDR`, `LOW_COUNT_SUPPORT_FRAGILITY`, `BULK_SCRNA_ECOLOGICAL_DISCORDANCE`), `--sap-contract` + `--scorecard-table`, `--replication-table` (`STRAWMAN_ZERO_BASELINE_REPLICATION`), Danqing P10 `.canvas.json` hits, and `VACUOUS_EVIDENCE_BINDING` (`claims_used_count >= 1`).
-6. **Tiered Verdicts, Anti-Sloth Re-Audit, Blind Arena & Public Voice Firewall**:
-   - Never output bare `"PASS"`, self-certify (`author != reviewer`), or run delta-only re-audits (every round re-runs full `audit-code`, `audit-tables --require-fdr`, `freeze --mode verify`, and checks >=3 upstream scripts + >=3 raw TSVs); reserve `SCIENTIFIC-PASS` for humans. Run `blind-seal`/`blind-unseal`, `lock-assay`, and `audit-privacy --check-public-jargon` (`L0-L4`/`Wave`/`CleanN`/`SAP vN`/`Ledger-Verified`) before release.
-7. **Clinical SOC, Cutpoint Lock, R2+ QC Back-Check, Monotonic DAG & Visual Handoff (v2.2.0)**:
-   - Clinical survival claims MUST verify disease SOC covariates (e.g. ALBI/AFP/BCLC/PVTT/ALC); missing SOC caps claims as unadjusted exploratory. Lock 1 pre-registered cutpoint or prefer cutpoint-free continuous models (`continuous_spline_hazard`); forbid highlighting borderline FDR (`> 0.05`).
-   - Before promoting/relabeling/merging clusters in R2+, back-check upstream QC (single-sample dominance, UMI tail, cell-cycle, gene-set collinearity), verify merges do not erase significant sub-states, and close directional paradoxes.
-   - Enforce monotonic DAG (`Stats < PNG < Notes < Cloud < Freeze < Bundle`), require `audit-verdict --ledger` (`checked_claims_count >= 1`), and attach `--visual-intent-json` (`visual_intent_hints[]`) for Danqing/Wenshu `recipe_id` routing.
+1. **Law 0 — Non-Sufficiency of Green Lights, Full-Scope Audits & Fresh-Eyes Cap**:
+   - `STATIC-CLEAN`, `TABLES-CLEAN`, `PROJECT-GATES-CLEAN`, and `RELEASE-SEALED` are necessary, never sufficient proof of biological/causal truth.
+   - Strict `audit-code` and `gate-project` scan ALL active code dirs (zero partial-scope bypass, zero embedded kernel copy). Lock `FORMULA_AND_DESIGN_CARD.json` (`author_session_fp != reviewer_session_fp`); `--reviewer-round > 3` requires fresh-eyes `--logic-audit-verdict`.
+2. **Stage-0 Biology Lock & Living World Model (`lock-stage0`)**:
+   - Before coding, initialize `00_governance/DAY0_CONTRACT.md` + `research_world.sqlite` (`molecule_ontology`, `causal_dag`, `collaborator_profile`, `review_rounds`) and declare `# UNIT_OF_INFERENCE:` in every stats script (`COMMENT_VS_CODE_UNIT_MISMATCH`).
+   - Run `design-power` with automatic `0.6x–0.7x` Winner's Curse shrinkage whenever discovery `|effect_g| > 1.0`.
+3. **Biology & Statistical Forensics (`gate-project`, `bio_oracles.py`)**:
+   - Block fabrication, group-keyed constants, silent `.get()` defaults, `/tmp` staging, `SILENT_EXCEPTION_SWALLOW`, `UNNORMALIZED_ANNDATA_RAW_MEAN`, `UNSCALED_SPATIAL_PIXEL_AS_MICRON`, `GENE_LEVEL_ULM_PSEUDOREPLICATION`, and `NON_DETERMINISTIC_PYTHON_HASH`.
+   - Block biological failure modes: `TRANS_LIGAND_SAME_CELL_MISINTERPRETATION` (calling same-cell `EFNB2/DLL4/CD274 == 0` `"ligand_free"` in dissociated scRNA-seq), `SINGLE_SUBJECT_DOMINATED`, `LOW_STRATUM_CELL_COLLAPSE` (`<5` cells/donor), `SMALL_DENOMINATOR_RATIO`, `LABEL_MARKER_CONTRADICTION`, `MEDIATOR_OVERADJUSTMENT_MISSING_DUAL_TRACK`, `PSEUDO_DETERMINISTIC_NMF_STABILITY`, `SILENT_COXPHF_FALLBACK`, and `ASSAY_PANEL_COVERAGE_UNCHECKED`.
+   - Enforce cross-round anti-shrinkage diff (`SILENT_COHORT_N_SHRINKAGE`, `SILENT_ENDPOINT_SHRINKAGE`, `SILENT_METHOD_SWITCH`) against `DECISIONS.md`.
+4. **Tables, Evidence Binding, Verdicts & Public Voice**:
+   - Enforce table Rules 1–11, Danqing `.canvas.json` SHA-256 hits, `VACUOUS_EVIDENCE_BINDING`, and `VACUOUS_VERDICT_NO_CLAIM_GROUNDING` (`audit-verdict --ledger` requires `checked_claims_count >= 1`).
+   - Never output bare `"PASS"`, self-certify, or run delta-only re-audits; reserve `SCIENTIFIC-PASS` for humans.
+   - Verify clinical SOC covariates (or cap as exploratory), lock single/cutpoint-free survival models, forbid highlighting borderline `FDR > 0.05`, emit `visual_intent_hints[]` for Danqing/Wenshu, and run `audit-privacy --check-public-jargon` before release.

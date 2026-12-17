@@ -394,6 +394,53 @@ CREATE TABLE IF NOT EXISTS hypothesis_meta_reviews (
     selected_control_id TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS molecule_ontology (
+    symbol TEXT PRIMARY KEY,
+    signaling_mode TEXT NOT NULL CHECK (signaling_mode IN (
+        'juxtacrine_trans', 'paracrine_trans', 'autocrine_cis',
+        'intracellular', 'secreted', 'nuclear_tf', 'receptor', 'unknown'
+    )),
+    compartment TEXT NOT NULL DEFAULT '',
+    binding_partners_json TEXT NOT NULL DEFAULT '[]',
+    assay_caveats TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS causal_dag (
+    edge_id TEXT PRIMARY KEY,
+    source_node TEXT NOT NULL,
+    target_node TEXT NOT NULL,
+    edge_type TEXT NOT NULL CHECK (edge_type IN (
+        'direct_causal', 'mediator', 'confounder', 'collider', 'instrument', 'exploratory'
+    )),
+    mediator_node TEXT NOT NULL DEFAULT '',
+    adjustment_rule TEXT NOT NULL DEFAULT '',
+    evidence_note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS collaborator_profile (
+    note_id TEXT PRIMARY KEY,
+    collaborator_name TEXT NOT NULL,
+    domain_focus TEXT NOT NULL DEFAULT '',
+    recurring_question TEXT NOT NULL,
+    anticipated_followup TEXT NOT NULL DEFAULT '',
+    priority TEXT NOT NULL DEFAULT 'HIGH',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS review_rounds (
+    round_id TEXT PRIMARY KEY,
+    round_index INTEGER NOT NULL,
+    cohort_n INTEGER NOT NULL,
+    endpoints_json TEXT NOT NULL DEFAULT '[]',
+    null_claims_json TEXT NOT NULL DEFAULT '[]',
+    primary_method TEXT NOT NULL DEFAULT '',
+    ledger_sha256 TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    recorded_at TEXT NOT NULL
+);
 """
 
 
@@ -1134,6 +1181,24 @@ def cmd_design_power(args: argparse.Namespace) -> int:
             for p in powers:
                 grid.append(_required_sample_size(args.effect_g, r, a, p, args.dropout))
 
+    # v3.0 Winner's Curse Shrinkage Guard: when small-N discovery reports |g| > 1.0,
+    # automatically compute conservative 0.6x and 0.7x shrinkage sample-size grids.
+    winners_curse_warning: Optional[str] = None
+    conservative_shrinkage_grid: List[Dict[str, Any]] = []
+    if abs(float(args.effect_g)) > 1.0:
+        winners_curse_warning = (
+            f"Reported effect_g={args.effect_g} exceeds 1.0 (high Winner's Curse inflation risk "
+            "in discovery cohorts). Prospective validation power must plan against 0.6x-0.7x shrunk effects."
+        )
+        for factor in (0.6, 0.7):
+            shrunk_g = round(abs(float(args.effect_g)) * factor, 4)
+            for r in ratios:
+                for a in alphas:
+                    for p in powers:
+                        row = _required_sample_size(shrunk_g, r, a, p, args.dropout)
+                        row["shrinkage_factor"] = factor
+                        conservative_shrinkage_grid.append(row)
+
     if args.out_tsv:
         out_p = Path(args.out_tsv).resolve()
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -1142,15 +1207,17 @@ def cmd_design_power(args: argparse.Namespace) -> int:
             writer.writeheader()
             writer.writerows(grid)
 
-    _write_json_out(
-        {
-            "status": "POWER_COMPUTED",
-            "effect_g": args.effect_g,
-            "dropout": args.dropout,
-            "scenarios": grid,
-        },
-        args.output,
-    )
+    out_payload: Dict[str, Any] = {
+        "status": "POWER_COMPUTED",
+        "effect_g": args.effect_g,
+        "dropout": args.dropout,
+        "scenarios": grid,
+    }
+    if winners_curse_warning:
+        out_payload["winners_curse_warning"] = winners_curse_warning
+        out_payload["conservative_shrinkage_grid"] = conservative_shrinkage_grid
+
+    _write_json_out(out_payload, args.output)
     return 0
 
 
@@ -1274,3 +1341,209 @@ def cmd_verify_arena_ledger(args: argparse.Namespace) -> int:
         args.output,
     )
     return 0 if intact else 1
+
+
+# ---------------------------------------------------------------------------
+# Living Biology World Model Helpers (v3.0)
+# ---------------------------------------------------------------------------
+def upsert_molecule_ontology(
+    db_path: Path,
+    symbol: str,
+    signaling_mode: str,
+    compartment: str = "",
+    binding_partners: Optional[List[str]] = None,
+    assay_caveats: str = "",
+) -> Dict[str, Any]:
+    conn = _connect(Path(db_path).resolve())
+    now = _utc_now_iso()
+    try:
+        ensure_schema(conn)
+        conn.execute(
+            """
+            INSERT INTO molecule_ontology (
+                symbol, signaling_mode, compartment, binding_partners_json, assay_caveats, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                signaling_mode=excluded.signaling_mode,
+                compartment=excluded.compartment,
+                binding_partners_json=excluded.binding_partners_json,
+                assay_caveats=excluded.assay_caveats,
+                updated_at=excluded.updated_at
+            """,
+            (
+                symbol.strip().upper(),
+                signaling_mode.strip(),
+                compartment.strip(),
+                json.dumps(binding_partners or [], ensure_ascii=False),
+                assay_caveats.strip(),
+                now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"symbol": symbol.strip().upper(), "signaling_mode": signaling_mode.strip(), "updated_at": now}
+
+
+def upsert_causal_dag(
+    db_path: Path,
+    edge_id: str,
+    source_node: str,
+    target_node: str,
+    edge_type: str,
+    mediator_node: str = "",
+    adjustment_rule: str = "",
+    evidence_note: str = "",
+) -> Dict[str, Any]:
+    conn = _connect(Path(db_path).resolve())
+    now = _utc_now_iso()
+    try:
+        ensure_schema(conn)
+        conn.execute(
+            """
+            INSERT INTO causal_dag (
+                edge_id, source_node, target_node, edge_type, mediator_node,
+                adjustment_rule, evidence_note, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(edge_id) DO UPDATE SET
+                source_node=excluded.source_node,
+                target_node=excluded.target_node,
+                edge_type=excluded.edge_type,
+                mediator_node=excluded.mediator_node,
+                adjustment_rule=excluded.adjustment_rule,
+                evidence_note=excluded.evidence_note,
+                updated_at=excluded.updated_at
+            """,
+            (
+                edge_id.strip(),
+                source_node.strip(),
+                target_node.strip(),
+                edge_type.strip(),
+                mediator_node.strip(),
+                adjustment_rule.strip(),
+                evidence_note.strip(),
+                now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"edge_id": edge_id.strip(), "edge_type": edge_type.strip(), "updated_at": now}
+
+
+def upsert_collaborator_note(
+    db_path: Path,
+    note_id: str,
+    collaborator_name: str,
+    recurring_question: str,
+    domain_focus: str = "",
+    anticipated_followup: str = "",
+    priority: str = "HIGH",
+) -> Dict[str, Any]:
+    conn = _connect(Path(db_path).resolve())
+    now = _utc_now_iso()
+    try:
+        ensure_schema(conn)
+        conn.execute(
+            """
+            INSERT INTO collaborator_profile (
+                note_id, collaborator_name, domain_focus, recurring_question,
+                anticipated_followup, priority, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(note_id) DO UPDATE SET
+                collaborator_name=excluded.collaborator_name,
+                domain_focus=excluded.domain_focus,
+                recurring_question=excluded.recurring_question,
+                anticipated_followup=excluded.anticipated_followup,
+                priority=excluded.priority,
+                updated_at=excluded.updated_at
+            """,
+            (
+                note_id.strip(),
+                collaborator_name.strip(),
+                domain_focus.strip(),
+                recurring_question.strip(),
+                anticipated_followup.strip(),
+                priority.strip(),
+                now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"note_id": note_id.strip(), "collaborator_name": collaborator_name.strip(), "updated_at": now}
+
+
+def record_review_round(
+    db_path: Path,
+    round_id: str,
+    round_index: int,
+    cohort_n: int,
+    endpoints: Optional[List[str]] = None,
+    null_claims: Optional[List[str]] = None,
+    primary_method: str = "",
+    ledger_sha256: str = "",
+    notes: str = "",
+) -> Dict[str, Any]:
+    conn = _connect(Path(db_path).resolve())
+    now = _utc_now_iso()
+    try:
+        ensure_schema(conn)
+        conn.execute(
+            """
+            INSERT INTO review_rounds (
+                round_id, round_index, cohort_n, endpoints_json, null_claims_json,
+                primary_method, ledger_sha256, notes, recorded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(round_id) DO UPDATE SET
+                round_index=excluded.round_index,
+                cohort_n=excluded.cohort_n,
+                endpoints_json=excluded.endpoints_json,
+                null_claims_json=excluded.null_claims_json,
+                primary_method=excluded.primary_method,
+                ledger_sha256=excluded.ledger_sha256,
+                notes=excluded.notes,
+                recorded_at=excluded.recorded_at
+            """,
+            (
+                round_id.strip(),
+                int(round_index),
+                int(cohort_n),
+                json.dumps(endpoints or [], ensure_ascii=False),
+                json.dumps(null_claims or [], ensure_ascii=False),
+                primary_method.strip(),
+                ledger_sha256.strip(),
+                notes.strip(),
+                now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"round_id": round_id.strip(), "round_index": int(round_index), "cohort_n": int(cohort_n)}
+
+
+def load_living_biology_state(db_path: Path) -> Dict[str, Any]:
+    p = Path(db_path).resolve()
+    if not p.exists():
+        return {"molecule_ontology": [], "causal_dag": [], "collaborator_profile": [], "review_rounds": []}
+    conn = _connect(p)
+    try:
+        ensure_schema(conn)
+        mols = [dict(r) for r in conn.execute("SELECT * FROM molecule_ontology ORDER BY symbol").fetchall()]
+        dag = [dict(r) for r in conn.execute("SELECT * FROM causal_dag ORDER BY edge_id").fetchall()]
+        collabs = [dict(r) for r in conn.execute("SELECT * FROM collaborator_profile ORDER BY note_id").fetchall()]
+        rounds = []
+        for r in conn.execute("SELECT * FROM review_rounds ORDER BY round_index, recorded_at").fetchall():
+            d = dict(r)
+            d["endpoints"] = json.loads(d.pop("endpoints_json", "[]") or "[]")
+            d["null_claims"] = json.loads(d.pop("null_claims_json", "[]") or "[]")
+            rounds.append(d)
+        return {
+            "molecule_ontology": mols,
+            "causal_dag": dag,
+            "collaborator_profile": collabs,
+            "review_rounds": rounds,
+        }
+    finally:
+        conn.close()

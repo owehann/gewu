@@ -552,7 +552,7 @@ class GewuPhaseP12HardeningTest(unittest.TestCase):
     def test_p12_10_structural_invariants_v211(self) -> None:
         parser = gewu_cli.build_parser()
         sub_actions = [a for a in parser._actions if getattr(a, "choices", None) is not None]
-        self.assertEqual(len(sub_actions[0].choices), 26)
+        self.assertEqual(len(sub_actions[0].choices), 28)
         self.assertLess((REPO_ROOT / "rules" / "AGENTS.md").stat().st_size, 5120)
         self.assertEqual(json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], "2.2.0")
         self.assertIn('version = "2.2.0"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))

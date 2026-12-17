@@ -629,7 +629,7 @@ class GewuP8CoScientistTournamentTests(unittest.TestCase):
             if getattr(a, "choices", None) is not None and "world-init" in a.choices
         ]
         self.assertEqual(len(sub_actions), 1)
-        self.assertEqual(len(sub_actions[0].choices), 26)
+        self.assertEqual(len(sub_actions[0].choices), 28)
 
         ideate_p = REPO_ROOT / "skills" / "gewu-ideate" / "SKILL.md"
         judge_p = REPO_ROOT / "agents" / "gewu-tournament-judge.md"

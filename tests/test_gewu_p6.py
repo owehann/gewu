@@ -86,7 +86,7 @@ class GewuP6TestSuite(unittest.TestCase):
             if getattr(a, "choices", None) is not None and "verify-recompute" in a.choices
         ]
         self.assertEqual(len(sub_actions), 1)
-        self.assertEqual(len(sub_actions[0].choices), 26)
+        self.assertEqual(len(sub_actions[0].choices), 28)
         self.assertIn("audit-lineage", sub_actions[0].choices)
 
     def test_p6_03_ablation_pruning_and_strict_mode(self) -> None:

@@ -212,7 +212,7 @@ class GewuP7MethodCodeAlignmentTests(unittest.TestCase):
             if getattr(a, "choices", None) is not None and "audit-lineage" in a.choices
         ]
         self.assertEqual(len(sub_actions), 1)
-        self.assertEqual(len(sub_actions[0].choices), 26)
+        self.assertEqual(len(sub_actions[0].choices), 28)
         al_parser = sub_actions[0].choices["audit-lineage"]
         opt_strings = {opt for act in al_parser._actions for opt in act.option_strings}
         self.assertIn("--manuscript", opt_strings)

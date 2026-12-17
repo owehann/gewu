@@ -53,6 +53,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import bio_oracles  # noqa: E402
 import design_probe  # noqa: E402
 import evidence_pack  # noqa: E402
 import forensics_ext  # noqa: E402
@@ -3224,6 +3225,16 @@ def cmd_audit_verdict(args: argparse.Namespace) -> int:
                         "detail": f"Referenced claim ID '{cid}' missing from {args.ledger}",
                     }
                 )
+        if len(checked_claims) == 0:
+            defects.append(
+                {
+                    "rule": "VACUOUS_VERDICT_NO_CLAIM_GROUNDING",
+                    "detail": (
+                        f"Verdict references zero CLAIM:<ID> entries despite --ledger {args.ledger}; "
+                        "substantive verdicts must verify at least one ledger claim."
+                    ),
+                }
+            )
 
     # Enforce author != reviewer when session attribution headers are present
     auth_m = re.search(r"author_session_id\s*[:=]\s*`?([A-Za-z0-9._-]+)`?", text, flags=re.IGNORECASE)
@@ -4315,7 +4326,210 @@ def build_parser() -> argparse.ArgumentParser:
     p_al.add_argument("--manuscript", default=None, help="Optional .md or .tex manuscript for Method-Code alignment audit")
     p_al.add_argument("--output", default=None)
 
+    p_ls0 = sub.add_parser("lock-stage0", help="Unified Stage-0 lock: molecule ontology, causal DAG, collaborator profile & design probe")
+    p_ls0.add_argument("--project-dir", required=True)
+    p_ls0.add_argument("--db", default=None, help="Path to research_world.sqlite (defaults to <project-dir>/00_governance/research_world.sqlite)")
+    p_ls0.add_argument("--molecule-json", default=None, help="JSON list of molecule ontology records")
+    p_ls0.add_argument("--dag-json", default=None, help="JSON list of causal DAG edges (direct_causal/mediator/confounder/collider)")
+    p_ls0.add_argument("--collaborator-json", default=None, help="JSON list of collaborator profile notes")
+    p_ls0.add_argument("--round-json", default=None, help="Optional JSON snapshot to register in review_rounds")
+    p_ls0.add_argument("--output", default=None)
+
+    p_gp = sub.add_parser("gate-project", help="Unified fail-closed project gate (AST + tables + bio-oracles + regression diff + visual hints)")
+    p_gp.add_argument("--project-dir", required=True)
+    p_gp.add_argument("--target-dir", default=None, help="Code directory to audit (defaults to --project-dir)")
+    p_gp.add_argument("--results-dir", required=True, help="Results directory containing TSV/CSV outputs")
+    p_gp.add_argument("--db", default=None, help="Optional research_world.sqlite with living biology state")
+    p_gp.add_argument("--manifest", default=None, help="Optional FROZEN_MANIFEST.tsv to verify")
+    p_gp.add_argument("--prev-round-json", default=None, help="Optional previous review round JSON for anti-shrinkage diff")
+    p_gp.add_argument("--curr-round-json", default=None, help="Optional current review round JSON for anti-shrinkage diff")
+    p_gp.add_argument("--decisions", default=None, help="Optional DECISIONS.md path for documented exclusions")
+    p_gp.add_argument("--visual-hints-out", default=None, help="Optional path to emit Danqing visual_intent_hints JSON")
+    p_gp.add_argument("--output", default=None)
+
     return p
+
+
+def cmd_lock_stage0(args: argparse.Namespace) -> int:
+    proj = Path(args.project_dir).resolve()
+    gov = proj / "00_governance"
+    gov.mkdir(parents=True, exist_ok=True)
+    db_path = Path(args.db).resolve() if args.db else (gov / "research_world.sqlite")
+
+    mol_count = 0
+    if args.molecule_json:
+        items = json.loads(Path(args.molecule_json).read_text(encoding="utf-8"))
+        for it in items:
+            world_model.upsert_molecule_ontology(
+                db_path,
+                symbol=it["symbol"],
+                signaling_mode=it["signaling_mode"],
+                compartment=it.get("compartment", ""),
+                binding_partners=it.get("binding_partners", []),
+                assay_caveats=it.get("assay_caveats", ""),
+            )
+            mol_count += 1
+
+    dag_count = 0
+    if args.dag_json:
+        edges = json.loads(Path(args.dag_json).read_text(encoding="utf-8"))
+        for ed in edges:
+            world_model.upsert_causal_dag(
+                db_path,
+                edge_id=ed["edge_id"],
+                source_node=ed["source_node"],
+                target_node=ed["target_node"],
+                edge_type=ed["edge_type"],
+                mediator_node=ed.get("mediator_node", ""),
+                adjustment_rule=ed.get("adjustment_rule", ""),
+                evidence_note=ed.get("evidence_note", ""),
+            )
+            dag_count += 1
+
+    collab_count = 0
+    if args.collaborator_json:
+        notes = json.loads(Path(args.collaborator_json).read_text(encoding="utf-8"))
+        for nt in notes:
+            world_model.upsert_collaborator_note(
+                db_path,
+                note_id=nt["note_id"],
+                collaborator_name=nt["collaborator_name"],
+                recurring_question=nt["recurring_question"],
+                domain_focus=nt.get("domain_focus", ""),
+                anticipated_followup=nt.get("anticipated_followup", ""),
+                priority=nt.get("priority", "HIGH"),
+            )
+            collab_count += 1
+
+    round_recorded = None
+    if args.round_json:
+        rd = json.loads(Path(args.round_json).read_text(encoding="utf-8"))
+        round_recorded = world_model.record_review_round(
+            db_path,
+            round_id=rd["round_id"],
+            round_index=int(rd["round_index"]),
+            cohort_n=int(rd["cohort_n"]),
+            endpoints=rd.get("endpoints", []),
+            null_claims=rd.get("null_claims", []),
+            primary_method=rd.get("primary_method", ""),
+            ledger_sha256=rd.get("ledger_sha256", ""),
+            notes=rd.get("notes", ""),
+        )
+
+    state = world_model.load_living_biology_state(db_path)
+    lock_payload = {
+        "status": "STAGE0-BIOLOGY-LOCKED",
+        "project_dir": str(proj),
+        "db": str(db_path),
+        "registered": {
+            "molecules_added": mol_count,
+            "dag_edges_added": dag_count,
+            "collaborator_notes_added": collab_count,
+            "round_recorded": round_recorded,
+        },
+        "totals": {
+            "molecule_ontology": len(state["molecule_ontology"]),
+            "causal_dag": len(state["causal_dag"]),
+            "collaborator_profile": len(state["collaborator_profile"]),
+            "review_rounds": len(state["review_rounds"]),
+        },
+    }
+    lock_file = gov / "STAGE0_BIOLOGY_LOCK.json"
+    lock_file.write_text(json.dumps(lock_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_json_out(lock_payload, args.output)
+    return 0
+
+
+def cmd_gate_project(args: argparse.Namespace) -> int:
+    proj = Path(args.project_dir).resolve()
+    target_dir = Path(args.target_dir).resolve() if args.target_dir else proj
+    results_dir = Path(args.results_dir).resolve()
+    db_path = Path(args.db).resolve() if args.db else (proj / "00_governance" / "research_world.sqlite")
+    bio_state = world_model.load_living_biology_state(db_path)
+
+    # 1. Biology code & table oracles
+    bio_code_rep = bio_oracles.audit_bio_code(target_dir, molecule_ontology=bio_state["molecule_ontology"])
+    bio_tbl_rep = bio_oracles.audit_bio_tables(results_dir, causal_dag=bio_state["causal_dag"])
+
+    # 2. Cross-round anti-shrinkage regression diff
+    decisions_txt = ""
+    dec_path = Path(args.decisions).resolve() if args.decisions else (proj / "00_governance" / "DECISIONS.md")
+    if dec_path.exists():
+        decisions_txt = dec_path.read_text(encoding="utf-8", errors="replace")
+
+    reg_rep: Dict[str, Any] = {"status": "SKIPPED_NO_PRIOR_ROUND", "defect_count": 0, "defects": []}
+    if args.prev_round_json and args.curr_round_json:
+        prev_r = json.loads(Path(args.prev_round_json).read_text(encoding="utf-8"))
+        curr_r = json.loads(Path(args.curr_round_json).read_text(encoding="utf-8"))
+        reg_rep = bio_oracles.audit_cross_round_regression(prev_r, curr_r, decisions_text=decisions_txt)
+    elif len(bio_state["review_rounds"]) >= 2:
+        reg_rep = bio_oracles.audit_cross_round_regression(
+            bio_state["review_rounds"][-2], bio_state["review_rounds"][-1], decisions_text=decisions_txt
+        )
+
+    # 3. Standard AST audit-code & audit-tables (captured cleanly without polluting stdout)
+    import contextlib
+    import io
+
+    code_out = proj / "00_governance" / "_gate_audit_code.json"
+    tbl_out = proj / "00_governance" / "_gate_audit_tables.json"
+    code_out.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.redirect_stdout(io.StringIO()):
+        code_rc = main(["audit-code", "--target-dir", str(target_dir), "--strict", "--output", str(code_out)])
+        tbl_rc = main(["audit-tables", "--results-dir", str(results_dir), "--require-fdr", "--output", str(tbl_out)])
+    code_rep = json.loads(code_out.read_text(encoding="utf-8")) if code_out.exists() else {}
+    tbl_rep = json.loads(tbl_out.read_text(encoding="utf-8")) if tbl_out.exists() else {}
+
+    # 4. Optional freeze manifest verification
+    freeze_rc = 0
+    freeze_status = "SKIPPED_NO_MANIFEST"
+    man_p = Path(args.manifest).resolve() if args.manifest else (proj / "00_governance" / "FROZEN_MANIFEST.tsv")
+    if man_p.exists():
+        frz_out = proj / "00_governance" / "_gate_freeze.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            freeze_rc = main(["freeze", "--mode", "verify", "--manifest", str(man_p), "--root", str(proj), "--output", str(frz_out)])
+        freeze_status = json.loads(frz_out.read_text(encoding="utf-8")).get("status", "UNKNOWN") if frz_out.exists() else "UNKNOWN"
+
+    # 5. Auto-inferred visual intent hints for Danqing routing
+    visual_hints = bio_oracles.infer_visual_intent_hints(results_dir)
+    if args.visual_hints_out:
+        vh_p = Path(args.visual_hints_out).resolve()
+        vh_p.parent.mkdir(parents=True, exist_ok=True)
+        vh_p.write_text(json.dumps(visual_hints, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    blocking_failures: List[str] = []
+    if code_rc != 0:
+        blocking_failures.append(f"audit-code:{code_rep.get('status', 'FAILED')}")
+    if tbl_rc != 0:
+        blocking_failures.append(f"audit-tables:{tbl_rep.get('status', 'FAILED')}")
+    if bio_code_rep["critical_count"] > 0:
+        blocking_failures.append(f"bio-code:{bio_code_rep['critical_count']}_critical")
+    if bio_tbl_rep["critical_count"] > 0:
+        blocking_failures.append(f"bio-tables:{bio_tbl_rep['critical_count']}_critical")
+    if reg_rep["defect_count"] > 0:
+        blocking_failures.append(f"cross-round-regression:{reg_rep['defect_count']}_defects")
+    if freeze_rc != 0:
+        blocking_failures.append(f"freeze:{freeze_status}")
+
+    passed = len(blocking_failures) == 0
+    report = {
+        "status": "PROJECT-GATES-CLEAN" if passed else "PROJECT-GATES-REJECTED",
+        "static_clean_disclaimer": (
+            "Passing deterministic gates is necessary but never sufficient proof of biological or causal truth; "
+            "independent wet-lab and senior-scientist verification remains mandatory."
+        ),
+        "project_dir": str(proj),
+        "blocking_failures": blocking_failures,
+        "audit_code_status": code_rep.get("status", "UNKNOWN"),
+        "audit_tables_status": tbl_rep.get("status", "UNKNOWN"),
+        "freeze_status": freeze_status,
+        "bio_code": bio_code_rep,
+        "bio_tables": bio_tbl_rep,
+        "cross_round_regression": reg_rep,
+        "visual_intent_hints": visual_hints,
+    }
+    _write_json_out(report, args.output)
+    return 0 if passed else 1
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -4348,6 +4562,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "audit-endpoint-drift": cmd_audit_endpoint_drift,
         "verify-recompute": recompute_oracle.cmd_verify_recompute,
         "audit-lineage": semantic_lineage.cmd_audit_lineage,
+        "lock-stage0": cmd_lock_stage0,
+        "gate-project": cmd_gate_project,
     }
     return int(dispatch[args.command](args))
 
