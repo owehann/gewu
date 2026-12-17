@@ -2076,6 +2076,23 @@ def evaluate_sap_contract(
                     k2_pooled_rows.append(r_idx)
                     if not mm_val:
                         k2_missing_method_rows.append(r_idx)
+                    elif k_val <= 3.0 and not re.search(
+                        r"(?i)(?:knha|hksj|hartung|knapp|hakn|\bhk\b|t[_ -]?dist|profile_likelihood)",
+                        mm_val,
+                    ):
+                        findings.append(
+                            {
+                                "rule": "META_K_LE3_WALD_WITHOUT_KNHA",
+                                "severity": "CRITICAL",
+                                "file": scorecard_table_path.name,
+                                "line": r_idx,
+                                "row_id": row_id,
+                                "detail": (
+                                    f"Meta-analysis row '{row_id}' with K={int(k_val)} <= 3 uses anti-conservative "
+                                    f"Wald inference ('{mm_val}') without Knapp-Hartung (test='knha'/HKSJ)."
+                                ),
+                            }
+                        )
             elif not mm_val:
                 k2_missing_method_rows.append(r_idx)
 

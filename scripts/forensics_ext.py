@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import argparse
 import csv
+import datetime as _dt
 import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+import xml.etree.ElementTree as ET
+import zipfile
 
 _TMP_CMD_STAGE_RE = re.compile(
     r"[/]tmp/(?:gse|raw|data|slice|cohort|dataset|fastq|bam|h5ad)",
@@ -463,7 +466,369 @@ def scan_python_p11_physics_and_antonyms(path: Path, text: str) -> List[Dict[str
 
     out: List[Dict[str, Any]] = []
     for f in semantic_lineage.scan_python_p10_anti_cosplay(path, text):
-        if f.get("rule") == "FUZZY_ENTITY_REGEX_MATCH":
+        if f.get("rule") in {"FUZZY_ENTITY_REGEX_MATCH", "REGEX_BOUNDARY_TIMEPOINT_LEAK"}:
             out.append(f)
     out.extend(semantic_lineage.scan_python_p11_physics(path, text))
+    out.extend(scan_regex_boundary_timepoint_leak(path, text))
     return out
+
+
+# ---------------------------------------------------------------------------
+# 5. v3.2.0 L0 Raw Clinical Excel Comment Intake, Chronology & Regex Guards
+# ---------------------------------------------------------------------------
+_EXCEL_SKIP_DIRS = {
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    "node_modules",
+    "venv",
+    ".venv",
+    "99_archive_superseded",
+}
+_BARE_EXCEL_READ_RE = re.compile(
+    r"(?:pd|pandas)\.read_excel\s*\(|"
+    r"openpyxl\.load_workbook\s*\([^)]*read_only\s*=\s*True|"
+    r"(?:readxl::)?read_excel\s*\(|"
+    r"(?:openxlsx::)?read\.xlsx\s*\("
+)
+_EXCEL_COMMENT_PARSE_RE = re.compile(
+    r"(?:threadedComments|xl/comments|\.comment\b|zipfile\.ZipFile|comments_extracted|"
+    r"read_excel_comments|EXCEL_COMMENTS_PARSED:|EXCEL_COMMENTS_VERIFIED:)",
+    re.IGNORECASE,
+)
+_CLINICAL_EXCEL_HINT_RE = re.compile(
+    r"(?i)(?:clinical|patient|sample|cohort|tube|specimen|metadata|meta|manifest|oncology|survival|master_clinical)"
+)
+
+
+def _extract_xlsx_nonempty_comments(xlsx_path: Path) -> List[str]:
+    """Read xl/comments*.xml and xl/threadedComments/*.xml from an .xlsx/.xlsm ZIP archive."""
+    comments: List[str] = []
+    try:
+        with zipfile.ZipFile(xlsx_path, "r") as zf:
+            members = [
+                m
+                for m in zf.namelist()
+                if re.match(r"^xl/(?:comments\d*\.xml|threadedComments/[^/]+\.xml)$", m, re.IGNORECASE)
+            ]
+            for m in sorted(members):
+                try:
+                    raw_xml = zf.read(m)
+                    root = ET.fromstring(raw_xml)
+                except Exception:
+                    continue
+                for elem in root.iter():
+                    tag = elem.tag.rsplit("}", 1)[-1].lower()
+                    if tag in {"text", "t"} and elem.text and elem.text.strip():
+                        comments.append(elem.text.strip())
+    except (zipfile.BadZipFile, OSError):
+        return []
+    return comments
+
+
+def scan_code_unparsed_excel_intake(path: Path, text: str) -> List[Dict[str, Any]]:
+    """Flag clinical/sample Excel ingestion scripts using bare read_excel without XML comment parsing."""
+    if _EXCEL_COMMENT_PARSE_RE.search(text):
+        return []
+    findings: List[Dict[str, Any]] = []
+    if not _CLINICAL_EXCEL_HINT_RE.search(f"{path.name}\n{text}"):
+        return []
+    for ln_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        if _BARE_EXCEL_READ_RE.search(line):
+            findings.append(
+                {
+                    "file": str(path),
+                    "line": ln_no,
+                    "rule": "UNPARSED_EXCEL_COMMENTS_CLINICAL_DATA_LOSS",
+                    "severity": "CRITICAL",
+                    "detail": (
+                        f"Bare Excel reader in '{path.name}:L{ln_no}' ingests clinical/sample workbook without "
+                        "parsing xl/comments*.xml or xl/threadedComments/*.xml (add XML comment extraction or "
+                        "# EXCEL_COMMENTS_PARSED: after verifying zero comments)."
+                    ),
+                }
+            )
+            break
+    return findings
+
+
+def scan_excel_comments_and_intake(
+    project_dir: Path,
+    code_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Scan all .xlsx/.xlsm archives for non-empty XML comments and verify upstream scripts parse them."""
+    proj = Path(project_dir).resolve()
+    cdir = Path(code_dir).resolve() if code_dir else proj
+    workbooks_with_comments: List[Tuple[Path, int]] = []
+    if proj.exists():
+        for fp in sorted(proj.rglob("*")):
+            if not fp.is_file() or fp.suffix.lower() not in {".xlsx", ".xlsm"}:
+                continue
+            if any(part in _EXCEL_SKIP_DIRS or part.startswith(".") or part.startswith("99_archive") for part in fp.relative_to(proj).parts):
+                continue
+            cmts = _extract_xlsx_nonempty_comments(fp)
+            if cmts:
+                workbooks_with_comments.append((fp, len(cmts)))
+    if not workbooks_with_comments:
+        return []
+
+    bare_scripts: List[Tuple[Path, int]] = []
+    any_parser_found = False
+    if cdir.exists():
+        for fp in sorted(cdir.rglob("*")):
+            if not fp.is_file() or fp.suffix.lower() not in {".py", ".r"}:
+                continue
+            if "test_" in fp.name or fp.parent.name == "tests":
+                continue
+            if any(part in _EXCEL_SKIP_DIRS or part.startswith(".") or part.startswith("99_archive") for part in fp.relative_to(cdir).parts):
+                continue
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            if _EXCEL_COMMENT_PARSE_RE.search(txt):
+                any_parser_found = True
+            elif _BARE_EXCEL_READ_RE.search(txt):
+                m = _BARE_EXCEL_READ_RE.search(txt)
+                ln = txt[: m.start()].count("\n") + 1 if m else 1
+                bare_scripts.append((fp, ln))
+
+    findings: List[Dict[str, Any]] = []
+    if bare_scripts or not any_parser_found:
+        for wb_path, n_cmts in workbooks_with_comments:
+            rel_wb = str(wb_path.relative_to(proj))
+            offenders = ", ".join(f"{p.name}:L{ln}" for p, ln in bare_scripts[:5]) or "no XML comment parser found"
+            findings.append(
+                {
+                    "rule": "UNPARSED_EXCEL_COMMENTS_CLINICAL_DATA_LOSS",
+                    "severity": "CRITICAL",
+                    "file": rel_wb,
+                    "comment_count": n_cmts,
+                    "detail": (
+                        f"Workbook '{rel_wb}' contains {n_cmts} non-empty XML comment(s) "
+                        f"(xl/comments*.xml or xl/threadedComments/*.xml), but upstream ingestion uses bare "
+                        f"read_excel without comment parsing ({offenders})."
+                    ),
+                }
+            )
+    return findings
+
+
+def _parse_iso_or_common_date(val: str) -> Optional[_dt.date]:
+    s = str(val or "").strip()
+    if not s or s.lower() in {"na", "nan", "none", "null", "n/a", "-"}:
+        return None
+    s = re.split(r"[T\s]", s, maxsplit=1)[0]
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%d.%m.%Y", "%d-%b-%Y", "%Y%m%d"):
+        try:
+            return _dt.datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _timepoint_rank(val: str) -> Optional[float]:
+    s = str(val or "").strip().lower()
+    if not s:
+        return None
+    if re.search(r"\b(?:pre|baseline|screen|screening|t0|d0|w0|m0|c1d1)\b", s):
+        return 0.0
+    m = re.search(r"\b(?:(\d+)\s*m(?:onth)?s?_?post|post_?(\d+)\s*m)\b", s)
+    if m:
+        num = m.group(1) or m.group(2)
+        return float(num) * 30.0
+    m2 = re.search(r"\b(?:t|v|tp|visit|cycle|c|w|week|d|day)(\d+)\b", s)
+    if m2:
+        prefix = s[m2.start(): m2.start(1)]
+        val_n = float(m2.group(1))
+        if prefix.startswith(("w",)):
+            return val_n * 7.0
+        if prefix.startswith(("c", "v", "t")):
+            return val_n * 14.0
+        return val_n
+    if re.search(r"\b(?:post|on_?tx|follow_?up|eot|progression|relapse)\b", s):
+        return 100.0
+    return None
+
+
+def audit_chronological_tube_dates(
+    table_path: Path,
+    fieldnames: Sequence[str],
+    rows: Sequence[Dict[str, str]],
+) -> List[Dict[str, Any]]:
+    """Detect same-subject chronological inversions and >=95% sequential tube-ID date outliers."""
+    findings: List[Dict[str, Any]] = []
+    if len(rows) < 2:
+        return findings
+
+    rel = table_path.name
+    cols = list(fieldnames)
+
+    # 1. Paired wide pre/post date columns
+    pre_date_cols = [c for c in cols if re.search(r"(?i)(?:pre|baseline|t0|start).*date|date.*(?:pre|baseline)", c)]
+    post_date_cols = [c for c in cols if re.search(r"(?i)(?:post|followup|follow_up|pb2|eot|death).*date|date.*(?:post|followup)", c)]
+    if pre_date_cols and post_date_cols:
+        pc, qc = pre_date_cols[0], post_date_cols[0]
+        for idx, r in enumerate(rows, start=2):
+            d_pre = _parse_iso_or_common_date(r.get(pc, ""))
+            d_post = _parse_iso_or_common_date(r.get(qc, ""))
+            if d_pre and d_post and d_post < d_pre:
+                findings.append(
+                    {
+                        "rule": "CHRONOLOGICAL_TUBE_DATE_ANOMALY",
+                        "severity": "HIGH",
+                        "file": rel,
+                        "row": idx,
+                        "detail": (
+                            f"Chronological inversion at row {idx}: {qc}={d_post.isoformat()} precedes "
+                            f"{pc}={d_pre.isoformat()}."
+                        ),
+                    }
+                )
+
+    # 2. Long-format subject + timepoint + draw date inversions
+    subj_col = next((c for c in cols if re.match(r"(?i)^(?:patient|subject|donor|case)(?:_id)?$", c)), None)
+    tp_col = next((c for c in cols if re.match(r"(?i)^(?:timepoint|visit|phase|stage_tp|tp|landmark)$", c)), None)
+    date_col = next(
+        (
+            c
+            for c in cols
+            if re.search(r"(?i)(?:collection|draw|sample|tube|blood|biopsy)_date|^date_collected$|^sample_date$|^date$", c)
+        ),
+        None,
+    )
+    if subj_col and tp_col and date_col:
+        by_subj: Dict[str, List[Tuple[float, _dt.date, int, str]]] = {}
+        for idx, r in enumerate(rows, start=2):
+            s_id = str(r.get(subj_col) or "").strip()
+            tp_r = _timepoint_rank(r.get(tp_col, ""))
+            dt = _parse_iso_or_common_date(r.get(date_col, ""))
+            if s_id and tp_r is not None and dt is not None:
+                by_subj.setdefault(s_id, []).append((tp_r, dt, idx, str(r.get(tp_col) or "")))
+        for s_id, items in by_subj.items():
+            if len(items) < 2:
+                continue
+            items.sort(key=lambda x: x[0])
+            for a, b in zip(items, items[1:]):
+                if b[0] > a[0] and b[1] < a[1]:
+                    findings.append(
+                        {
+                            "rule": "CHRONOLOGICAL_TUBE_DATE_ANOMALY",
+                            "severity": "HIGH",
+                            "file": rel,
+                            "row": b[2],
+                            "subject": s_id,
+                            "detail": (
+                                f"Subject '{s_id}' later timepoint '{b[3]}' ({b[1].isoformat()}) precedes "
+                                f"earlier timepoint '{a[3]}' ({a[1].isoformat()})."
+                            ),
+                        }
+                    )
+
+    # 3. Sequential tube-ID monotonicity outlier check (strictly requires >=10 rows & >=95% monotonicity)
+    tube_col = next(
+        (c for c in cols if re.match(r"(?i)^(?:tube|aliquot|specimen|vial|sample|barcode)(?:_id|_code|_num)?$", c)),
+        None,
+    )
+    if tube_col and date_col:
+        parsed_tubes: List[Tuple[str, int, _dt.date, int, str]] = []
+        for idx, r in enumerate(rows, start=2):
+            raw_tid = str(r.get(tube_col) or "").strip()
+            m_tid = re.match(r"^([A-Za-z_-]{0,6})(\d{2,6})$", raw_tid)
+            dt = _parse_iso_or_common_date(r.get(date_col, ""))
+            if m_tid and dt is not None:
+                parsed_tubes.append((m_tid.group(1).upper(), int(m_tid.group(2)), dt, idx, raw_tid))
+
+        by_prefix: Dict[str, List[Tuple[int, _dt.date, int, str]]] = {}
+        for pfx, num, dt, idx, raw_tid in parsed_tubes:
+            by_prefix.setdefault(pfx, []).append((num, dt, idx, raw_tid))
+
+        for pfx, items in by_prefix.items():
+            if len(items) < 10:
+                continue
+            items.sort(key=lambda x: x[0])
+            # Evaluate neighbor-consistent monotonicity (ignore 1-2 isolated spikes when computing baseline)
+            n = len(items)
+            non_dec_pairs = sum(1 for i in range(n - 1) if items[i][1] <= items[i + 1][1])
+            mono_frac = non_dec_pairs / float(n - 1)
+            # An isolated outlier breaks at most 1-2 adjacent pairs; check if removing <=2 outliers yields >=95%
+            if mono_frac < 0.85:
+                continue
+            outliers: List[Tuple[int, str, _dt.date, _dt.date, _dt.date]] = []
+            for i in range(1, n - 1):
+                prev_d, cur_d, next_d = items[i - 1][1], items[i][1], items[i + 1][1]
+                if prev_d <= next_d:
+                    # Strictly outside [prev_d, next_d] by > 14 days
+                    if cur_d < prev_d and (prev_d - cur_d).days > 14:
+                        outliers.append((items[i][2], items[i][3], cur_d, prev_d, next_d))
+                    elif cur_d > next_d and (cur_d - next_d).days > 14:
+                        outliers.append((items[i][2], items[i][3], cur_d, prev_d, next_d))
+            # Confirm remaining sequence (excluding these 1-2 outliers) is >=95% monotonic
+            if 1 <= len(outliers) <= 2:
+                out_ids = {o[1] for o in outliers}
+                clean_seq = [it for it in items if it[3] not in out_ids]
+                clean_pairs = sum(1 for i in range(len(clean_seq) - 1) if clean_seq[i][1] <= clean_seq[i + 1][1])
+                clean_frac = clean_pairs / float(max(1, len(clean_seq) - 1))
+                if clean_frac >= 0.95:
+                    for row_i, tid_s, cur_d, prev_d, next_d in outliers:
+                        findings.append(
+                            {
+                                "rule": "CHRONOLOGICAL_TUBE_DATE_ANOMALY",
+                                "severity": "HIGH",
+                                "file": rel,
+                                "row": row_i,
+                                "tube_id": tid_s,
+                                "detail": (
+                                    f"Sequential tube '{tid_s}' ({date_col}={cur_d.isoformat()}) breaks "
+                                    f"{clean_frac * 100:.1f}% chronological tube monotonicity "
+                                    f"(neighbors {prev_d.isoformat()} .. {next_d.isoformat()}); check for mis-pasted date."
+                                ),
+                            }
+                        )
+    return findings
+
+
+_TIMEPOINT_SHORT_TOKEN_RE = re.compile(
+    r"(?i)(?:^|[|(\s_-])(c\d+d\d+|d\d+|t\d+|w\d+|m\d+|v\d+|tp\d+|day\d+|week\d+|cycle\d+)(?:$|[|)\s_-])"
+)
+_REGEX_BOUNDARY_ANCHOR_RE = re.compile(r"(\\b|\^|\$|\(\?<!|\(\?!|\\A|\\Z|\\<|\\>|\[\^0-9\]|\(\?!\\d\))")
+_PY_R_REGEX_CALL_RE = re.compile(
+    r"(?:re\.(?:search|match|findall|sub|compile)|\.str\.(?:contains|match|extract)|"
+    r"\b(?:grepl|grep|regexpr|str_detect|str_which)\b)\s*\(\s*[rRuUbB]?(['\"])([^'\"]{2,80})\1([^)\n]*)\)"
+)
+
+
+def scan_regex_boundary_timepoint_leak(path: Path, text: str) -> List[Dict[str, Any]]:
+    """Detect unanchored short-prefix timepoint regexes (e.g. 'c1d1' matching 'C1D15', 't1' matching 'T10')."""
+    if "# REGEX_ANCHORED_OK:" in text or "# EXACT_ENTITY_MATCH_VERIFIED:" in text:
+        return []
+    findings: List[Dict[str, Any]] = []
+    seen_lines: Set[int] = set()
+    for ln_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        for m in _PY_R_REGEX_CALL_RE.finditer(line):
+            pat = m.group(2)
+            tail = m.group(3) or ""
+            if re.search(r"fixed\s*=\s*TRUE|regex\s*=\s*False", tail, re.IGNORECASE):
+                continue
+            if _REGEX_BOUNDARY_ANCHOR_RE.search(pat):
+                continue
+            tm = _TIMEPOINT_SHORT_TOKEN_RE.search(pat)
+            if tm and ln_no not in seen_lines:
+                seen_lines.add(ln_no)
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": ln_no,
+                        "rule": "REGEX_BOUNDARY_TIMEPOINT_LEAK",
+                        "severity": "HIGH",
+                        "detail": (
+                            f"Unanchored timepoint regex '{pat}' (token '{tm.group(1)}') lacks word/digit "
+                            "boundaries (\\b / ^ / $ / (?!\\d)) and risks leaking longer timepoints "
+                            "(e.g. 'c1d1' matching 'C1D15' or 'd1' matching 'd14')."
+                        ),
+                    }
+                )
+    return findings

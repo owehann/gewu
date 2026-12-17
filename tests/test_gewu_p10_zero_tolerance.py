@@ -444,7 +444,7 @@ class GewuPhaseP10ZeroToleranceTest(unittest.TestCase):
         good_sc = proj / "good_scorecard.tsv"
         good_sc.write_text(
             "hypothesis_id\tanalysis_type\tprimary_effect\tk\tpooled_effect\tMeta_Method\tfinal_verdict\n"
-            "H1_PRIMARY\tPRIMARY\t0.72\t3\t0.72\tDerSimonian-Laird\tCONFIRMED\n"
+            "H1_PRIMARY\tPRIMARY\t0.72\t3\t0.72\tDerSimonian-Laird (knha)\tCONFIRMED\n"
             "H2_EXPLORATORY\tPOST_HOC\t0.40\t1\t0.40\tSingle-Cohort (k=1)\tEXPLORATORY_SIGNAL\n",
             encoding="utf-8",
         )
@@ -646,7 +646,20 @@ class GewuPhaseP10ZeroToleranceTest(unittest.TestCase):
         self.assertEqual(r_r4_stale.returncode, 1)
         self.assertIn("REVIEWER_FATIGUE_FRESH_EYES_REQUIRED", {d["rule"] for d in json.loads(r_r4_stale.stdout)["defects"]})
 
-        # Round 4 with fresh 3rd session verdict -> RELEASE-SEALED + static_clean_disclaimer!
+        # Round 4 with fresh 3rd session verdict + passing Wenshu Ship-Gate -> RELEASE-SEALED + static_clean_disclaimer!
+        sg_p10 = proj / "00_governance" / "WENSHU_DECK_SHIP_GATE.json"
+        sg_p10_obj = {
+            "schema_version": "wenshu.ship_gate.v1.0",
+            "status": "SHIP-GATE-PASSED",
+            "verdict": "SHIP-GATE-PASSED",
+            "passed": True,
+            "unsafe_draft": False,
+            "critical_count": 0,
+            "high_count": 0,
+            "created_at_utc": "2099-01-01T00:00:00Z",
+        }
+        sg_p10_obj["report_sha256"] = evidence_pack.canonical_payload_sha256(sg_p10_obj, "report_sha256")
+        sg_p10.write_text(json.dumps(sg_p10_obj), encoding="utf-8")
         fresh_lv = proj / "fresh_logic_verdict.json"
         fresh_lv.write_text(
             json.dumps(
@@ -687,8 +700,8 @@ class GewuPhaseP10ZeroToleranceTest(unittest.TestCase):
         self.assertEqual(len(sub_actions[0].choices), 28)
         agents_bytes = (REPO_ROOT / "rules" / "AGENTS.md").stat().st_size
         self.assertLess(agents_bytes, 5120)
-        self.assertEqual(json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], "3.1.0")
-        self.assertIn('version = "3.1.0"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], "3.2.0")
+        self.assertIn('version = "3.2.0"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     def test_p10_08_replay_edge_case_regressions(self) -> None:
         # 1) Legitimate n_vals - 3.0 precision-weighted Fisher-z must NOT false-trigger

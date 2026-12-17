@@ -167,6 +167,20 @@ class GewuPhaseP11AccountabilityTest(unittest.TestCase):
         self.assertIn("PARTIAL_SCOPE_SEAL_FORBIDDEN", {d["rule"] for d in json.loads(r_block.stdout)["defects"]})
         self.assertFalse(seal_p.exists())
 
+        sg_p11 = proj / "00_governance" / "WENSHU_DECK_SHIP_GATE.json"
+        sg_p11_obj = {
+            "schema_version": "wenshu.ship_gate.v1.0",
+            "status": "SHIP-GATE-PASSED",
+            "verdict": "SHIP-GATE-PASSED",
+            "passed": True,
+            "unsafe_draft": False,
+            "critical_count": 0,
+            "high_count": 0,
+            "created_at_utc": "2099-01-01T00:00:00Z",
+        }
+        sg_p11_obj["report_sha256"] = evidence_pack.canonical_payload_sha256(sg_p11_obj, "report_sha256")
+        sg_p11.write_text(json.dumps(sg_p11_obj), encoding="utf-8")
+
         r_seal = self._run_cli(
             "verify-evidence-binding",
             "--bundle", str(bundle_p),
@@ -506,10 +520,10 @@ class GewuPhaseP11AccountabilityTest(unittest.TestCase):
         sub_actions = [a for a in parser._actions if getattr(a, "choices", None) is not None]
         self.assertEqual(len(sub_actions[0].choices), 28)
         self.assertLess((REPO_ROOT / "rules" / "AGENTS.md").stat().st_size, 5120)
-        self.assertEqual(json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], "3.1.0")
-        self.assertIn('version = "3.1.0"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "3.1.0"', (REPO_ROOT / "src" / "gewu" / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn("version: 3.1.0", (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8"))
+        self.assertEqual(json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], "3.2.0")
+        self.assertIn('version = "3.2.0"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "3.2.0"', (REPO_ROOT / "src" / "gewu" / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn("version: 3.2.0", (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8"))
 
         # Confirm ZERO_VARIANCE_METRIC remains Rule 1 in cmd_audit_tables
         src_cli = (SCRIPTS_DIR / "gewu_cli.py").read_text(encoding="utf-8")

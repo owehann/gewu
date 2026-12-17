@@ -518,7 +518,20 @@ class GewuPhaseP9Test(unittest.TestCase):
         self.assertEqual(r_child.returncode, 1)
         self.assertIn("SAME_SESSION_SELF_CERTIFICATION", {d["rule"] for d in json.loads(r_child.stdout)["defects"]})
 
-        # Distinct sealer session -> RELEASE-SEALED
+        # Distinct sealer session + passing Wenshu Ship-Gate -> RELEASE-SEALED
+        sg_p9 = proj / "00_governance" / "WENSHU_DECK_SHIP_GATE.json"
+        sg_p9_obj = {
+            "schema_version": "wenshu.ship_gate.v1.0",
+            "status": "SHIP-GATE-PASSED",
+            "verdict": "SHIP-GATE-PASSED",
+            "passed": True,
+            "unsafe_draft": False,
+            "critical_count": 0,
+            "high_count": 0,
+            "created_at_utc": "2099-01-01T00:00:00Z",
+        }
+        sg_p9_obj["report_sha256"] = evidence_pack.canonical_payload_sha256(sg_p9_obj, "report_sha256")
+        sg_p9.write_text(json.dumps(sg_p9_obj), encoding="utf-8")
         r_seal = self._run_cli(
             "verify-evidence-binding",
             "--bundle", str(bundle_p),
@@ -570,7 +583,7 @@ class GewuPhaseP9Test(unittest.TestCase):
         sub_actions = [a for a in parser._actions if getattr(a, "choices", None) is not None]
         self.assertEqual(len(sub_actions[0].choices), 28)
         self.assertLess((REPO_ROOT / "rules" / "AGENTS.md").stat().st_size, 5120)
-        self.assertEqual(json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], "3.1.0")
+        self.assertEqual(json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], "3.2.0")
 
 
 if __name__ == "__main__":

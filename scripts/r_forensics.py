@@ -1944,6 +1944,63 @@ def scan_r_file(
                     }
                 )
 
+    # v3.2.0: REGEX_BOUNDARY_TIMEPOINT_LEAK (HIGH) & UNPARSED_EXCEL_COMMENTS_CLINICAL_DATA_LOSS (CRITICAL)
+    import forensics_ext
+
+    findings.extend(forensics_ext.scan_regex_boundary_timepoint_leak(path, text))
+    findings.extend(forensics_ext.scan_code_unparsed_excel_intake(path, text))
+
+    # v3.2.0: META_K_LE3_WALD_WITHOUT_KNHA (CRITICAL) for R metafor/meta calls
+    if "# META_K_GT3_VERIFIED:" not in comment_text:
+        _meta_r_funcs = {"rma", "rma.uni", "rma.mv", "metagen", "metacor", "metabin", "metacont", "metaprop"}
+        _knha_rx = re.compile(r"(?i)(?:test\s*=\s*['\"](?:knha|adhoc)['\"]|hakn\s*=\s*TRUE|method\.random\.ci\s*=\s*['\"]HK['\"])")
+        for c in calls:
+            if c.name not in _meta_r_funcs:
+                continue
+            call_txt = _tokens_text(c.raw_tokens)
+            if _knha_rx.search(call_txt):
+                continue
+            # Check small K<=3 context in script or literal 2-3 element vector
+            small_k_hint = bool(
+                re.search(r"(?i)\b(?:k|n_studies|n_cohorts)\s*(?:<=?\s*[23]\b|==\s*[23]\b|=\s*[23]\b)", code_joined)
+                or re.search(r"\bc\s*\(\s*[^,()]+,\s*[^,()]+(?:,\s*[^,()]+)?\s*\)", call_txt)
+            )
+            if small_k_hint or strict:
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": c.line,
+                        "rule": "META_K_LE3_WALD_WITHOUT_KNHA",
+                        "severity": "CRITICAL",
+                        "detail": (
+                            f"R meta-analysis call {c.name}() lacks Knapp-Hartung adjustment "
+                            "(test='knha' / hakn=TRUE); Wald z-inference is anti-conservative for K <= 3 "
+                            "(add test='knha' or # META_K_GT3_VERIFIED: if K > 3)."
+                        ),
+                    }
+                )
+
+    # v3.2.0: FRAGMENTED_SMALL_FAMILY_BH_FDR (CRITICAL) in R scripts
+    if "# FAMILY_WISE_FDR_SCOPE_VERIFIED:" not in comment_text:
+        has_global_padj = bool(re.search(r"(?i)(?:global_?fdr|bh_fdr_global|fdr_global|padj_global)", code_joined))
+        if not has_global_padj:
+            for ln_no, raw_ln in code_only_lines:
+                if re.search(r"p\.adjust\s*\([^)]*method\s*=\s*['\"](?:BH|fdr)['\"]", raw_ln, re.IGNORECASE):
+                    if re.search(r"\bby\s*=\s*\.\s*\(", raw_ln) or re.search(r"group_by\s*\([^)]*\)\s*(?:%>%|\|>)\s*[^\n]*p\.adjust", code_joined):
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": ln_no,
+                                "rule": "FRAGMENTED_SMALL_FAMILY_BH_FDR",
+                                "severity": "CRITICAL",
+                                "detail": (
+                                    f"Grouped p.adjust(..., method='BH') at line {ln_no} slices multiple testing "
+                                    "into subgroups without a global/layer-wide BH-FDR column."
+                                ),
+                            }
+                        )
+                        break
+
     # P10-R5: INVALID_STOUFFER_ON_FISHER_Z
     if "# PRECISION_WEIGHTED_META_VERIFIED:" not in comment_text:
         has_fisher_z = bool(re.search(r"\b(?:atanh|fisherz|fisher_z)\b", code_joined, re.IGNORECASE))

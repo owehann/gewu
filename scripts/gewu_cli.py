@@ -2069,6 +2069,52 @@ def _scan_python_ast(path: Path, text: str, strict: bool) -> List[Dict[str, Any]
     # Forward Python CROSS_FUNCTION_PRE_SPLIT_LEAKAGE & IMMORTAL_TIME_SURVIVAL_BIAS
     findings.extend(semantic_lineage.scan_python_cross_fn_and_immortal_time(path, text))
 
+    # v3.2.0 Forensics: L0 Excel comment intake, timepoint regex boundaries, small-family BH, K<=3 Wald meta
+    findings.extend(forensics_ext.scan_code_unparsed_excel_intake(path, text))
+    findings.extend(forensics_ext.scan_regex_boundary_timepoint_leak(path, text))
+
+    if "# FAMILY_WISE_FDR_SCOPE_VERIFIED:" not in text:
+        has_global_bh = bool(re.search(r"(?i)(?:global_?fdr|bh_fdr_global|fdr_global|padj_global)", text))
+        if not has_global_bh:
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.For, ast.AsyncFor)):
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Call) and _ast_call_name(sub) in {"multipletests", "false_discovery_control"}:
+                            findings.append(
+                                {
+                                    "file": str(path),
+                                    "line": getattr(sub, "lineno", node.lineno),
+                                    "rule": "FRAGMENTED_SMALL_FAMILY_BH_FDR",
+                                    "severity": "CRITICAL",
+                                    "detail": (
+                                        "Multiple-testing BH-FDR call inside subgroup loop without a layer-wide "
+                                        "global BH-FDR column (add global BH-FDR or # FAMILY_WISE_FDR_SCOPE_VERIFIED:)."
+                                    ),
+                                }
+                            )
+                            break
+
+    if "# META_K_GT3_VERIFIED:" not in text:
+        has_re_meta = bool(re.search(r"(?i)\b(?:combine_effects|dersimonian|reml_meta|tau2|ivw_meta)\b", text))
+        has_wald_z = bool(re.search(r"(?i)(?:norm\.sf|norm\.cdf|math\.erfc|1\.96)", text))
+        has_knha_py = bool(re.search(r"(?i)(?:knha|hksj|hartung|knapp|t\.sf|t\.cdf|t\.ppf|student_t)", text))
+        has_small_k_py = bool(re.search(r"(?i)\b(?:k|n_studies|n_cohorts)\s*(?:<=?\s*[23]\b|==\s*[23]\b|=\s*[23]\b)", text))
+        if has_re_meta and has_wald_z and not has_knha_py and (has_small_k_py or strict):
+            m_re = re.search(r"(?i)\b(?:combine_effects|dersimonian|reml_meta|tau2|ivw_meta)\b", text)
+            ln_m = text[: m_re.start()].count("\n") + 1 if m_re else 1
+            findings.append(
+                {
+                    "file": str(path),
+                    "line": ln_m,
+                    "rule": "META_K_LE3_WALD_WITHOUT_KNHA",
+                    "severity": "CRITICAL",
+                    "detail": (
+                        "Python random-effects meta-analysis uses normal Wald z-inference without "
+                        "Knapp-Hartung / Student-t (knha/HKSJ) adjustment for K <= 3."
+                    ),
+                }
+            )
+
     # v2.2.0 Hardening Gates (Triad-Bench-30 Round-2):
     # (A) PRE_CV_TRANSFORMER_LEAKAGE: transformer.fit_transform(X) before CV .split() in same scope
     _leak_transformers = {
@@ -4017,7 +4063,7 @@ def cmd_export_evidence_pack(args: argparse.Namespace) -> int:
         to_float=_to_float,
         sha256_file=_sha256_file,
         verify_freeze_manifest=_verify_freeze_manifest,
-        version="2.1.1",
+        version="3.2.0",
     )
 
 
@@ -4198,6 +4244,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_veb.add_argument("--reviewer-round", type=int, default=1, help="Iterative remediation round number (>3 requires fresh --logic-audit-verdict)")
     p_veb.add_argument("--logic-audit-verdict", default=None, help="Independent fresh-eyes logic audit verdict JSON/MD required when --reviewer-round > 3")
     p_veb.add_argument("--code-audit-json", default=None, help="Optional audit-code JSON report; blocks release seal if partial_scope or non-STATIC-CLEAN")
+    p_veb.add_argument("--ship-gate-json", default=None, help="Path to WENSHU_*_SHIP_GATE.json; mandatory SHIP-GATE-PASSED for --emit-release-seal")
     p_veb.add_argument("--output", default=None)
 
     p_ap = sub.add_parser("audit-privacy", help="Pre-release scan for local paths, tokens, and PII")
@@ -4259,6 +4306,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_la.add_argument("--lock-id", required=True)
     p_la.add_argument("--target-assay", required=True)
     p_la.add_argument("--model-json", required=True)
+    p_la.add_argument("--discovery-data", default=None, help="Optional discovery CSV/TSV to verify locked formula on landmark")
+    p_la.add_argument("--discovery-script", default=None, help="Optional discovery script to verify formula/standardization parity")
     p_la.add_argument("--output", default=None)
 
     p_pd = sub.add_parser("probe-design", help="Pre-compute L1 experimental design & assay-physics probe")
@@ -4447,9 +4496,16 @@ def cmd_gate_project(args: argparse.Namespace) -> int:
     db_path = Path(args.db).resolve() if args.db else (proj / "00_governance" / "research_world.sqlite")
     bio_state = world_model.load_living_biology_state(db_path)
 
-    # 1. Biology code & table oracles
+    # 1. Biology code & table oracles (including L0 Excel XML comments & v3.2 oracles)
     bio_code_rep = bio_oracles.audit_bio_code(target_dir, molecule_ontology=bio_state["molecule_ontology"])
-    bio_tbl_rep = bio_oracles.audit_bio_tables(results_dir, causal_dag=bio_state["causal_dag"])
+    bio_tbl_rep = bio_oracles.audit_bio_tables(results_dir, causal_dag=bio_state["causal_dag"], project_dir=proj)
+
+    # 1b. Locked assay/formula parity check
+    formula_lock_defects: List[Dict[str, Any]] = []
+    gov_dir_gp = proj / "00_governance"
+    if gov_dir_gp.exists():
+        for lp_cand in sorted(gov_dir_gp.glob("*ASSAY_LOCK*.json")):
+            formula_lock_defects.extend(evidence_pack.audit_locked_formula_parity(proj, lp_cand))
 
     # 2. Cross-round anti-shrinkage regression diff
     decisions_txt = ""
@@ -4510,6 +4566,8 @@ def cmd_gate_project(args: argparse.Namespace) -> int:
         blocking_failures.append(f"cross-round-regression:{reg_rep['defect_count']}_defects")
     if freeze_rc != 0:
         blocking_failures.append(f"freeze:{freeze_status}")
+    if formula_lock_defects:
+        blocking_failures.append(f"locked-formula:{len(formula_lock_defects)}_critical")
 
     passed = len(blocking_failures) == 0
     report = {

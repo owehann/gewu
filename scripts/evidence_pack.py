@@ -16,6 +16,7 @@ import csv
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -479,8 +480,280 @@ def _validate_curated_modules_provenance(items: Any) -> Tuple[List[Dict[str, Any
                     "detail": f"curated_modules_provenance[{idx}] ('{mname or idx}') lists absent_genes without omission_reason",
                 }
             )
+        if mname and isinstance(absent, list) and len(absent) > 0:
+            if not bool(item.get("eponymous_absence_disclosed")) and str(item.get("status") or "").upper() != "NOT_EVALUABLE":
+                import bio_oracles  # lazy local import
+
+                epon = bio_oracles._extract_eponymous_genes(mname)
+                if epon:
+                    absent_up = {str(g).strip().upper() for g in absent if str(g).strip()}
+                    missing_epon = epon & absent_up
+                    if len(missing_epon) / float(len(epon)) > 0.50:
+                        defects.append(
+                            {
+                                "rule": "ASSAY_EPONYMOUS_GENE_ABSENT",
+                                "severity": "CRITICAL",
+                                "detail": (
+                                    f"Curated module '{mname}' is missing {len(missing_epon)}/{len(epon)} "
+                                    f"eponymous core genes ({sorted(missing_epon)}) in assay panel; must be NOT_EVALUABLE."
+                                ),
+                            }
+                        )
         cleaned.append(dict(item))
     return cleaned, defects
+
+
+def _parse_iso_utc_ts(val: str) -> Optional[float]:
+    s = str(val or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        from datetime import datetime as _dt_cls
+        return _dt_cls.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+def _welch_two_sample_p(g0: Sequence[float], g1: Sequence[float]) -> Optional[float]:
+    """Stdlib two-sided normal-approx / Welch t p-value for empirical landmark collapse probe."""
+    if len(g0) < 3 or len(g1) < 3:
+        return None
+    m0 = sum(g0) / float(len(g0))
+    m1 = sum(g1) / float(len(g1))
+    v0 = sum((x - m0) ** 2 for x in g0) / float(len(g0) - 1)
+    v1 = sum((x - m1) ** 2 for x in g1) / float(len(g1) - 1)
+    se = math.sqrt(v0 / float(len(g0)) + v1 / float(len(g1)))
+    if se <= 0.0:
+        return 1.0
+    t_abs = abs(m1 - m0) / se
+    # Conservative two-sided normal tail (exact t tail is even larger, so p > 0.05 here guarantees t-test p > 0.05)
+    return float(math.erfc(t_abs / math.sqrt(2.0)))
+
+
+def audit_locked_formula_parity(
+    project_dir: Path,
+    lock_path: Path,
+    *,
+    discovery_data_path: Optional[Path] = None,
+    discovery_script_path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Verify locked assay/formula JSON is non-collapsed, matches discovery term/scaling parity, and holds on landmark."""
+    defects: List[Dict[str, Any]] = []
+    lp = Path(lock_path).resolve()
+    proj = Path(project_dir).resolve()
+    if not lp.exists():
+        return defects
+    try:
+        obj = json.loads(lp.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        return [
+            {
+                "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                "severity": "CRITICAL",
+                "file": lp.name,
+                "detail": f"Cannot parse locked assay/formula JSON '{lp.name}': {exc}",
+            }
+        ]
+    if not isinstance(obj, dict):
+        return [
+            {
+                "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                "severity": "CRITICAL",
+                "file": lp.name,
+                "detail": f"Locked formula JSON '{lp.name}' must be a JSON object.",
+            }
+        ]
+
+    # 1. Structural collapse checks
+    f_spec = str(obj.get("formula_spec") or obj.get("formula") or "").strip()
+    if f_spec:
+        if re.match(r"^[A-Za-z0-9_.\s]*~\s*1\s*$", f_spec) or re.match(r"(?i)^(?:na|none|todo|tbd|placeholder)$", f_spec):
+            defects.append(
+                {
+                    "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                    "severity": "CRITICAL",
+                    "file": lp.name,
+                    "detail": f"Locked formula_spec '{f_spec}' is collapsed (intercept-only or placeholder).",
+                }
+            )
+    weights = obj.get("weights") or obj.get("coefficients") or obj.get("model_weights")
+    if isinstance(weights, dict) and weights:
+        w_vals: List[float] = []
+        for k, v in weights.items():
+            try:
+                fv = float(v)
+                if math.isnan(fv) or math.isinf(fv):
+                    defects.append(
+                        {
+                            "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                            "severity": "CRITICAL",
+                            "file": lp.name,
+                            "detail": f"Locked weight '{k}' is NaN/Inf.",
+                        }
+                    )
+                else:
+                    w_vals.append(fv)
+            except (TypeError, ValueError):
+                pass
+        if w_vals and all(abs(x) <= 1e-12 for x in w_vals):
+            defects.append(
+                {
+                    "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                    "severity": "CRITICAL",
+                    "file": lp.name,
+                    "detail": "All locked model weights are zero (collapsed formula).",
+                }
+            )
+    terms = obj.get("terms") or obj.get("components") or obj.get("features")
+    if isinstance(terms, list) and len(terms) == 0:
+        defects.append(
+            {
+                "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                "severity": "CRITICAL",
+                "file": lp.name,
+                "detail": "Locked formula declares an empty terms/features list.",
+            }
+        )
+
+    # 2. Parity against FORMULA_AND_DESIGN_CARD.json or declared discovery_terms / discovery_standardization
+    lock_n_terms = len(terms) if isinstance(terms, list) else (len(weights) if isinstance(weights, dict) else obj.get("n_terms"))
+    lock_std = str(obj.get("standardization") or obj.get("scaling_cohort") or obj.get("normalization") or "").strip().lower()
+    disc_n_terms = obj.get("discovery_n_terms")
+    if disc_n_terms is None and isinstance(obj.get("discovery_terms"), list):
+        disc_n_terms = len(obj["discovery_terms"])
+    disc_std = str(obj.get("discovery_standardization") or obj.get("discovery_scaling_cohort") or "").strip().lower()
+
+    dc_p = proj / "00_governance" / "FORMULA_AND_DESIGN_CARD.json"
+    if dc_p.exists() and dc_p.resolve() != lp:
+        try:
+            dc_obj = json.loads(dc_p.read_text(encoding="utf-8"))
+            if isinstance(dc_obj, dict):
+                if disc_n_terms is None:
+                    dc_terms = dc_obj.get("terms") or dc_obj.get("components") or dc_obj.get("features")
+                    if isinstance(dc_terms, list) and dc_terms:
+                        disc_n_terms = len(dc_terms)
+                if not disc_std:
+                    disc_std = str(dc_obj.get("standardization") or dc_obj.get("scaling_cohort") or "").strip().lower()
+        except Exception:
+            pass
+
+    if discovery_script_path is None and obj.get("discovery_script"):
+        cand_sc = Path(str(obj["discovery_script"]))
+        if not cand_sc.is_absolute():
+            cand_sc = (proj / cand_sc).resolve()
+        if cand_sc.exists():
+            discovery_script_path = cand_sc
+    if discovery_script_path is not None and Path(discovery_script_path).exists():
+        sc_txt = Path(discovery_script_path).read_text(encoding="utf-8", errors="replace")
+        if not disc_std:
+            m_std = re.search(r"(?i)(?:standardization|scaling_cohort)\s*[:=]\s*['\"]([A-Za-z0-9_-]+)['\"]", sc_txt)
+            if m_std:
+                disc_std = m_std.group(1).strip().lower()
+        if disc_n_terms is None:
+            m_nt = re.search(r"(?i)(?:n_terms|n_gaps)\s*[:=]\s*(\d+)", sc_txt)
+            if m_nt:
+                disc_n_terms = int(m_nt.group(1))
+
+    if lock_n_terms is not None and disc_n_terms is not None and int(lock_n_terms) != int(disc_n_terms):
+        defects.append(
+            {
+                "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                "severity": "CRITICAL",
+                "file": lp.name,
+                "detail": (
+                    f"Locked formula term count ({lock_n_terms}) mismatches discovery formula "
+                    f"term count ({disc_n_terms}); locked assay does not match discovery specification."
+                ),
+            }
+        )
+    if lock_std and disc_std and lock_std != disc_std:
+        defects.append(
+            {
+                "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                "severity": "CRITICAL",
+                "file": lp.name,
+                "detail": (
+                    f"Locked standardization cohort ('{lock_std}') mismatches discovery standardization "
+                    f"('{disc_std}'); recalibrate or align locked formula before sealing."
+                ),
+            }
+        )
+
+    # 3. Empirical landmark verification (either recorded landmark_p or live calculation on discovery_data)
+    collapse_disclosed = bool(obj.get("exploratory_collapse_disclosed"))
+    lm_val = obj.get("landmark_validation") if isinstance(obj.get("landmark_validation"), dict) else {}
+    lm_p_raw = obj.get("landmark_p", lm_val.get("landmark_p", lm_val.get("primary_p")))
+    if lm_p_raw is not None and not collapse_disclosed:
+        try:
+            lm_p = float(lm_p_raw)
+            if not math.isnan(lm_p) and lm_p > 0.05:
+                defects.append(
+                    {
+                        "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                        "severity": "CRITICAL",
+                        "file": lp.name,
+                        "landmark_p": lm_p,
+                        "detail": (
+                            f"Locked formula collapses on its own locked discovery landmark "
+                            f"(landmark_p={lm_p:.4g} > 0.05)."
+                        ),
+                    }
+                )
+        except (TypeError, ValueError):
+            pass
+
+    data_p = discovery_data_path
+    if data_p is None and obj.get("discovery_data"):
+        cand_d = Path(str(obj["discovery_data"]))
+        if not cand_d.is_absolute():
+            cand_d = (proj / cand_d).resolve()
+        if cand_d.exists():
+            data_p = cand_d
+    if data_p is not None and Path(data_p).exists() and isinstance(weights, dict) and weights and not collapse_disclosed:
+        delim = "\t" if Path(data_p).suffix.lower() in {".tsv", ".txt"} else ","
+        try:
+            with open(data_p, "r", encoding="utf-8", errors="replace", newline="") as fh:
+                rdr = csv.DictReader(fh, delimiter=delim)
+                d_fields = list(rdr.fieldnames or [])
+                d_rows = list(rdr)
+            out_col = next((c for c in d_fields if c.lower() in {"event", "outcome", "status", "label", "y", "os_event", "efs_event"}), None)
+            lm_col = next((c for c in d_fields if c.lower() in {"landmark", "timepoint", "visit", "is_landmark"}), None)
+            target_lm = str(obj.get("landmark") or "").strip().lower()
+            if out_col and all(k in d_fields for k in weights.keys()):
+                scores_0: List[float] = []
+                scores_1: List[float] = []
+                for dr in d_rows:
+                    if lm_col and target_lm:
+                        if str(dr.get(lm_col) or "").strip().lower() != target_lm:
+                            continue
+                    try:
+                        sc = sum(float(dr[k]) * float(w) for k, w in weights.items())
+                        yv = float(dr[out_col])
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                    if yv <= 0.0:
+                        scores_0.append(sc)
+                    else:
+                        scores_1.append(sc)
+                emp_p = _welch_two_sample_p(scores_0, scores_1)
+                if emp_p is not None and emp_p > 0.05:
+                    defects.append(
+                        {
+                            "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                            "severity": "CRITICAL",
+                            "file": lp.name,
+                            "landmark_p": round(emp_p, 6),
+                            "detail": (
+                                f"Live evaluation of locked formula on discovery landmark '{target_lm or 'all'}' "
+                                f"(n0={len(scores_0)}, n1={len(scores_1)}) collapses to p={emp_p:.4g} (>0.05)."
+                            ),
+                        }
+                    )
+        except OSError:
+            pass
+    return defects
 
 
 def _extract_superseded_ids(items: Any) -> Tuple[List[str], List[Dict[str, Any]]]:
@@ -1310,7 +1583,7 @@ def cmd_export_evidence_pack(
     to_float: Callable[[Any], Optional[float]],
     sha256_file: Callable[[Path], str],
     verify_freeze_manifest: Callable[[Path, Path], Dict[str, Any]],
-    version: str = "2.1.1",
+    version: str = "3.2.0",
 ) -> int:
     proj = Path(args.project_dir).resolve()
     ledger_p = Path(args.ledger).resolve() if args.ledger else (proj / "00_governance" / "CLAIMS_LEDGER.tsv").resolve()
@@ -2303,7 +2576,7 @@ def cmd_verify_evidence_binding(
                 )
             if isinstance(ca_obj, dict):
                 ca_status = str(ca_obj.get("status") or "").strip()
-                ca_partial = bool(ca_obj.get("partial_scope"))
+                ca_partial = bool(ca_obj.get("partial_scope") or ca_obj.get("allow_partial_scope"))
                 ca_uncovered = ca_obj.get("uncovered_active_dirs") or []
                 if ca_partial or ca_status == "PARTIAL-SCOPE-UNVERIFIED" or ca_status != "STATIC-CLEAN":
                     defects.append(
@@ -2325,6 +2598,117 @@ def cmd_verify_evidence_binding(
                         "detail": f"Code audit report '{ca_p.name}' must be a JSON object",
                     }
                 )
+
+    # v3.2.0 Hard Ship-Gate Interlock: RELEASE_SEAL_WITHOUT_SHIP_GATE_PASS
+    emit_seal_pre = getattr(args, "emit_release_seal", None)
+    ship_gate_arg = getattr(args, "ship_gate_json", None)
+    verified_ship_gate_meta: Dict[str, str] = {}
+    if emit_seal_pre or ship_gate_arg:
+        sg_p: Optional[Path] = None
+        if ship_gate_arg:
+            sg_p = Path(ship_gate_arg).resolve()
+        else:
+            cand_dirs = [
+                root / "00_governance",
+                bundle_p.parent,
+                bundle_p.parent.parent / "00_governance",
+            ]
+            sg_matches: List[Path] = []
+            seen_sg: Set[Path] = set()
+            for cd in cand_dirs:
+                if cd.exists() and cd.is_dir():
+                    for p_hit in sorted(cd.glob("WENSHU_*_SHIP_GATE.json")):
+                        rp = p_hit.resolve()
+                        if rp not in seen_sg:
+                            seen_sg.add(rp)
+                            sg_matches.append(rp)
+            if sg_matches:
+                sg_matches.sort(key=lambda p_it: p_it.stat().st_mtime, reverse=True)
+                sg_p = sg_matches[0]
+
+        if sg_p is None or not sg_p.exists():
+            defects.append(
+                {
+                    "rule": "RELEASE_SEAL_WITHOUT_SHIP_GATE_PASS",
+                    "severity": "CRITICAL",
+                    "detail": (
+                        "Refusing gewu.release_seal.v2.0: no WENSHU_*_SHIP_GATE.json found "
+                        "(run `wenshu ship-gate` and pass --ship-gate-json or place in 00_governance/)."
+                    ),
+                }
+            )
+        else:
+            try:
+                sg_obj = json.loads(sg_p.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError) as exc:
+                sg_obj = None
+                defects.append(
+                    {
+                        "rule": "RELEASE_SEAL_WITHOUT_SHIP_GATE_PASS",
+                        "severity": "CRITICAL",
+                        "detail": f"Invalid JSON in Ship-Gate report '{sg_p.name}': {exc}",
+                    }
+                )
+            if isinstance(sg_obj, dict):
+                sg_status = str(sg_obj.get("status") or "").strip()
+                sg_verdict = str(sg_obj.get("verdict") or "").strip()
+                sg_passed = sg_obj.get("passed")
+                sg_unsafe = bool(sg_obj.get("unsafe_draft"))
+                sg_crit = int(sg_obj.get("critical_count") or 0)
+                sg_high = int(sg_obj.get("high_count") or 0)
+                status_ok = (sg_status == "SHIP-GATE-PASSED") or (sg_verdict in {"SHIP-GATE-PASSED", "SHIP-GATE-VERIFIED"})
+                passed_ok = (sg_passed is True) if ("passed" in sg_obj) else status_ok
+                hash_ok = True
+                if sg_obj.get("report_sha256"):
+                    exp_sg_sha = canonical_payload_sha256(sg_obj, "report_sha256")
+                    if str(sg_obj.get("report_sha256")) != exp_sg_sha:
+                        hash_ok = False
+                # Monotonic timestamp check: ship-gate must not predate evidence_bundle by >5s
+                ts_ok = True
+                ts_detail = ""
+                sg_iso = _parse_iso_utc_ts(str(sg_obj.get("created_at_utc") or ""))
+                b_iso = _parse_iso_utc_ts(str(bundle.get("created_at_utc") or ""))
+                if sg_iso is not None and b_iso is not None and sg_iso < (b_iso - 5.0):
+                    ts_ok = False
+                    ts_detail = f"ship-gate created_at_utc ({sg_obj.get('created_at_utc')}) predates bundle ({bundle.get('created_at_utc')})"
+                elif sg_p.stat().st_mtime < (bundle_p.stat().st_mtime - 5.0):
+                    ts_ok = False
+                    ts_detail = f"ship-gate file mtime predates {bundle_p.name} by >5s"
+
+                if not (status_ok and passed_ok and not sg_unsafe and sg_crit == 0 and sg_high == 0 and hash_ok and ts_ok):
+                    defects.append(
+                        {
+                            "rule": "RELEASE_SEAL_WITHOUT_SHIP_GATE_PASS",
+                            "severity": "CRITICAL",
+                            "file": sg_p.name,
+                            "detail": (
+                                f"Refusing gewu.release_seal.v2.0: Ship-Gate '{sg_p.name}' failed hard interlock "
+                                f"(status='{sg_status}', verdict='{sg_verdict}', passed={sg_passed}, "
+                                f"unsafe_draft={sg_unsafe}, crit={sg_crit}, high={sg_high}, hash_ok={hash_ok}, "
+                                f"monotonic_ts={ts_ok}{'; ' + ts_detail if ts_detail else ''})."
+                            ),
+                        }
+                    )
+                else:
+                    verified_ship_gate_meta = {
+                        "ship_gate_path": _rel_label(sg_p, root),
+                        "ship_gate_status": sg_status or sg_verdict,
+                        "ship_gate_sha256": str(sg_obj.get("report_sha256") or sha256_file(sg_p)),
+                    }
+            elif sg_obj is not None:
+                defects.append(
+                    {
+                        "rule": "RELEASE_SEAL_WITHOUT_SHIP_GATE_PASS",
+                        "severity": "CRITICAL",
+                        "detail": f"Ship-Gate report '{sg_p.name}' must be a JSON object.",
+                    }
+                )
+
+    # v3.2.0 Auto-check any *ASSAY_LOCK*.json in 00_governance/ for formula parity / landmark collapse
+    gov_lock_dir = root / "00_governance"
+    if gov_lock_dir.exists():
+        for lp_cand in sorted(gov_lock_dir.glob("*ASSAY_LOCK*.json")):
+            defects.extend(audit_locked_formula_parity(root, lp_cand))
 
     # P10 Pre-Compute FORMULA_AND_DESIGN_CARD.json Gate
     design_card_author_fp = ""
@@ -2878,6 +3262,9 @@ def cmd_verify_evidence_binding(
             "claims_total": len(bundle_claim_ids),
             "claims_used_count": len(claims_used),
             "canvas_manifests_verified": len(canvas_manifests),
+            "ship_gate_status": verified_ship_gate_meta.get("ship_gate_status", ""),
+            "ship_gate_sha256": verified_ship_gate_meta.get("ship_gate_sha256", ""),
+            "ship_gate_path": verified_ship_gate_meta.get("ship_gate_path", ""),
             "static_clean_disclaimer": STATIC_CLEAN_DISCLAIMER,
         }
         seal_obj["seal_sha256"] = canonical_payload_sha256(seal_obj, "seal_sha256")

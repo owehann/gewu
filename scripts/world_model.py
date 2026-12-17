@@ -1233,6 +1233,32 @@ def cmd_lock_assay(args: argparse.Namespace) -> int:
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     now = _utc_now_iso()
 
+    # v3.2.0 LOCKED_FORMULA_PARITY_OR_COLLAPSE guard
+    import evidence_pack
+
+    proj_guess = db_path.parent.parent if db_path.parent.name == "00_governance" else model_p.parent
+    disc_data_arg = getattr(args, "discovery_data", None)
+    disc_script_arg = getattr(args, "discovery_script", None)
+    parity_defects = evidence_pack.audit_locked_formula_parity(
+        proj_guess,
+        model_p,
+        discovery_data_path=Path(disc_data_arg).resolve() if disc_data_arg else None,
+        discovery_script_path=Path(disc_script_arg).resolve() if disc_script_arg else None,
+    )
+    if parity_defects:
+        _write_json_out(
+            {
+                "status": "ASSAY_LOCK_REJECTED",
+                "lock_id": args.lock_id,
+                "target_assay": args.target_assay,
+                "frozen_sha256": digest,
+                "defect_count": len(parity_defects),
+                "defects": parity_defects,
+            },
+            args.output,
+        )
+        return 1
+
     conn = _connect(db_path)
     try:
         ensure_schema(conn)
