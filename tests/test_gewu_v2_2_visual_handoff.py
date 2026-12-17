@@ -1,4 +1,4 @@
-"""Tests for Gewu v2.2.0 visual_intent_hints[] handoff to Danqing & Wenshu."""
+"""Tests for Gewu v3.1.0 visual_intent_hints[] handoff to Danqing & Wenshu."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from gewu import __version__
 
 
 def test_gewu_version_2_2_0() -> None:
-    assert __version__ == "2.2.0"
+    assert __version__ == "3.1.0"
 
 
 def test_validate_visual_intent_hints_infers_recipe_and_blocks_jargon() -> None:
