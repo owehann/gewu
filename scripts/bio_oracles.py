@@ -148,37 +148,58 @@ _EPONYMOUS_GENE_ALIAS_MAP = {
     "pdl1": {"CD274"},
     "pd1": {"PDCD1"},
     "tim3": {"HAVCR2"},
+    "mhcii": {"HLA-DRA", "HLA-DRB1", "HLA-DQA1", "HLA-DQB1", "HLA-DPA1", "HLA-DPB1"},
+    "mhc-ii": {"HLA-DRA", "HLA-DRB1", "HLA-DQA1", "HLA-DQB1", "HLA-DPA1", "HLA-DPB1"},
 }
 
+_EPONYMOUS_FAMILY_ALIASES = {"mhcii", "mhc-ii"}
 
-def _extract_eponymous_genes(feature_name: str) -> Set[str]:
-    """Parse explicit gene symbols embedded in a signature/feature name (e.g. GPR183_IgMD_MemB)."""
-    genes: Set[str] = set()
+
+def _extract_eponymous_genes_detailed(feature_name: str) -> Tuple[Set[str], Set[str]]:
+    """Return (exact_eponymous_genes, family_alias_genes) embedded in a signature name."""
+    exact_genes: Set[str] = set()
+    family_genes: Set[str] = set()
     raw = str(feature_name or "").strip()
     if not raw:
-        return genes
+        return exact_genes, family_genes
     for tok in re.split(r"[^A-Za-z0-9-]+", raw):
         if not tok:
             continue
         low = tok.lower()
         if low in _EPONYMOUS_GENE_ALIAS_MAP:
-            genes.update(_EPONYMOUS_GENE_ALIAS_MAP[low])
+            if low in _EPONYMOUS_FAMILY_ALIASES:
+                family_genes.update(_EPONYMOUS_GENE_ALIAS_MAP[low])
+            else:
+                exact_genes.update(_EPONYMOUS_GENE_ALIAS_MAP[low])
             continue
-        # Sub-pattern like IgM/IgD inside composite token
         if re.match(r"(?i)^igmd$", tok):
-            genes.update({"IGHD", "IGHM"})
+            exact_genes.update({"IGHD", "IGHM"})
             continue
         up = tok.upper()
         if up in _NON_GENE_NAME_TOKENS:
             continue
-        # Explicit HGNC-like symbol: starts with letter, contains digit or >=3 uppercase chars
-        # Avoid pure lowercase prose words unless they match known alias map above.
         if re.match(r"^[A-Z][A-Z0-9-]{2,11}$", tok) and (any(ch.isdigit() for ch in tok) or len(tok) <= 6):
-            # Exclude cohort/study IDs
-            if re.match(r"^(?:GSE\d+|TCGA|ZENODO\d+|HRA\d+|PRJNA\d+|FAM[A-Z0-9]+|AXIS\d+|TIER\d+|FACTOR\d+|GEP\d+|CL\d+|C\d+D\d+)$", up):
+            if re.match(r"^(?:GSE\d+|TCGA|ZENODO\d+|HRA\d+|PRJNA\d+|FAM[A-Z0-9]+|AXIS\d+|TIER\d+|FACTOR\d+|GEP\d+|CL\d+|C\d+D\d+|ZAK\d+)$", up):
                 continue
-            genes.add(up)
-    return genes
+            exact_genes.add(up)
+    return exact_genes, family_genes
+
+
+def _extract_eponymous_genes(feature_name: str) -> Set[str]:
+    """Parse explicit gene symbols embedded in a signature/feature name (e.g. GPR183_IgMD_MemB)."""
+    exact_g, fam_g = _extract_eponymous_genes_detailed(feature_name)
+    return exact_g | fam_g
+
+
+def _gene_matches_set(gene: str, gene_set: Set[str]) -> bool:
+    """Exact match or gene-family prefix match (e.g. NR4A -> NR4A1/NR4A2)."""
+    if gene in gene_set:
+        return True
+    if len(gene) >= 3 and gene[-1].isalpha():
+        for cand in gene_set:
+            if cand.startswith(gene) and len(cand) > len(gene) and cand[len(gene)].isdigit():
+                return True
+    return False
 
 
 _CONDEMNED_TAG_RE = re.compile(
@@ -245,24 +266,37 @@ def audit_bio_tables(
 
     # Pre-pass: harvest condemned QC artifact IDs/clusters from QC/audit tables
     condemned_entities: Set[str] = set()
+    condemned_source_files: Set[Path] = set()
     scan_qc_files = list(files)
+    gov_clinical_files: List[Path] = []
     if project_dir is not None:
         gov_dir = Path(project_dir).resolve() / "00_governance"
         if gov_dir.exists():
-            scan_qc_files.extend(sorted(gov_dir.glob("*.tsv")) + sorted(gov_dir.glob("*.csv")))
+            gov_clinical_files = sorted(gov_dir.glob("*.tsv")) + sorted(gov_dir.glob("*.csv"))
+            scan_qc_files.extend(gov_clinical_files)
     for qfp in scan_qc_files:
         qfields, qrows = _read_delimited(qfp)
         if not qfields or not qrows:
             continue
         qlow = {f.lower(): f for f in qfields}
         ent_col = next(
-            (qlow[k] for k in ("cluster", "subcluster", "cell_type", "celltype", "subtype", "state", "feature", "sample_id", "sample", "entity", "name", "id") if k in qlow),
+            (qlow[k] for k in ("cluster", "subcluster", "cell_type", "celltype", "subtype", "state", "modern_nk_state", "modern_b_state", "posthoc_state", "feature", "sample_id", "sample", "entity", "name", "id") if k in qlow),
             None,
         )
+        if ent_col is None:
+            ent_col = next(
+                (f for f in qfields if re.search(r"(?i)(?:_state$|_cluster$|_subcluster$|_subtype$|^subpopulation)", f)),
+                None,
+            )
         stat_col = next(
-            (qlow[k] for k in ("qc_status", "qc_flag", "qc_verdict", "audit_status", "decision", "action", "status", "verdict", "role") if k in qlow),
+            (qlow[k] for k in ("qc_audit_verdict", "qc_status", "qc_flag", "qc_verdict", "audit_status", "evaluable_status", "decision", "action", "status", "verdict", "role") if k in qlow),
             None,
         )
+        if stat_col is None:
+            stat_col = next(
+                (f for f in qfields if re.search(r"(?i)(?:qc.*(?:verdict|status|flag)|audit_verdict)", f)),
+                None,
+            )
         is_qc_file = bool(re.search(r"(?i)(?:qc|audit|condemned|exclude|quarantine|harmonization|artifact)", qfp.name))
         if ent_col:
             for qr in qrows:
@@ -272,6 +306,11 @@ def audit_bio_tables(
                     continue
                 if (sv and _CONDEMNED_TAG_RE.search(sv)) or (is_qc_file and _CONDEMNED_TAG_RE.search(ev) and not re.search(r"(?i)\bpass\b", sv)):
                     condemned_entities.add(ev)
+                    condemned_source_files.add(qfp.resolve())
+
+    # Cross-table universe conservation accumulators
+    purified_comp_totals: Dict[str, Tuple[float, str]] = {}
+    unified_comp_totals: Dict[str, Tuple[float, str]] = {}
 
     # L0 Excel XML comment check when project_dir supplied or workbooks sit under results_dir
     xl_root = Path(project_dir).resolve() if project_dir is not None else root
@@ -763,15 +802,41 @@ def audit_bio_tables(
         defects.extend(forensics_ext.audit_chronological_tube_dates(fp, fields, rows))
 
         # --- Oracle v3.2-B: CONDEMNED_QC_ARTIFACT_SMUGGLED_DOWNSTREAM (CRITICAL) ---
-        is_qc_audit_tbl = bool(re.search(r"(?i)(?:qc_audit|qc_summary|condemned|excluded_list|quarantine_manifest)", fp.name))
+        is_qc_audit_tbl = bool(re.search(r"(?i)(?:qc_audit|qc_summary|forensic_qc|condemned|excluded_list|quarantine_manifest)", fp.name)) or (fp.resolve() in condemned_source_files)
+        if is_qc_audit_tbl:
+            inc_col = next((low_map[k] for k in ("included_in_main", "in_main_analysis", "retained_in_main", "kept_in_main") if k in low_map), None)
+            verd_c_qc = next((low_map[k] for k in ("qc_audit_verdict", "qc_status", "verdict", "status", "evaluable_status") if k in low_map), None)
+            ent_c_qc = next((low_map[k] for k in ("modern_nk_state", "state", "cluster", "subcluster", "cell_type", "feature", "entity") if k in low_map), None)
+            if inc_col and verd_c_qc:
+                for idx, row in enumerate(rows, start=2):
+                    v_txt = str(row.get(verd_c_qc) or "")
+                    if str(row.get(inc_col) or "").strip().lower() in {"true", "1", "yes", "t"} and (
+                        _CONDEMNED_TAG_RE.search(v_txt) or _EXCLUDED_ROW_STATUS_RE.search(v_txt)
+                    ):
+                        ent_lbl = str(row.get(ent_c_qc) or "").strip() if ent_c_qc else f"row_{idx}"
+                        defects.append(
+                            {
+                                "rule": "CONDEMNED_QC_ARTIFACT_SMUGGLED_DOWNSTREAM",
+                                "severity": "CRITICAL",
+                                "file": rel,
+                                "row": idx,
+                                "column": inc_col,
+                                "entity": ent_lbl,
+                                "detail": (
+                                    f"Condemned QC artifact '{ent_lbl}' in '{rel}' row {idx} is marked "
+                                    f"{inc_col}=TRUE despite verdict '{row.get(verd_c_qc)}'."
+                                ),
+                            }
+                        )
+                        break
         if condemned_entities and not is_qc_audit_tbl:
             has_analytic_col = any(
-                re.search(r"(?i)(?:^p$|p_?val|fdr|padj|q_?val|hr|hazard|beta|log2?fc|hedges|loading|weight|mofa|milo|score|effect|estimate|stat|z_score|numerator|formula)", c)
+                re.search(r"(?i)(?:^p$|p_?val|fdr|padj|q_?val|hr|hazard|beta|log2?fc|hedges|loading|weight|mofa|milo|nhood|spatialfdr|score|effect|estimate|stat|z_score|numerator|formula)", c)
                 for c in fields
             )
             if has_analytic_col:
                 status_c_smug = next(
-                    (low_map[k] for k in ("qc_status", "status", "verdict", "action", "decision", "excluded", "filter_status") if k in low_map),
+                    (low_map[k] for k in ("evaluable_status", "qc_audit_verdict", "qc_status", "status", "verdict", "action", "decision", "excluded", "filter_status") if k in low_map),
                     None,
                 )
                 ent_cols_smug = [
@@ -813,84 +878,134 @@ def audit_bio_tables(
                         break
 
         # --- Oracle v3.2-C: COMPARTMENT_ROUTING_CONTAMINATION (CRITICAL) ---
-        target_comp_col = next(
-            (low_map[k] for k in ("harmonized", "harmonized_compartment", "target_compartment", "coarse_label", "coarse_compartment", "assigned_compartment", "eco_compartment", "compartment", "target_lineage", "major_lineage") if k in low_map),
-            None,
-        )
+        target_comp_cols = [
+            low_map[k]
+            for k in (
+                "eco_ccc_group", "ccc_group", "ccc_compartment", "analysis_group",
+                "harmonized", "harmonized_compartment", "target_compartment",
+                "broad_compartment", "broad_lineage",
+                "coarse_label", "coarse_compartment", "assigned_compartment",
+                "eco_compartment", "compartment", "target_lineage", "major_lineage", "lineage_group",
+            )
+            if k in low_map
+        ]
         source_fine_col = next(
-            (low_map[k] for k in ("fine_subtype", "fine_state", "source_subtype", "source_label", "eco_fine_state", "original_label", "subtype", "subcluster", "fine_lineage") if k in low_map),
+            (low_map[k] for k in ("fine_subtype", "fine_substate", "fine_state", "source_subtype", "source_label", "eco_fine_state", "original_label", "subtype", "subcluster", "fine_lineage") if k in low_map),
             None,
         )
         n_cell_route_col = next(
             (low_map[k] for k in ("n_cells", "cells", "count", "n", "cell_count") if k in low_map),
             None,
         )
-        if target_comp_col and source_fine_col and n_cell_route_col:
-            target_totals: Dict[str, float] = {}
-            fine_totals: Dict[str, float] = {}
-            pair_counts: Dict[Tuple[str, str], float] = {}
-            for row in rows:
-                tc = str(row.get(target_comp_col) or "").strip()
-                sf = str(row.get(source_fine_col) or "").strip()
-                nc = _to_float(row.get(n_cell_route_col))
-                if not tc or not sf or nc is None or nc < 0:
+        if target_comp_cols and source_fine_col and n_cell_route_col:
+            seen_route_keys: Set[Tuple[str, str]] = set()
+            for target_comp_col in target_comp_cols:
+                if target_comp_col == source_fine_col:
                     continue
-                target_totals[tc] = target_totals.get(tc, 0.0) + nc
-                fine_totals[sf] = fine_totals.get(sf, 0.0) + nc
-                pair_counts[(tc, sf)] = pair_counts.get((tc, sf), 0.0) + nc
+                target_totals: Dict[str, float] = {}
+                fine_totals: Dict[str, float] = {}
+                pair_counts: Dict[Tuple[str, str], float] = {}
+                for row in rows:
+                    tc = str(row.get(target_comp_col) or "").strip()
+                    sf = str(row.get(source_fine_col) or "").strip()
+                    nc = _to_float(row.get(n_cell_route_col))
+                    if not tc or not sf or nc is None or nc < 0:
+                        continue
+                    target_totals[tc] = target_totals.get(tc, 0.0) + nc
+                    fine_totals[sf] = fine_totals.get(sf, 0.0) + nc
+                    pair_counts[(tc, sf)] = pair_counts.get((tc, sf), 0.0) + nc
 
-            for (tc, sf), cnt in sorted(pair_counts.items()):
-                tot_tc = target_totals.get(tc, 0.0)
-                if tot_tc <= 0 or cnt <= 0:
-                    continue
-                frac_in_target = cnt / tot_tc
+                # Aggregate total conflicting cells per target compartment
                 for t_rx, f_rx, canon_lbl in _ORTHOGONAL_COMPARTMENT_RULES:
-                    if t_rx.match(tc) and f_rx.search(sf) and frac_in_target > 0.05:
-                        defects.append(
-                            {
-                                "rule": "COMPARTMENT_ROUTING_CONTAMINATION",
-                                "severity": "CRITICAL",
-                                "file": rel,
-                                "target_compartment": tc,
-                                "source_subtype": sf,
-                                "contamination_fraction": round(frac_in_target, 4),
-                                "detail": (
-                                    f"Compartment '{tc}' ({canon_lbl}) absorbs {int(cnt)}/{int(tot_tc)} "
-                                    f"({frac_in_target * 100:.1f}% > 5%) cells from conflicting fine subtype '{sf}'."
-                                ),
-                            }
-                        )
-                        break
+                    for tc, tot_tc in sorted(target_totals.items()):
+                        if tot_tc <= 0 or not t_rx.match(tc):
+                            continue
+                        bad_pairs = [
+                            (sf, cnt)
+                            for (tc2, sf), cnt in sorted(pair_counts.items())
+                            if tc2 == tc and cnt > 0 and f_rx.search(sf)
+                        ]
+                        bad_sum = sum(cnt for _, cnt in bad_pairs)
+                        frac_in_target = bad_sum / tot_tc
+                        if frac_in_target > 0.05:
+                            top_sf = max(bad_pairs, key=lambda kv: kv[1])[0]
+                            rkey = (tc, canon_lbl)
+                            if rkey not in seen_route_keys:
+                                seen_route_keys.add(rkey)
+                                defects.append(
+                                    {
+                                        "rule": "COMPARTMENT_ROUTING_CONTAMINATION",
+                                        "severity": "CRITICAL",
+                                        "file": rel,
+                                        "column": target_comp_col,
+                                        "target_compartment": tc,
+                                        "source_subtype": top_sf,
+                                        "contamination_fraction": round(frac_in_target, 4),
+                                        "detail": (
+                                            f"Compartment '{tc}' ({target_comp_col}/{canon_lbl}) absorbs {int(bad_sum)}/{int(tot_tc)} "
+                                            f"({frac_in_target * 100:.1f}% > 5%) cells from conflicting fine subtype(s) (top: '{top_sf}')."
+                                        ),
+                                    }
+                                )
 
-            # Also detect >90% fine-lineage hijacking (e.g., cDC2 routed away from DC_All)
-            for sf, tot_sf in sorted(fine_totals.items()):
-                if tot_sf < 20:
-                    continue
-                if re.search(r"(?i)(?:^|_|\b)cdc2?(?:$|_|\b)", sf):
-                    dc_kept = sum(cnt for (tc, s2), cnt in pair_counts.items() if s2 == sf and re.search(r"(?i)(?:^|_|\b)(?:dc|dendritic)", tc))
-                    lost_frac = 1.0 - (dc_kept / tot_sf)
-                    if lost_frac > 0.90:
-                        defects.append(
-                            {
-                                "rule": "COMPARTMENT_ROUTING_CONTAMINATION",
-                                "severity": "CRITICAL",
-                                "file": rel,
-                                "source_subtype": sf,
-                                "lost_fraction": round(lost_frac, 4),
-                                "detail": (
-                                    f"Fine dendritic lineage '{sf}' lost {lost_frac * 100:.1f}% (>90%) of its "
-                                    f"{int(tot_sf)} cells to non-DC compartment(s) (DC routing collapse)."
-                                ),
-                            }
-                        )
+                # Also detect >90% fine-lineage hijacking (e.g., cDC2 routed away from DC_All)
+                for sf, tot_sf in sorted(fine_totals.items()):
+                    if tot_sf < 20:
+                        continue
+                    if re.search(r"(?i)(?:^|_|\b)cdc2?(?:$|_|\b)", sf):
+                        dc_kept = sum(cnt for (tc, s2), cnt in pair_counts.items() if s2 == sf and re.search(r"(?i)(?:^|_|\b)(?:dc|dendritic)", tc))
+                        lost_frac = 1.0 - (dc_kept / tot_sf)
+                        rkey = ("DC_LOSS", sf)
+                        if lost_frac > 0.90 and rkey not in seen_route_keys:
+                            seen_route_keys.add(rkey)
+                            defects.append(
+                                {
+                                    "rule": "COMPARTMENT_ROUTING_CONTAMINATION",
+                                    "severity": "CRITICAL",
+                                    "file": rel,
+                                    "column": target_comp_col,
+                                    "source_subtype": sf,
+                                    "lost_fraction": round(lost_frac, 4),
+                                    "detail": (
+                                        f"Fine dendritic lineage '{sf}' lost {lost_frac * 100:.1f}% (>90%) of its "
+                                        f"{int(tot_sf)} cells to non-DC compartment(s) in '{target_comp_col}' (DC routing collapse)."
+                                    ),
+                                }
+                            )
+
+        # Track compartment totals for CROSS_TABLE_UNIVERSE_CONSERVATION_DRIFT
+        n_cell_uni_col = next((low_map[k] for k in ("n_cells", "cells", "total_cells") if k in low_map), None)
+        if n_cell_uni_col:
+            fn_low = fp.name.lower()
+            if re.search(r"(?:modern_nk|purified_nk|nk_.*(?:audit|qc|summary))", fn_low) and any(
+                "nk_state" in c.lower() or "modern_nk" in c.lower() for c in fields
+            ):
+                tot_nk = sum(_to_float(r.get(n_cell_uni_col)) or 0.0 for r in rows)
+                if tot_nk >= 500:
+                    prev = purified_comp_totals.get("NK")
+                    if prev is None or tot_nk < prev[0]:
+                        purified_comp_totals["NK"] = (tot_nk, rel)
+            elif re.search(r"(?:unified.*harmonization|major.*dotplot|atlas.*harmonization)", fn_low):
+                comp_u_col = next(
+                    (low_map[k] for k in ("eco_compartment", "major_compartment", "major_lineage", "compartment") if k in low_map),
+                    None,
+                )
+                if comp_u_col:
+                    nk_u = sum(
+                        _to_float(r.get(n_cell_uni_col)) or 0.0
+                        for r in rows
+                        if re.search(r"(?i)^nk(?:_|$)", str(r.get(comp_u_col) or "").strip())
+                    )
+                    if nk_u >= 500 and "NK" not in unified_comp_totals:
+                        unified_comp_totals["NK"] = (nk_u, rel)
 
         # --- Oracle v3.2-D: UNIFORM_SPARSITY_AND_ISOTYPE_IMPURITY (CRITICAL) + IMPURE_ISOTYPE_GATING (HIGH) ---
         stat_status_c = next(
-            (low_map[k] for k in ("status", "verdict", "qc_status", "sparsity_flag", "evaluable", "tier", "role") if k in low_map),
+            (low_map[k] for k in ("evaluable_status", "status", "verdict", "qc_status", "sparsity_flag", "evaluable", "tier", "role") if k in low_map),
             None,
         )
         med_cells_col = next(
-            (low_map[k] for k in ("median_cells", "median_cells_per_subject", "median_cells_per_patient", "med_cells", "median_n_cells") if k in low_map),
+            (low_map[k] for k in ("median_cells", "median_cells_per_well", "median_cells_per_subject", "median_cells_per_patient", "med_cells", "median_n_cells") if k in low_map),
             None,
         )
         lt5_col = next(
@@ -903,16 +1018,18 @@ def audit_bio_tables(
         )
         n_zero_col = next((low_map[k] for k in ("n_zero", "n_subjects_zero", "zero_subjects") if k in low_map), None)
         n_lt5_col = next((low_map[k] for k in ("n_lt5", "n_subjects_lt5") if k in low_map), None)
-        n_subj_col = next((low_map[k] for k in ("n_subjects", "n_patients", "n_donors", "n_total_subjects") if k in low_map), None)
+        n_ge1_col = next((low_map[k] for k in ("n_wells_ge1", "n_subjects_ge1") if k in low_map), None)
+        n_ge5_col = next((low_map[k] for k in ("n_wells_ge5", "n_subjects_ge5") if k in low_map), None)
+        n_subj_col = next((low_map[k] for k in ("n_subjects", "n_patients", "n_donors", "n_total_subjects", "n_wells_total", "n_wells") if k in low_map), None)
         iso_imp_col = next(
             (low_map[k] for k in ("pct_switched_ge2_umi", "switched_umi_ge2_frac", "switched_ge2_pct", "ig_switched_pct", "cross_isotype_pct", "isotype_impurity_pct", "isotype_impurity") if k in low_map),
             None,
         )
         pop_name_col = next(
-            (low_map[k] for k in ("population", "cluster", "subcluster", "cell_type", "subtype", "feature", "state", "subset", "name") if k in low_map),
+            (low_map[k] for k in ("population", "cluster", "subcluster", "cell_type", "subtype", "eco_fine_state", "modern_b_state", "modern_nk_state", "feature", "state", "subset", "name") if k in low_map),
             None,
         )
-        if med_cells_col or lt5_col or zero_col or (n_zero_col and n_subj_col) or (n_lt5_col and n_subj_col) or iso_imp_col:
+        if med_cells_col or lt5_col or zero_col or (n_zero_col and n_subj_col) or (n_lt5_col and n_subj_col) or (n_ge1_col and n_subj_col) or (n_ge5_col and n_subj_col) or iso_imp_col:
             for idx, row in enumerate(rows, start=2):
                 st_v = str(row.get(stat_status_c) or "").strip() if stat_status_c else ""
                 if st_v and _EXCLUDED_ROW_STATUS_RE.search(st_v):
@@ -927,6 +1044,10 @@ def audit_bio_tables(
                     nl, ns = _to_float(row.get(n_lt5_col)), _to_float(row.get(n_subj_col))
                     if nl is not None and ns and ns > 0:
                         lt5_v = nl / ns
+                if lt5_v is None and n_ge5_col and n_subj_col:
+                    ng5, ns = _to_float(row.get(n_ge5_col)), _to_float(row.get(n_subj_col))
+                    if ng5 is not None and ns and ns > 0:
+                        lt5_v = max(0.0, (ns - ng5) / ns)
                 if lt5_v is not None:
                     lt5_frac = lt5_v / 100.0 if lt5_v > 1.0 else lt5_v
                     if lt5_frac >= 0.30:
@@ -936,6 +1057,10 @@ def audit_bio_tables(
                     nz, ns = _to_float(row.get(n_zero_col)), _to_float(row.get(n_subj_col))
                     if nz is not None and ns and ns > 0:
                         z_v = nz / ns
+                if z_v is None and n_ge1_col and n_subj_col:
+                    ng1, ns = _to_float(row.get(n_ge1_col)), _to_float(row.get(n_subj_col))
+                    if ng1 is not None and ns and ns > 0:
+                        z_v = max(0.0, (ns - ng1) / ns)
                 if z_v is not None:
                     z_frac = z_v / 100.0 if z_v > 1.0 else z_v
                     if z_frac >= 0.15:
@@ -974,17 +1099,24 @@ def audit_bio_tables(
                                 }
                             )
         # Uniform sparsity on single- or multi-subset per-subject count tables
-        if donor_col and len(rows) >= 5 and is_wide_subject_table:
+        is_explicit_count_matrix = bool(re.search(r"(?i)(?:well_counts|cell_counts|subtype_counts|cluster_counts|counts_60x)", fp.name))
+        if donor_col and len(rows) >= 5 and (is_wide_subject_table or is_explicit_count_matrix):
             sub_count_cols = [
                 c for c in fields
-                if re.match(r"(?i)^(?:n|count|cells|n_cells)_[A-Za-z0-9_]+$", c)
-                and not re.search(r"(?i)(?:total|all|sum)", c)
+                if (
+                    re.match(r"(?i)^(?:n|count|cells|n_cells)_[A-Za-z0-9_]+$", c)
+                    or (
+                        is_explicit_count_matrix
+                        and re.match(r"^(?:B|NK|CD4|CD8|Mono|Mye|DC|Treg|Plasma|NKT)_[A-Za-z0-9_]+$", c)
+                    )
+                )
+                and not re.search(r"(?i)(?:total|all|sum|purified)", c)
                 and not _qc_counter_rx.search(c)
             ]
             for cc in sub_count_cols:
                 vals = [_to_float(r.get(cc)) for r in rows]
                 nums = [v for v in vals if v is not None]
-                if len(nums) < 5:
+                if len(nums) < 5 or any(v < 0 or abs(v - round(v)) > 1e-6 for v in nums):
                     continue
                 med = statistics.median(nums)
                 lt5_frac = sum(1 for v in nums if v < 5.0) / float(len(nums))
@@ -1073,20 +1205,32 @@ def audit_bio_tables(
 
         # --- Oracle v3.2-F: ASSAY_EPONYMOUS_GENE_ABSENT (CRITICAL) ---
         sig_col = next(
-            (low_map[k] for k in ("signature", "module", "module_name", "feature", "pathway", "axis", "gene_set", "geneset", "program") if k in low_map),
+            (low_map[k] for k in ("signature", "signature_name", "module", "module_name", "feature", "pathway", "axis", "gene_set", "geneset", "program") if k in low_map),
             None,
         )
         miss_col = next(
-            (low_map[k] for k in ("missing_genes", "absent_genes", "omitted_genes", "genes_missing") if k in low_map),
+            (low_map[k] for k in ("missing_genes", "absent_genes", "absent_probes", "missing_probes", "omitted_genes", "genes_missing") if k in low_map),
             None,
         )
         pres_col = next(
-            (low_map[k] for k in ("present_genes", "detected_genes", "covered_genes", "genes_present") if k in low_map),
+            (low_map[k] for k in ("present_genes", "detected_genes", "present_probes", "detected_probes", "covered_genes", "genes_present") if k in low_map),
+            None,
+        )
+        gene_long_col = next(
+            (low_map[k] for k in ("gene_symbol_original", "gene_symbol", "gene", "probe_gene", "resolved_flex_gene") if k in low_map),
+            None,
+        )
+        in_panel_col = next(
+            (low_map[k] for k in ("in_flex_v1_0_1", "in_panel", "is_present", "probe_present", "present", "detected") if k in low_map),
+            None,
+        )
+        det_tier_col = next(
+            (low_map[k] for k in ("detection_tier", "probe_tier", "panel_presence") if k in low_map),
             None,
         )
         if sig_col and (miss_col or pres_col):
             eval_c = next(
-                (low_map[k] for k in ("status", "evaluable", "verdict", "panel_status", "coverage_status", "call") if k in low_map),
+                (low_map[k] for k in ("evaluable_status", "status", "evaluable", "verdict", "panel_status", "coverage_status", "call") if k in low_map),
                 None,
             )
             for idx, r in enumerate(rows, start=2):
@@ -1094,18 +1238,31 @@ def audit_bio_tables(
                 if ev_str and re.search(r"(?i)\b(?:not_evaluable|unevaluable|excluded|fail|failed|absent|missing)\b", ev_str):
                     continue
                 sig_nm = str(r.get(sig_col) or "").strip()
-                epon = _extract_eponymous_genes(sig_nm)
-                if not epon:
+                exact_epon, fam_epon = _extract_eponymous_genes_detailed(sig_nm)
+                if not exact_epon and not fam_epon:
                     continue
-                miss_set = {t.strip().upper() for t in re.split(r"[,;|\s]+", str(r.get(miss_col) or "")) if t.strip()} if miss_col else set()
-                pres_set = {t.strip().upper() for t in re.split(r"[,;|\s]+", str(r.get(pres_col) or "")) if t.strip()} if pres_col else set()
+                raw_miss = {t.strip().upper() for t in re.split(r"[,;|\s]+", str(r.get(miss_col) or "")) if t.strip()} if miss_col else set()
+                miss_set = {t for t in raw_miss if t not in {"NONE", "NA", "NAN", "-", ""}}
+                pres_set = {t.strip().upper() for t in re.split(r"[,;|\s]+", str(r.get(pres_col) or "")) if t.strip() and t.strip().upper() not in {"NONE", "NA", "NAN", "-"}} if pres_col else set()
+                epon_targets = set(exact_epon)
+                if fam_epon:
+                    fam_in_sig = {g for g in fam_epon if g in miss_set or g in pres_set}
+                    epon_targets |= fam_in_sig if fam_in_sig else set()
+                if not epon_targets:
+                    continue
                 if miss_col and pres_col:
-                    absent_epon = {g for g in epon if g in miss_set or (pres_set and g not in pres_set)}
+                    if not miss_set and pres_set and all(_gene_matches_set(g, pres_set) for g in epon_targets):
+                        absent_epon = set()
+                    else:
+                        absent_epon = {
+                            g for g in epon_targets
+                            if g in miss_set or (pres_set and not _gene_matches_set(g, pres_set))
+                        }
                 elif miss_col:
-                    absent_epon = {g for g in epon if g in miss_set}
+                    absent_epon = {g for g in epon_targets if g in miss_set}
                 else:
-                    absent_epon = {g for g in epon if g not in pres_set}
-                miss_ratio = len(absent_epon) / float(len(epon))
+                    absent_epon = {g for g in epon_targets if not _gene_matches_set(g, pres_set)}
+                miss_ratio = len(absent_epon) / float(len(epon_targets))
                 if miss_ratio > 0.50:
                     defects.append(
                         {
@@ -1116,12 +1273,98 @@ def audit_bio_tables(
                             "signature": sig_nm,
                             "absent_eponymous_genes": sorted(absent_epon),
                             "detail": (
-                                f"Signature '{sig_nm}' is missing {len(absent_epon)}/{len(epon)} "
+                                f"Signature '{sig_nm}' is missing {len(absent_epon)}/{len(epon_targets)} "
                                 f"({miss_ratio * 100:.0f}% > 50%) eponymous core genes ({sorted(absent_epon)}) "
                                 f"in assay panel yet is marked '{ev_str or 'Evaluable'}' instead of NOT_EVALUABLE."
                             ),
                         }
                     )
+        elif sig_col and gene_long_col and (in_panel_col or det_tier_col):
+            # Long per-gene probe audit table (e.g. Signature_Name + Gene_Symbol_Original + In_Flex_v1_0_1)
+            by_sig: Dict[str, Tuple[int, Set[str], Set[str]]] = {}
+            for idx, r in enumerate(rows, start=2):
+                sig_nm = str(r.get(sig_col) or "").strip()
+                g_sym = str(r.get(gene_long_col) or "").strip().upper()
+                if not sig_nm or not g_sym:
+                    continue
+                first_row, ps, ms = by_sig.setdefault(sig_nm, (idx, set(), set()))
+                is_abs = False
+                if in_panel_col:
+                    iv = str(r.get(in_panel_col) or "").strip().lower()
+                    if iv in {"false", "0", "no", "f", "absent"}:
+                        is_abs = True
+                if det_tier_col and re.search(r"(?i)(?:absent|missing|unassayed|not_in_panel)", str(r.get(det_tier_col) or "")):
+                    is_abs = True
+                if is_abs:
+                    ms.add(g_sym)
+                else:
+                    ps.add(g_sym)
+            for sig_nm, (first_row, ps, ms) in sorted(by_sig.items()):
+                exact_epon, fam_epon = _extract_eponymous_genes_detailed(sig_nm)
+                epon_targets = {g for g in (exact_epon | fam_epon) if _gene_matches_set(g, ps | ms)}
+                if not epon_targets:
+                    continue
+                absent_epon = {g for g in epon_targets if _gene_matches_set(g, ms) and not _gene_matches_set(g, ps)}
+                miss_ratio = len(absent_epon) / float(len(epon_targets))
+                if miss_ratio > 0.50:
+                    defects.append(
+                        {
+                            "rule": "ASSAY_EPONYMOUS_GENE_ABSENT",
+                            "severity": "CRITICAL",
+                            "file": rel,
+                            "row": first_row,
+                            "signature": sig_nm,
+                            "absent_eponymous_genes": sorted(absent_epon),
+                            "detail": (
+                                f"Per-gene probe audit shows signature '{sig_nm}' is missing {len(absent_epon)}/{len(epon_targets)} "
+                                f"({miss_ratio * 100:.0f}% > 50%) eponymous core genes ({sorted(absent_epon)}) on the assay panel."
+                            ),
+                        }
+                    )
+
+        # --- Oracle v3.2.1: CONFOUNDED_BULK_HIDES_OPPOSITE_PURE_LINEAGE (CRITICAL) ---
+        coh_col_c = next((low_map[k] for k in ("cohort", "dataset", "study", "cohort_id") if k in low_map), None)
+        strat_col_c = next((low_map[k] for k in ("stratum", "compartment", "universe", "cell_subset", "population", "lineage_stratum", "gating") if k in low_map), None)
+        feat_col_c = next((low_map[k] for k in ("feature", "signature", "signature_name", "metric", "biomarker") if k in low_map), None)
+        eff_col_c = next((low_map[k] for k in ("hedges_g", "g", "effect_size", "log2fc", "beta", "diff", "estimate", "stat_primary", "pooled_hedges_g_r_vs_nr") if k in low_map), None)
+        p_col_c = next((low_map[k] for k in ("p_value", "p_mwu", "p_raw", "pval", "p", "p_wilcoxon") if k in low_map), None)
+        fdr_col_c = next((low_map[k] for k in ("bh_fdr", "fdr", "padj", "q_value", "adj_p") if k in low_map), None)
+        if coh_col_c and strat_col_c and feat_col_c and eff_col_c and p_col_c and len(rows) >= 2:
+            by_cf: Dict[Tuple[str, str], List[Tuple[int, str, float, float, float]]] = {}
+            for idx, r in enumerate(rows, start=2):
+                cv = str(r.get(coh_col_c) or "").strip()
+                sv = str(r.get(strat_col_c) or "").strip()
+                fv = str(r.get(feat_col_c) or "").strip()
+                ev = _to_float(r.get(eff_col_c))
+                pv = _to_float(r.get(p_col_c))
+                qv = _to_float(r.get(fdr_col_c)) if fdr_col_c else pv
+                if not cv or not sv or not fv or ev is None or pv is None or qv is None:
+                    continue
+                by_cf.setdefault((cv, fv), []).append((idx, sv, ev, pv, qv))
+            bulk_rx = re.compile(r"(?i)(?:cd45_?all|all_?pbmc|all_?cells|bulk|ungated|whole_?tumor|unfiltered_?all)")
+            pure_rx = re.compile(r"(?i)(?:lineage|pure|gated|sorted|within_?[bt]|within_?nk|b_?cell_?only|t_?cell_?only|tumor_?b_)")
+            for (cv, fv), recs in sorted(by_cf.items()):
+                bulks = [x for x in recs if bulk_rx.search(x[1]) and x[3] < 0.05 and abs(x[2]) > 1e-6]
+                pures = [x for x in recs if pure_rx.search(x[1]) and not bulk_rx.search(x[1]) and x[4] < 0.05 and abs(x[2]) > 1e-6]
+                for b_row, b_st, b_eff, b_p, _ in bulks:
+                    for p_row, p_st, p_eff, _, p_fdr in pures:
+                        if b_eff * p_eff < 0.0:
+                            defects.append(
+                                {
+                                    "rule": "CONFOUNDED_BULK_HIDES_OPPOSITE_PURE_LINEAGE",
+                                    "severity": "CRITICAL",
+                                    "file": rel,
+                                    "row": p_row,
+                                    "cohort": cv,
+                                    "feature": fv,
+                                    "detail": (
+                                        f"In '{cv}' ({fv}), confounded bulk stratum '{b_st}' (effect={b_eff:+.3f}, P={b_p:.4g}) "
+                                        f"has opposite sign to purified lineage '{p_st}' (effect={p_eff:+.3f}, FDR={p_fdr:.4g} < 0.05); "
+                                        "must disclose opposite purified-lineage result prominently."
+                                    ),
+                                }
+                            )
+                            break
 
         # --- Oracle v3.2-G: META_K_LE3_WALD_WITHOUT_KNHA (CRITICAL) ---
         k_meta_col = next(
@@ -1156,6 +1399,176 @@ def audit_bio_tables(
                             "detail": (
                                 f"Meta-analysis row {idx} with K={int(kv)} <= 3 reports pooled p={pv:.4g} "
                                 f"using '{mm or 'unspecified Wald z'}' without Knapp-Hartung (test='knha'/HKSJ) adjustment."
+                            ),
+                        }
+                    )
+                    break
+
+    # --- Oracle v3.2.1: CROSS_TABLE_UNIVERSE_CONSERVATION_DRIFT (CRITICAL) ---
+    for comp_k, (pur_n, pur_rel) in sorted(purified_comp_totals.items()):
+        if comp_k in unified_comp_totals:
+            uni_n, uni_rel = unified_comp_totals[comp_k]
+            denom_m = max(pur_n, uni_n, 1.0)
+            rel_drift = abs(uni_n - pur_n) / denom_m
+            if rel_drift > 0.10 and abs(uni_n - pur_n) >= 500.0:
+                defects.append(
+                    {
+                        "rule": "CROSS_TABLE_UNIVERSE_CONSERVATION_DRIFT",
+                        "severity": "CRITICAL",
+                        "file": uni_rel,
+                        "purified_file": pur_rel,
+                        "compartment": comp_k,
+                        "purified_cells": int(round(pur_n)),
+                        "unified_cells": int(round(uni_n)),
+                        "detail": (
+                            f"Compartment '{comp_k}' total diverges by {rel_drift * 100:.1f}% (>10%) between "
+                            f"purified sub-atlas '{pur_rel}' ({int(round(pur_n))} cells) and unified table "
+                            f"'{uni_rel}' ({int(round(uni_n))} cells)."
+                        ),
+                    }
+                )
+
+    # --- Oracle v3.2.1: ASYMMETRIC_LANDMARK_EXCLUSION & CLINICAL_ENDPOINT_INTERNAL_CONTRADICTION (CRITICAL) ---
+    clin_scan_files: List[Path] = []
+    seen_clin_p: Set[Path] = set()
+    for cfp in list(files) + list(gov_clinical_files):
+        rcfp = cfp.resolve()
+        if rcfp not in seen_clin_p:
+            seen_clin_p.add(rcfp)
+            clin_scan_files.append(cfp)
+
+    def _parse_iso_ymd(s: Any) -> Optional[str]:
+        sv = str(s or "").strip()
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", sv)
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else None
+
+    for cfp in clin_scan_files:
+        cfields, crows = _read_delimited(cfp)
+        if not cfields or not crows:
+            continue
+        clow = {f.lower(): f for f in cfields}
+        try:
+            crel = str(cfp.relative_to(root)) if root.is_dir() else cfp.name
+        except ValueError:
+            crel = cfp.name
+
+        # (A) ASYMMETRIC_LANDMARK_EXCLUSION
+        resp_date_c = next(
+            (clow[k] for k in ("best_response_date", "response_date", "assess_date", "progression_date", "pd_date") if k in clow),
+            None,
+        )
+        lm_date_c = next(
+            (clow[k] for k in ("pb2_post_date", "landmark_date", "post_blood_date", "post_tx_date", "draw_date") if k in clow),
+            None,
+        )
+        resp_cat_c = next(
+            (clow[k] for k in ("schemeb_irrecist", "irrecist", "legacy_mrecist", "mrecist", "best_response", "response") if k in clow),
+            None,
+        )
+        elig_c = next(
+            (clow[k] for k in ("e3a_eligible", "efs_eligible", "landmark_eligible") if k in clow),
+            None,
+        )
+        efs_lm_c = next(
+            (clow[k] for k in ("efs_from_pb2_months", "efs_from_landmark", "pfs_from_landmark", "e3a_postpb2_efs_months") if k in clow),
+            None,
+        )
+        ev_type_c = next(
+            (clow[k] for k in ("e3a_event_type", "efs_event_type", "landmark_exclusion_reason") if k in clow),
+            None,
+        )
+        if resp_date_c and lm_date_c and resp_cat_c and (elig_c or efs_lm_c or ev_type_c):
+            excl_pd = 0
+            excl_nonpd = 0
+            ret_nonpd = 0
+            for r in crows:
+                d_resp = _parse_iso_ymd(r.get(resp_date_c))
+                d_lm = _parse_iso_ymd(r.get(lm_date_c))
+                if not d_resp or not d_lm or d_resp > d_lm:
+                    continue
+                rcat = str(r.get(resp_cat_c) or "").strip().upper()
+                if rcat not in {"CR", "PR", "SD", "PD", "PROGRESSIVE", "PROGRESSIVE DISEASE"}:
+                    continue
+                is_pd = rcat in {"PD", "PROGRESSIVE", "PROGRESSIVE DISEASE"}
+                is_excl = False
+                if elig_c:
+                    ev = str(r.get(elig_c) or "").strip().lower()
+                    if ev in {"false", "0", "no", "f"}:
+                        is_excl = True
+                if not is_excl and efs_lm_c and _to_float(r.get(efs_lm_c)) is None:
+                    is_excl = True
+                if not is_excl and ev_type_c and "excluded" in str(r.get(ev_type_c) or "").lower():
+                    is_excl = True
+                if is_excl:
+                    if is_pd:
+                        excl_pd += 1
+                    else:
+                        excl_nonpd += 1
+                elif not is_pd:
+                    ret_nonpd += 1
+            if excl_pd >= 1 and excl_nonpd == 0 and ret_nonpd >= 2:
+                defects.append(
+                    {
+                        "rule": "ASYMMETRIC_LANDMARK_EXCLUSION",
+                        "severity": "CRITICAL",
+                        "file": crel,
+                        "excluded_pre_landmark_pd": excl_pd,
+                        "retained_pre_landmark_nonpd": ret_nonpd,
+                        "detail": (
+                            f"Clinical table '{crel}' excludes {excl_pd} pre-landmark PD subject(s) "
+                            f"({resp_date_c} <= {lm_date_c}) while retaining {ret_nonpd} CR/PR/SD subject(s) "
+                            "meeting the identical pre-landmark date condition (asymmetric left-truncation bias)."
+                        ),
+                    }
+                )
+
+        # (B) CLINICAL_ENDPOINT_INTERNAL_CONTRADICTION
+        new_les_c = next(
+            (clow[k] for k in ("out_of_field_new_lesion", "new_lesion", "new_metastasis") if k in clow),
+            None,
+        )
+        sys_resp_c = next(
+            (clow[k] for k in ("schemeb_irrecist", "irrecist", "systemic_response") if k in clow),
+            None,
+        )
+        if new_les_c and sys_resp_c:
+            for idx, r in enumerate(crows, start=2):
+                nl_v = str(r.get(new_les_c) or "").strip().lower()
+                sr_v = str(r.get(sys_resp_c) or "").strip().upper()
+                if nl_v in {"yes", "true", "1", "y"} and sr_v == "CR":
+                    pid_lbl = str(r.get(clow.get("patient_id", ""), "") or f"row_{idx}").strip()
+                    defects.append(
+                        {
+                            "rule": "CLINICAL_ENDPOINT_INTERNAL_CONTRADICTION",
+                            "severity": "CRITICAL",
+                            "file": crel,
+                            "row": idx,
+                            "subject": pid_lbl,
+                            "detail": (
+                                f"Subject '{pid_lbl}' in '{crel}' row {idx} has {new_les_c}='{r.get(new_les_c)}' "
+                                f"simultaneously with systemic {sys_resp_c}='CR' (contradictory clinical endpoint)."
+                            ),
+                        }
+                    )
+                    break
+        os_pb2_c = next((clow[k] for k in ("os_from_pb2_months", "os_months", "os_time") if k in clow), None)
+        efs_pb2_c = next((clow[k] for k in ("efs_from_pb2_months", "efs_months", "efs_time") if k in clow), None)
+        if os_pb2_c and efs_pb2_c:
+            for idx, r in enumerate(crows, start=2):
+                osv = _to_float(r.get(os_pb2_c))
+                efsv = _to_float(r.get(efs_pb2_c))
+                if osv is not None and efsv is not None and osv + 0.05 < efsv:
+                    pid_lbl = str(r.get(clow.get("patient_id", ""), "") or f"row_{idx}").strip()
+                    defects.append(
+                        {
+                            "rule": "CLINICAL_ENDPOINT_INTERNAL_CONTRADICTION",
+                            "severity": "CRITICAL",
+                            "file": crel,
+                            "row": idx,
+                            "subject": pid_lbl,
+                            "detail": (
+                                f"Subject '{pid_lbl}' in '{crel}' row {idx} has {os_pb2_c}={osv:.3g} < "
+                                f"{efs_pb2_c}={efsv:.3g} (impossible OS < EFS on same origin)."
                             ),
                         }
                     )
@@ -1297,7 +1710,7 @@ def audit_bio_code(
         for fx_hit in forensics_ext.scan_regex_boundary_timepoint_leak(fp, text):
             defects.append({**fx_hit, "file": rel})
 
-        # --- Oracle 11 (v3.2): CONDEMNED_QC_ARTIFACT_SMUGGLED_DOWNSTREAM (code) ---
+        # --- Oracle 11 (v3.2.1): CONDEMNED_QC_ARTIFACT_SMUGGLED_DOWNSTREAM (code + 2-step var indirection) ---
         if "# CONDEMNED_QC_EXCLUDED_VERIFIED:" not in text:
             smug_rx = re.compile(
                 r"(?i)(?::=|=)\s*[^\n#]*(?:\+|sum\s*\(|c\s*\()[^\n#]*(?:low_?umi|qc_artifact|doublet|damaged|filtered_residual|exclude_[a-z0-9_]+)"
@@ -1318,12 +1731,40 @@ def audit_bio_code(
                         ),
                     }
                 )
+            else:
+                # 2-step variable indirection: var <- ... "LowUMI..." then get(var) + ... or var + ...
+                cond_vars: Set[str] = set()
+                for m_cv in re.finditer(
+                    r"(?i)\b([A-Za-z_][A-Za-z0-9_.]*)\s*(?:<-|=)\s*[^\n#]*['\"][^'\"]*(?:low_?umi|qc_artifact|doublet|damaged|filtered_residual|exclude_[a-z0-9_]+)[^'\"]*['\"]",
+                    text,
+                ):
+                    cond_vars.add(m_cv.group(1))
+                for cv in sorted(cond_vars):
+                    m_ind = re.search(
+                        rf"(?::=|=)\s*[^\n#]*(?:get\s*\(\s*{re.escape(cv)}\s*\)\s*\+|\+\s*get\s*\(\s*{re.escape(cv)}\s*\)|\b{re.escape(cv)}\b\s*\+|\+\s*\b{re.escape(cv)}\b)",
+                        text,
+                    )
+                    if m_ind:
+                        ln = text[: m_ind.start()].count("\n") + 1
+                        defects.append(
+                            {
+                                "rule": "CONDEMNED_QC_ARTIFACT_SMUGGLED_DOWNSTREAM",
+                                "severity": "CRITICAL",
+                                "file": rel,
+                                "line": ln,
+                                "detail": (
+                                    f"Line {ln} indirectly merges condemned QC variable '{cv}' into a downstream "
+                                    "composite metric or numerator via '+' / get()."
+                                ),
+                            }
+                        )
+                        break
 
-        # --- Oracle 12 (v3.2): COMPARTMENT_ROUTING_CONTAMINATION (fcase/case_when/np.select order bug) ---
+        # --- Oracle 12 (v3.2.1): COMPARTMENT_ROUTING_CONTAMINATION (fcase/case_when/np.select order bug) ---
         if "# ROUTING_ORDER_VERIFIED:" not in text:
             for m_fc in re.finditer(r"\b(?:fcase|case_when|np\.select)\s*\(", text):
-                window = text[m_fc.start(): m_fc.start() + 2000]
-                m_coarse_mono = re.search(r"(?i)(?:mono(?:cyte)?|myeloid)[^\n,]{0,60}(?:mono_?classical|classical_?mono)", window)
+                window = text[m_fc.start(): m_fc.start() + 3000]
+                m_coarse_mono = re.search(r"(?i)(?:mono(?:cyte)?|myeloid)[^\n]{0,120}(?:mono_?classical|classical_?mono)", window)
                 m_fine_dc = re.search(r"(?i)(?:cdc2?|pdc|megakaryo|\bmk\b|dc_?all)", window)
                 if m_coarse_mono and m_fine_dc and m_coarse_mono.start() < m_fine_dc.start():
                     ln = text[: m_fc.start() + m_coarse_mono.start()].count("\n") + 1
@@ -1340,7 +1781,7 @@ def audit_bio_code(
                         }
                     )
                     break
-                m_coarse_cd8 = re.search(r"(?i)cd8_?t[^\n,]{0,60}cd8_?effector", window)
+                m_coarse_cd8 = re.search(r"(?i)(?:cd8_?t|cd8_tem)[^\n]{0,160}cd8_?effector", window)
                 m_fine_nkt = re.search(r"(?i)\bnkt\b", window)
                 if m_coarse_cd8 and m_fine_nkt and m_coarse_cd8.start() < m_fine_nkt.start():
                     ln = text[: m_fc.start() + m_coarse_cd8.start()].count("\n") + 1
@@ -1351,21 +1792,32 @@ def audit_bio_code(
                             "file": rel,
                             "line": ln,
                             "detail": (
-                                f"Routing block at line {ln} routes coarse CD8_T into CD8_Effector before "
+                                f"Routing block at line {ln} routes coarse CD8_T/CD8_Tem into CD8_Effector before "
                                 "splitting innate NKT cells."
                             ),
                         }
                     )
                     break
 
-        # --- Oracle 13 (v3.2): IMPURE_ISOTYPE_GATING (code) ---
+        # --- Oracle 13 (v3.2.1): IMPURE_ISOTYPE_GATING (code + 2-step var tracking) ---
         if "# ISOTYPE_GATING_PURITY_VERIFIED:" not in text:
-            if re.search(r"(?i)(?:unswitched|pure_?b|igmd_?mem|igm_?igd)", text):
+            if re.search(r"(?i)(?:unswitched|pure_?b|igmd_?mem|igm_?igd|igmd_unswitched)", text):
+                has_strict_sw_guard = bool(re.search(r"(?i)(?:switched|ighg|igha|ig_?sw)\s*(?:==\s*0|<\s*[12]\b|<=\s*0)", text))
                 m_iso = re.search(
                     r"(?i)(?:ighm\s*\+\s*ighd|ighd\s*\+\s*ighm)\s*(?:>=|>)\s*(?:switched|ighg|igha|sw_?umi)",
                     text,
                 )
-                if m_iso and not re.search(r"(?i)(?:switched|ighg|igha)\s*(?:==\s*0|<\s*[12]\b)", text):
+                if not m_iso:
+                    md_vars = set(re.findall(r"(?i)\b([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|<-|=)\s*[^\n#]*ighm[^\n#]*\+[^\n#]*ighd", text))
+                    sw_vars = set(re.findall(r"(?i)\b([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|<-|=)\s*[^\n#]*ighg[0-9]*[^\n#]*(?:\+|igha)", text))
+                    for mv in sorted(md_vars):
+                        for sv in sorted(sw_vars):
+                            m_iso = re.search(rf"\b{re.escape(mv)}\s*(?:>=|>)\s*{re.escape(sv)}\b", text)
+                            if m_iso:
+                                break
+                        if m_iso:
+                            break
+                if m_iso and not has_strict_sw_guard:
                     ln = text[: m_iso.start()].count("\n") + 1
                     defects.append(
                         {
@@ -1380,7 +1832,7 @@ def audit_bio_code(
                         }
                     )
 
-        # --- Oracle 14 (v3.2): ASSAY_EPONYMOUS_GENE_ABSENT (code) ---
+        # --- Oracle 14 (v3.2.1): ASSAY_EPONYMOUS_GENE_ABSENT (code) ---
         if "# EPONYMOUS_GENE_ABSENCE_DISCLOSED:" not in text and re.search(
             r"(?i)(?:xenium|cosmx|nanostring|targeted_panel|probe_set|flex_panel)", text
         ):
@@ -1389,8 +1841,12 @@ def audit_bio_code(
                 epon = _extract_eponymous_genes(sig_nm)
                 if not epon:
                     continue
-                if re.search(r"(?:intersection|in\s+var_names|in\s+rownames|%in%\s+rownames)", text):
-                    if not any(re.search(rf"assert[^\n]*{re.escape(g)}|not_evaluable|eponymous", text, re.I) for g in epon):
+                if re.search(r"(?:intersection|in\s+(?:var_names|rownames|panel_genes|probes|avail_genes)|%in%\s+(?:rownames|panel_genes|probes))", text):
+                    has_epon_check = bool(
+                        re.search(r"(?i)eponymous", text)
+                        or all(re.search(rf"assert[^\n]*{re.escape(g)}|if\s+[^\n]*{re.escape(g)}\s+not\s+in", text, re.I) for g in epon)
+                    )
+                    if not has_epon_check:
                         ln = text[: m_sig.start()].count("\n") + 1
                         defects.append(
                             {
@@ -1401,6 +1857,73 @@ def audit_bio_code(
                                 "detail": (
                                     f"Targeted-panel signature '{sig_nm}' intersects panel genes without asserting "
                                     f"presence of eponymous core genes {sorted(epon)} (or flagging NOT_EVALUABLE)."
+                                ),
+                            }
+                        )
+                        break
+
+        # --- Oracle 15 (v3.2.1): INTRACELLULAR_ENZYME_AS_SECRETED_CCC (HIGH) ---
+        if "# EXTRACELLULAR_PROTEIN_VALIDATED:" not in text and re.search(
+            r"(?i)(?:\bliana\b|\bcellchat\b|\bnichenet\b|PATHWAY_DEFS|ligand_?receptor|ccc_?pathway|secreted_ccc|\bligand\s*=)", text
+        ):
+            m_intra = re.search(
+                r"(?i)['\"](?:VISFATIN_NAMPT|NAMPT|HMGB1|HSP90AA1|HSP90AB1|HSPA1A|CALR|OAS1|OAS2|OAS3|MX1|IFIT1|IFIT2|IFIT3|STAT1)['\"]",
+                text,
+            )
+            if m_intra:
+                ln = text[: m_intra.start()].count("\n") + 1
+                defects.append(
+                    {
+                        "rule": "INTRACELLULAR_ENZYME_AS_SECRETED_CCC",
+                        "severity": "HIGH",
+                        "file": rel,
+                        "line": ln,
+                        "detail": (
+                            f"CCC/L-R definition at line {ln} includes intracellular/nuclear protein {m_intra.group(0)} "
+                            "as a secreted intercellular ligand without # EXTRACELLULAR_PROTEIN_VALIDATED:."
+                        ),
+                    }
+                )
+
+        # --- Oracle 16 (v3.2.1): ASYMMETRIC_LANDMARK_EXCLUSION (code) ---
+        if "# SYMMETRIC_LANDMARK_EXCLUSION_VERIFIED:" not in text:
+            m_asym = re.search(
+                r"(?i)(?:is_pre_[a-z0-9_]*pd\b|Excluded_PD_le_|(?:\b(?:event|efs_event|pd_event)['\"\]]*\s*==\s*1|\bresponse['\"\]]*\s*==\s*['\"]PD['\"])[^\n;]{0,120}(?:<=|<)\s*[^\n;]*(?:pb2|landmark))",
+                text,
+            )
+            if m_asym:
+                ln = text[: m_asym.start()].count("\n") + 1
+                defects.append(
+                    {
+                        "rule": "ASYMMETRIC_LANDMARK_EXCLUSION",
+                        "severity": "CRITICAL",
+                        "file": rel,
+                        "line": ln,
+                        "detail": (
+                            f"Landmark exclusion at line {ln} gates pre-landmark exclusion specifically on PD/event status "
+                            "(excluding pre-landmark events while retaining pre-landmark non-events)."
+                        ),
+                    }
+                )
+
+        # --- Oracle 17 (v3.2.1): POST_HOC_FIXED_OOF_BOOTSTRAP (HIGH) ---
+        if "# NESTED_BOOTSTRAP_REFIT_VERIFIED:" not in text:
+            if re.search(r"(?i)\b(?:oof_risk|oof_pred|oof_score|loocv_pred)\b", text):
+                for m_boot in re.finditer(r"(?i)(?:for\s+[^\n]*boot|for\s+[^\n]*in\s+range\s*\(\s*(?:n_boot|B|1000|2000|5000))", text):
+                    win_b = text[m_boot.start(): m_boot.start() + 800]
+                    if re.search(r"(?i)\b(?:oof_risk|oof_pred|oof_score|loocv_pred)\b", win_b) and not re.search(
+                        r"(?i)(?:\.fit\s*\(|coxphf\s*\(|coxph\s*\(|LogisticRegression|Ridge|Lasso)", win_b
+                    ):
+                        ln = text[: m_boot.start()].count("\n") + 1
+                        defects.append(
+                            {
+                                "rule": "POST_HOC_FIXED_OOF_BOOTSTRAP",
+                                "severity": "HIGH",
+                                "file": rel,
+                                "line": ln,
+                                "detail": (
+                                    f"Bootstrap loop at line {ln} resamples fixed OOF predictions without refitting "
+                                    "the model inside each resample (underestimates CI width)."
                                 ),
                             }
                         )

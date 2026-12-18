@@ -538,12 +538,17 @@ def audit_locked_formula_parity(
     *,
     discovery_data_path: Optional[Path] = None,
     discovery_script_path: Optional[Path] = None,
+    results_dir: Optional[Path] = None,
+    target_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Verify locked assay/formula JSON is non-collapsed, matches discovery term/scaling parity, and holds on landmark."""
     defects: List[Dict[str, Any]] = []
     lp = Path(lock_path).resolve()
     proj = Path(project_dir).resolve()
     if not lp.exists():
+        return defects
+    # Skip lock receipt / verification sidecars (only audit formula/model locks)
+    if re.search(r"(?i)(?:receipt|verify)\.json$", lp.name):
         return defects
     try:
         obj = json.loads(lp.read_text(encoding="utf-8"))
@@ -565,6 +570,9 @@ def audit_locked_formula_parity(
                 "detail": f"Locked formula JSON '{lp.name}' must be a JSON object.",
             }
         ]
+    # Skip non-model receipt dicts that only store hashes
+    if obj.get("schema_version") and "receipt" in str(obj.get("schema_version")).lower():
+        return defects
 
     # 1. Structural collapse checks
     f_spec = str(obj.get("formula_spec") or obj.get("formula") or "").strip()
@@ -753,6 +761,140 @@ def audit_locked_formula_parity(
                     )
         except OSError:
             pass
+
+    # 4. Nested formula_components parity & discovery landmark check (gewu.assay_lock_model.v1.0)
+    f_comps = obj.get("formula_components")
+    if isinstance(f_comps, dict) and f_comps and not collapse_disclosed:
+        locked_gap_counts: List[Tuple[str, int]] = []
+        locked_within_3m = bool(re.search(r"(?i)within[-_ ]?(?:tp[-_ ]?)?(?:3m|timepoint|landmark|cohort)", lock_std))
+        ambig_defs: List[str] = []
+        for comp_name, comp_val in f_comps.items():
+            if isinstance(comp_val, dict):
+                cdef = str(comp_val.get("definition") or "")
+                cstd = str(comp_val.get("standardization") or "")
+            elif isinstance(comp_val, str):
+                cdef = comp_val
+                cstd = ""
+            else:
+                continue
+            if cdef:
+                gaps = re.findall(r"\|[^|]{3,80}\|(?:\s*/\s*\d+)?", cdef)
+                if not gaps:
+                    gaps = re.findall(r"abs\s*\([^()]{3,80}-\s*[^()]{1,80}\)", cdef)
+                if gaps:
+                    locked_gap_counts.append((comp_name, len(gaps)))
+                if re.search(r"(?i)(?:_or_|/|either\s+)[A-Za-z0-9_]*logit|clr_or_", cdef):
+                    ambig_defs.append(f"{comp_name}:{cdef[:80]}")
+            if re.search(r"(?i)within[-_ ]?(?:tp[-_ ]?)?(?:3m|timepoint|landmark|cohort)", cstd):
+                locked_within_3m = True
+
+        # Cross-check against discovery scripts under target_dir / proj
+        scan_code_root = Path(target_dir).resolve() if target_dir is not None else proj
+        disc_3gap_found = False
+        disc_pooled_found = False
+        if scan_code_root.exists():
+            skip_dirs = {".git", "__pycache__", ".venv", "tests", "99_archive_superseded", "archive", "backup"}
+            for cur_s, dnames, fnames in os.walk(str(scan_code_root)):
+                dnames[:] = [d for d in dnames if d not in skip_dirs and not d.startswith("99_archive")]
+                for fn in fnames:
+                    if not (fn.endswith(".py") or fn.endswith(".R") or fn.endswith(".r")):
+                        continue
+                    fp_sc = Path(cur_s) / fn
+                    try:
+                        sc_t = fp_sc.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if re.search(r"abs\s*\([^)]*-\s*[^)]*\)\s*\+\s*abs\s*\([^)]*-\s*[^)]*\)\s*\+\s*abs\s*\([^)]*-\s*[^)]*\)", sc_t):
+                        disc_3gap_found = True
+                    if re.search(r"\bPooled\d+\b", sc_t):
+                        disc_pooled_found = True
+                    if disc_3gap_found and disc_pooled_found:
+                        break
+                if disc_3gap_found and disc_pooled_found:
+                    break
+
+        for cname, gcnt in locked_gap_counts:
+            if gcnt == 2 and disc_3gap_found:
+                defects.append(
+                    {
+                        "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                        "severity": "CRITICAL",
+                        "file": lp.name,
+                        "component": cname,
+                        "detail": (
+                            f"Locked component '{cname}' specifies {gcnt} pairwise gap term(s) while discovery "
+                            "pipeline computes 3 pairwise gap terms (formula term-count divergence)."
+                        ),
+                    }
+                )
+        if locked_within_3m and disc_pooled_found and not obj.get("standardization_parity_reconciled"):
+            defects.append(
+                {
+                    "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                    "severity": "CRITICAL",
+                    "file": lp.name,
+                    "detail": (
+                        "Locked formula uses Within-timepoint/Within-3m standardization whereas primary discovery "
+                        "pipeline uses Pooled standardization without reconciled parity receipt."
+                    ),
+                }
+            )
+        if ambig_defs:
+            defects.append(
+                {
+                    "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                    "severity": "CRITICAL",
+                    "file": lp.name,
+                    "detail": (
+                        f"Locked formula leaves transformation unresolved ('or' dual definition: {ambig_defs[0]}); "
+                        "prospective assay lock must fix a single deterministic transform."
+                    ),
+                }
+            )
+
+        # Scan sensitivity/landmark TSVs under results_dir (or proj) for collapsed 3m landmark P > 0.05
+        scan_res_root = Path(results_dir).resolve() if results_dir is not None else proj
+        if scan_res_root.exists() and not lm_val:
+            lm_collapse_hits: List[str] = []
+            for rfp in sorted(scan_res_root.rglob("*standardization*sens*.tsv")) + sorted(scan_res_root.rglob("*landmark*.tsv")):
+                if any(part in {"99_archive_superseded", ".git", "tests"} for part in rfp.parts):
+                    continue
+                try:
+                    with open(rfp, "r", encoding="utf-8", errors="replace", newline="") as fh:
+                        rdr = csv.DictReader(fh, delimiter="\t")
+                        rfields = list(rdr.fieldnames or [])
+                        rlow = {c.lower(): c for c in rfields}
+                        p_col = next((rlow[k] for k in ("p_firth", "p_value", "p_cox", "pval") if k in rlow), None)
+                        if not p_col:
+                            continue
+                        for dr in rdr:
+                            row_blob = " ".join(str(v or "") for v in dr.values()).lower()
+                            if ("landmark_3m" in row_blob or "3m_landmark" in row_blob) and (
+                                "within" in row_blob or "efs" in row_blob
+                            ):
+                                try:
+                                    pv = float(dr.get(p_col) or "")
+                                except ValueError:
+                                    continue
+                                if not math.isnan(pv) and pv > 0.05:
+                                    lm_collapse_hits.append(f"{rfp.name} ({p_col}={pv:.4g})")
+                                    break
+                except OSError:
+                    continue
+                if lm_collapse_hits:
+                    break
+            if lm_collapse_hits:
+                defects.append(
+                    {
+                        "rule": "LOCKED_FORMULA_PARITY_OR_COLLAPSE",
+                        "severity": "CRITICAL",
+                        "file": lp.name,
+                        "detail": (
+                            f"Locked 3m landmark specification shows non-significant landmark collapse in discovery "
+                            f"sensitivity table ({lm_collapse_hits[0]} > 0.05) with no landmark_validation receipt."
+                        ),
+                    }
+                )
     return defects
 
 
@@ -1583,7 +1725,7 @@ def cmd_export_evidence_pack(
     to_float: Callable[[Any], Optional[float]],
     sha256_file: Callable[[Path], str],
     verify_freeze_manifest: Callable[[Path, Path], Dict[str, Any]],
-    version: str = "3.2.0",
+    version: str = "3.2.1",
 ) -> int:
     proj = Path(args.project_dir).resolve()
     ledger_p = Path(args.ledger).resolve() if args.ledger else (proj / "00_governance" / "CLAIMS_LEDGER.tsv").resolve()
@@ -2708,7 +2850,9 @@ def cmd_verify_evidence_binding(
     gov_lock_dir = root / "00_governance"
     if gov_lock_dir.exists():
         for lp_cand in sorted(gov_lock_dir.glob("*ASSAY_LOCK*.json")):
-            defects.extend(audit_locked_formula_parity(root, lp_cand))
+            if re.search(r"(?i)(?:receipt|verify)\.json$", lp_cand.name):
+                continue
+            defects.extend(audit_locked_formula_parity(root, lp_cand, target_dir=root, results_dir=root))
 
     # P10 Pre-Compute FORMULA_AND_DESIGN_CARD.json Gate
     design_card_author_fp = ""

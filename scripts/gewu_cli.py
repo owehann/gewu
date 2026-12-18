@@ -378,7 +378,6 @@ _P11_AUDIT_SKIP_DIR_NAMES: Set[str] = {
     ".venv",
     ".snapshots",
     "tests",
-    "00_governance",
     "verdicts",
     "verdicts_drafts",
     "node_modules",
@@ -2075,11 +2074,36 @@ def _scan_python_ast(path: Path, text: str, strict: bool) -> List[Dict[str, Any]
 
     if "# FAMILY_WISE_FDR_SCOPE_VERIFIED:" not in text:
         has_global_bh = bool(re.search(r"(?i)(?:global_?fdr|bh_fdr_global|fdr_global|padj_global)", text))
-        if not has_global_bh:
+        # Check if BH_FDR_Global is merely an alias of BH_FDR (forged global column)
+        has_forged_global_bh = bool(
+            re.search(
+                r"(?i)\[\s*['\"](?:bh_fdr_global|fdr_global|global_fdr|padj_global)['\"]\s*\]\s*=\s*[A-Za-z_][A-Za-z0-9_]*\s*\[\s*['\"](?:bh_fdr|fdr|padj|p_adj|q_value)['\"]\s*\](?:\s*\.\s*copy\s*\(\s*\))?",
+                text,
+            )
+        )
+        if has_forged_global_bh:
+            m_fg = re.search(
+                r"(?i)\[\s*['\"](?:bh_fdr_global|fdr_global|global_fdr|padj_global)['\"]\s*\]\s*=\s*[A-Za-z_][A-Za-z0-9_]*\s*\[\s*['\"](?:bh_fdr|fdr|padj|p_adj|q_value)['\"]\s*\](?:\s*\.\s*copy\s*\(\s*\))?",
+                text,
+            )
+            ln_fg = text[: m_fg.start()].count("\n") + 1 if m_fg else 1
+            findings.append(
+                {
+                    "file": str(path),
+                    "line": ln_fg,
+                    "rule": "FORGED_GLOBAL_FDR_ALIAS",
+                    "severity": "CRITICAL",
+                    "detail": (
+                        f"Line {ln_fg} copies local BH_FDR directly into BH_FDR_Global instead of "
+                        "recomputing Benjamini-Hochberg across the full hypothesis family."
+                    ),
+                }
+            )
+        if (not has_global_bh) or has_forged_global_bh:
             for node in ast.walk(tree):
                 if isinstance(node, (ast.For, ast.AsyncFor)):
                     for sub in ast.walk(node):
-                        if isinstance(sub, ast.Call) and _ast_call_name(sub) in {"multipletests", "false_discovery_control"}:
+                        if isinstance(sub, ast.Call) and _ast_call_name(sub) in {"multipletests", "false_discovery_control", "bh_fdr", "calc_bh_fdr", "benjamini_hochberg"}:
                             findings.append(
                                 {
                                     "file": str(path),
@@ -2087,12 +2111,114 @@ def _scan_python_ast(path: Path, text: str, strict: bool) -> List[Dict[str, Any]
                                     "rule": "FRAGMENTED_SMALL_FAMILY_BH_FDR",
                                     "severity": "CRITICAL",
                                     "detail": (
-                                        "Multiple-testing BH-FDR call inside subgroup loop without a layer-wide "
+                                        "Multiple-testing BH-FDR call inside subgroup loop without a genuine layer-wide "
                                         "global BH-FDR column (add global BH-FDR or # FAMILY_WISE_FDR_SCOPE_VERIFIED:)."
                                     ),
                                 }
                             )
                             break
+
+    # v3.2.1: RAW_P_COPIED_INTO_BH_FDR (CRITICAL) — Python AST check
+    _raw_p_keys = {"p_value", "p_raw", "raw_p", "pval", "p_val", "p", "p_firth", "p_mwu", "p_wilcoxon"}
+    _fdr_keys = {"bh_fdr", "fdr", "q_value", "qval", "padj", "p_adj", "adj_p", "bh_fdr_global"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict) and node.keys and node.values:
+            raw_exprs: Dict[str, Tuple[int, str]] = {}
+            fdr_exprs: Dict[str, Tuple[int, str]] = {}
+            for k_node, v_node in zip(node.keys, node.values):
+                if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str) and v_node is not None:
+                    kl = k_node.value.strip().lower()
+                    if isinstance(v_node, ast.Constant) and v_node.value is None:
+                        continue
+                    v_txt = ast.unparse(v_node).strip() if hasattr(ast, "unparse") else ""
+                    if not v_txt or v_txt in {"np.nan", "None", "float('nan')", 'float("nan")'}:
+                        continue
+                    if kl in _raw_p_keys:
+                        raw_exprs[kl] = (getattr(v_node, "lineno", getattr(node, "lineno", 1)), v_txt)
+                    elif kl in _fdr_keys:
+                        fdr_exprs[kl] = (getattr(v_node, "lineno", getattr(node, "lineno", 1)), v_txt)
+            for fk, (fln, f_txt) in fdr_exprs.items():
+                for rk, (_, r_txt) in raw_exprs.items():
+                    if f_txt == r_txt:
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": fln,
+                                "rule": "RAW_P_COPIED_INTO_BH_FDR",
+                                "severity": "CRITICAL",
+                                "detail": (
+                                    f"Dict literal at line {fln} copies raw p-value expression '{r_txt}' "
+                                    f"directly into '{fk}' without multiple-testing adjustment."
+                                ),
+                            }
+                        )
+                        break
+                else:
+                    continue
+                break
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            tgt = node.targets[0]
+            if isinstance(tgt, ast.Subscript) and hasattr(ast, "unparse"):
+                tgt_s = ast.unparse(tgt)
+                val_s = ast.unparse(node.value)
+                if re.search(r"['\"](?:BH_FDR|FDR|q_value|padj)['\"]", tgt_s, re.I):
+                    if re.search(r"['\"](?:P_Value|P_Raw|raw_p|p_val)['\"]", val_s, re.I) and not re.search(r"(?:multipletests|bh_fdr|p\.adjust|false_discovery)", val_s, re.I):
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": getattr(node, "lineno", 1),
+                                "rule": "RAW_P_COPIED_INTO_BH_FDR",
+                                "severity": "CRITICAL",
+                                "detail": f"Line {getattr(node, 'lineno', 1)} assigns raw p-value column directly into BH_FDR column.",
+                            }
+                        )
+                    elif re.search(r"(?:MEDIAN|FOLD_RATIO|DESCRIPTIVE)", tgt_s, re.I):
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": getattr(node, "lineno", 1),
+                                "rule": "RAW_P_COPIED_INTO_BH_FDR",
+                                "severity": "CRITICAL",
+                                "detail": (
+                                    f"Line {getattr(node, 'lineno', 1)} broadcasts a test-row BH_FDR value onto "
+                                    "non-test descriptive rows (MEDIAN/FOLD_RATIO)."
+                                ),
+                            }
+                        )
+
+    # v3.2.1: SILENT_COMPOSITE_VALUE_TRUNCATION (CRITICAL) in Python
+    if "# COMPOSITE_PRIMARY_LESION_VERIFIED:" not in text:
+        for m_sp in re.finditer(r"\.split\s*\(\s*['\"][/+]['\"]\s*\)\s*\[\s*0\s*\]", text):
+            ctx_ln = text[max(0, m_sp.start() - 120): m_sp.end() + 80]
+            if re.search(r"(?i)(?:size|lesion|tumor|diameter|tsize|cm|mm|float)", ctx_ln) and "sum(" not in ctx_ln:
+                ln_sp = text[: m_sp.start()].count("\n") + 1
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": ln_sp,
+                        "rule": "SILENT_COMPOSITE_VALUE_TRUNCATION",
+                        "severity": "CRITICAL",
+                        "detail": f"Line {ln_sp} splits a '/' or '+' composite measurement and silently takes only [0] instead of summing.",
+                    }
+                )
+                break
+
+    # v3.2.1: SILENT_PENALIZED_TO_MLE_FALLBACK (CRITICAL) in Python
+    if "# PENALIZED_FALLBACK_JUSTIFIED:" not in text and re.search(r"CoxPHFitter\s*\([^)]*penalizer\s*=", text):
+        for m_cph in re.finditer(r"CoxPHFitter\s*\(\s*\)", text):
+            ctx_p = text[max(0, m_cph.start() - 400): m_cph.start()]
+            if re.search(r"(?i)(?:for\s+|lopo|boot|sub|sens)", ctx_p):
+                ln_cph = text[: m_cph.start()].count("\n") + 1
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": ln_cph,
+                        "rule": "SILENT_PENALIZED_TO_MLE_FALLBACK",
+                        "severity": "CRITICAL",
+                        "detail": f"Line {ln_cph} silently drops penalizer= in CoxPHFitter() inside a loop/sensitivity helper.",
+                    }
+                )
+                break
 
     if "# META_K_GT3_VERIFIED:" not in text:
         has_re_meta = bool(re.search(r"(?i)\b(?:combine_effects|dersimonian|reml_meta|tau2|ivw_meta)\b", text))
@@ -2536,6 +2662,38 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
             r_engines_used.add(r_eng)
             all_findings.extend(r_findings)
 
+    if getattr(args, "with_bio_oracles", False):
+        bio_c_rep = bio_oracles.audit_bio_code(target)
+        seen_c_keys: Set[Tuple[str, str, int]] = {
+            (str(x.get("rule") or ""), Path(str(x.get("file") or "")).name, int(x.get("line") or 0))
+            for x in all_findings
+        }
+        for bd in bio_c_rep.get("defects") or []:
+            bf = str(bd.get("file") or "")
+            if bf and not Path(bf).is_absolute() and target.is_dir():
+                bf_full = str((target / bf).resolve())
+            else:
+                bf_full = bf
+            bkey = (str(bd.get("rule") or ""), Path(bf_full).name, int(bd.get("line") or 0))
+            if bkey in seen_c_keys:
+                continue
+            seen_c_keys.add(bkey)
+            all_findings.append({**bd, "file": bf_full, "line": int(bd.get("line") or 1)})
+
+        lock_proj_root = scope_proj_root if scope_proj_root is not None else (target if target.is_dir() else target.parent)
+        gov_lock_dir = lock_proj_root / "00_governance"
+        if gov_lock_dir.is_dir():
+            for lp_cand in sorted(gov_lock_dir.glob("*ASSAY_LOCK*.json")):
+                if re.search(r"(?i)(?:receipt|verify)\.json$", lp_cand.name):
+                    continue
+                for ld in evidence_pack.audit_locked_formula_parity(
+                    lock_proj_root,
+                    lp_cand,
+                    target_dir=lock_proj_root,
+                    results_dir=lock_proj_root,
+                ):
+                    all_findings.append({**ld, "file": str(lp_cand), "line": 1})
+
     critical = [x for x in all_findings if x["severity"] == "CRITICAL"]
     high = [x for x in all_findings if x["severity"] == "HIGH"]
     has_unauth_kernel = bool(unauth_kernel_findings)
@@ -2883,6 +3041,84 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     }
                 )
 
+            # v3.2.1: RAW_P_COPIED_INTO_BH_FDR (CRITICAL) — table check for isolated BH_FDR == P_Value
+            valid_pq_rows: List[Tuple[int, float, float, str]] = []
+            slice_col = next(
+                (c for c in cols if c.lower() in {"adjustment", "stratum", "section", "model_spec", "family", "fdr_family", "group", "contrast"}),
+                None,
+            )
+            for idx_r, r in enumerate(rows, start=2):
+                rp = _to_float(r.get(rc0))
+                ap = _to_float(r.get(ac0))
+                if rp is not None and ap is not None and 0.0 <= rp <= 1.0 and 0.0 <= ap <= 1.0:
+                    sk = str(r.get(slice_col) or "").strip() if slice_col else "__all__"
+                    valid_pq_rows.append((idx_r, rp, ap, sk))
+            if len(valid_pq_rows) >= 3:
+                by_slice: Dict[str, List[Tuple[int, float, float]]] = {}
+                for idx_r, rp, ap, sk in valid_pq_rows:
+                    by_slice.setdefault(sk, []).append((idx_r, rp, ap))
+                copied_rows: List[int] = []
+                for sk, sl_rows in by_slice.items():
+                    if len(sl_rows) == 1:
+                        idx_r, rp, ap = sl_rows[0]
+                        if 0.0 < rp < 0.05 and abs(ap - rp) <= 1e-12:
+                            copied_rows.append(idx_r)
+                    else:
+                        max_rp = max(x[1] for x in sl_rows)
+                        has_non_max_eq = [
+                            x[0] for x in sl_rows
+                            if 0.0 < x[1] < 0.05 and abs(x[2] - x[1]) <= 1e-12 and x[1] + 1e-12 < max_rp
+                        ]
+                        copied_rows.extend(has_non_max_eq)
+                if copied_rows:
+                    findings.append(
+                        {
+                            "table": str(tbl),
+                            "column": ac0,
+                            "row": copied_rows[0],
+                            "rule": "RAW_P_COPIED_INTO_BH_FDR",
+                            "severity": "CRITICAL",
+                            "detail": (
+                                f"{len(copied_rows)} row(s) (e.g. row {copied_rows[0]}) in multi-test table "
+                                f"copy raw p '{rc0}' verbatim into '{ac0}' without multiple-testing adjustment."
+                            ),
+                        }
+                    )
+
+            # v3.2.1: FORGED_GLOBAL_FDR_ALIAS (CRITICAL) — BH_FDR_Global bit-identical to local BH_FDR despite differing from global BH
+            glob_fdr_col = next(
+                (c for c in adj_p_cols if re.search(r"(?i)(?:global_?fdr|bh_fdr_global|fdr_global|padj_global)", c)),
+                None,
+            )
+            loc_fdr_col = next(
+                (c for c in adj_p_cols if c != glob_fdr_col),
+                None,
+            )
+            if glob_fdr_col and loc_fdr_col and len(rows) >= 4:
+                trip = []
+                for r in rows:
+                    rp = _to_float(r.get(rc0))
+                    lq = _to_float(r.get(loc_fdr_col))
+                    gq = _to_float(r.get(glob_fdr_col))
+                    if rp is not None and lq is not None and gq is not None:
+                        trip.append((rp, lq, gq))
+                if len(trip) >= 4 and all(abs(lq - gq) <= 1e-12 for _, lq, gq in trip):
+                    true_g = bio_oracles._bh_adjust([t[0] for t in trip])
+                    max_diff = max(abs(tg - gq) for tg, (_, _, gq) in zip(true_g, trip))
+                    if max_diff > 1e-3:
+                        findings.append(
+                            {
+                                "table": str(tbl),
+                                "column": glob_fdr_col,
+                                "rule": "FORGED_GLOBAL_FDR_ALIAS",
+                                "severity": "CRITICAL",
+                                "detail": (
+                                    f"Column '{glob_fdr_col}' is bit-identical to local '{loc_fdr_col}' across {len(trip)} rows, "
+                                    f"diverging from true full-table BH-FDR by up to {max_diff:.4g}."
+                                ),
+                            }
+                        )
+
         # 7. SELF_POOLED_DISCOVERY_IN_META (CRITICAL)
         tbl_low = tbl.name.lower()
         is_meta_fn = ("external" in tbl_low and "meta" in tbl_low) or "external_valid" in tbl_low or "pooled_external" in tbl_low
@@ -3191,6 +3427,26 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                         "detail": f"Table '{tbl.name}' has zero writer provenance edge in scripts/pipeline or FROZEN_MANIFEST.tsv",
                     }
                 )
+
+    if getattr(args, "with_bio_oracles", False):
+        proj_arg = getattr(args, "project_dir", None)
+        proj_d: Optional[Path] = Path(proj_arg).resolve() if proj_arg else None
+        if proj_d is None:
+            for anc in [res_dir, *res_dir.parents]:
+                if (anc / "00_governance").is_dir():
+                    proj_d = anc.resolve()
+                    break
+        bio_t_rep = bio_oracles.audit_bio_tables(res_dir, project_dir=proj_d)
+        for bd in bio_t_rep.get("defects") or []:
+            findings.append(
+                {
+                    "table": str(bd.get("file") or ""),
+                    "rule": str(bd.get("rule") or "BIO_TABLE_DEFECT"),
+                    "severity": str(bd.get("severity") or "HIGH"),
+                    "detail": str(bd.get("detail") or ""),
+                    **{k: v for k, v in bd.items() if k not in {"file", "rule", "severity", "detail"}},
+                }
+            )
 
     critical = [f for f in findings if f["severity"] == "CRITICAL"]
     high = [f for f in findings if f["severity"] == "HIGH"]
@@ -4063,7 +4319,7 @@ def cmd_export_evidence_pack(args: argparse.Namespace) -> int:
         to_float=_to_float,
         sha256_file=_sha256_file,
         verify_freeze_manifest=_verify_freeze_manifest,
-        version="3.2.0",
+        version="3.2.1",
     )
 
 
@@ -4150,6 +4406,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ac = sub.add_parser("audit-code", help="Dual-language Python + R AST forensic code scan")
     p_ac.add_argument("--target-dir", required=True)
     p_ac.add_argument("--strict", action="store_true")
+    p_ac.add_argument("--with-bio-oracles", action="store_true")
     p_ac.add_argument("--r-engine", choices=["auto", "rscript", "tree-sitter", "fallback"], default="auto")
     p_ac.add_argument("--r-parser", choices=["auto", "rscript", "tree-sitter", "fallback"], default=None)
     p_ac.add_argument("--design-audit", default=None)
@@ -4161,6 +4418,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_at.add_argument("--results-dir", required=True)
     p_at.add_argument("--scripts-dir", default=None)
     p_at.add_argument("--require-fdr", action="store_true")
+    p_at.add_argument("--with-bio-oracles", action="store_true")
+    p_at.add_argument("--project-dir", default=None)
     p_at.add_argument("--limit", type=int, default=200)
     p_at.add_argument("--output", default=None)
 
@@ -4505,7 +4764,13 @@ def cmd_gate_project(args: argparse.Namespace) -> int:
     gov_dir_gp = proj / "00_governance"
     if gov_dir_gp.exists():
         for lp_cand in sorted(gov_dir_gp.glob("*ASSAY_LOCK*.json")):
-            formula_lock_defects.extend(evidence_pack.audit_locked_formula_parity(proj, lp_cand))
+            if re.search(r"(?i)(?:receipt|verify)\.json$", lp_cand.name):
+                continue
+            formula_lock_defects.extend(
+                evidence_pack.audit_locked_formula_parity(
+                    proj, lp_cand, results_dir=results_dir, target_dir=target_dir
+                )
+            )
 
     # 2. Cross-round anti-shrinkage regression diff
     decisions_txt = ""
@@ -4583,6 +4848,7 @@ def cmd_gate_project(args: argparse.Namespace) -> int:
         "freeze_status": freeze_status,
         "bio_code": bio_code_rep,
         "bio_tables": bio_tbl_rep,
+        "formula_lock_defects": formula_lock_defects,
         "calibration_failed_engines": bio_tbl_rep.get("calibration_failed_engines", []),
         "forbidden_unadjusted_headlines": bio_tbl_rep.get("forbidden_unadjusted_headlines", []),
         "local_global_fdr_drifts": bio_tbl_rep.get("local_global_fdr_drifts", []),

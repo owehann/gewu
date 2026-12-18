@@ -1161,12 +1161,6 @@ def scan_r_file(
                         "detail": f"Rank scorer '{c.name}()' invoked on row-subsetted feature matrix or small maxRank bound",
                     }
                 )
-        # Track within-sample z-score variables: (x - mean(x)) / sd(x) or scale(x)
-        has_mean_sub = ("mean" in rhs_low or "rowmeans" in rhs_low) and "-" in rhs_txt
-        has_sd_div = ("sd" in rhs_low or "rowsds" in rhs_low) and "/" in rhs_txt
-        if (has_mean_sub and has_sd_div) or any(t.kind == "FUNC_CALL" and t.text == "scale" for t in a.rhs_tokens):
-            if not any(t.kind == "IDENT" and ("train" in t.text.lower() or "pooled" in t.text.lower()) for t in a.rhs_tokens):
-                z_vars.add(a.target)
 
     # WITHIN_UNIT_ZSCORE_THRESHOLD_TAUTOLOGY across statements
     if not has_within_ok and z_vars:
@@ -1980,26 +1974,128 @@ def scan_r_file(
                     }
                 )
 
-    # v3.2.0: FRAGMENTED_SMALL_FAMILY_BH_FDR (CRITICAL) in R scripts
-    if "# FAMILY_WISE_FDR_SCOPE_VERIFIED:" not in comment_text:
+    # v3.2.1: FRAGMENTED_SMALL_FAMILY_BH_FDR (CRITICAL) in R scripts (incl. multiline data.table multi-key slicing)
+    if "# FAMILY_WISE_FDR_SCOPE_VERIFIED:" not in comment_text and "# STRATIFIED_BH_FDR_JUSTIFIED:" not in comment_text:
         has_global_padj = bool(re.search(r"(?i)(?:global_?fdr|bh_fdr_global|fdr_global|padj_global)", code_joined))
-        if not has_global_padj:
+        for idx_l, (ln_no, raw_ln) in enumerate(code_only_lines):
+            if "p.adjust" not in raw_ln:
+                continue
+            win_stmt = " ".join(s for _, s in code_only_lines[idx_l : min(len(code_only_lines), idx_l + 6)])
+            if re.search(r"p\.adjust\s*\([^)]*method\s*=\s*['\"](?:BH|fdr)['\"]", win_stmt, re.IGNORECASE):
+                m_by = re.search(r"\bby\s*=\s*\.\s*\(([^)]+)\)", win_stmt)
+                is_fine_slice = False
+                if m_by:
+                    by_cols = [x.strip() for x in m_by.group(1).split(",") if x.strip()]
+                    if len(by_cols) >= 3 or any(re.search(r"(?i)(?:stratum|subgroup|cluster|bin|subfamily|lineage)", bc) for bc in by_cols):
+                        is_fine_slice = True
+                is_grouped_pipe = bool(re.search(r"group_by\s*\([^)]*\)\s*(?:%>%|\|>)\s*[^\n]*p\.adjust", code_joined))
+                if (m_by and (not has_global_padj or is_fine_slice)) or (is_grouped_pipe and not has_global_padj):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": ln_no,
+                            "rule": "FRAGMENTED_SMALL_FAMILY_BH_FDR",
+                            "severity": "CRITICAL",
+                            "detail": (
+                                f"Grouped p.adjust(..., method='BH') at line {ln_no} slices multiple testing "
+                                f"into fine subgroups ({m_by.group(1).strip() if m_by else 'group_by'}); "
+                                "use layer-wide family BH-FDR or annotate # STRATIFIED_BH_FDR_JUSTIFIED:."
+                            ),
+                        }
+                    )
+                    break
+
+    # v3.2.1: FORGED_GLOBAL_FDR_ALIAS (CRITICAL) & RAW_P_COPIED_INTO_BH_FDR (CRITICAL) in R
+    for ln_no, raw_ln in code_only_lines:
+        if re.search(r"(?i)(?:BH_FDR_Global|FDR_Global|Global_FDR)\s*(?::=|<-|=)\s*(?:[A-Za-z0-9_$.]+\$)?(?:BH_FDR|FDR|padj|p_adj|q_value)\b(?!\s*,)", raw_ln) and "p.adjust" not in raw_ln:
+            findings.append(
+                {
+                    "file": str(path),
+                    "line": ln_no,
+                    "rule": "FORGED_GLOBAL_FDR_ALIAS",
+                    "severity": "CRITICAL",
+                    "detail": f"Line {ln_no} aliases local BH_FDR directly into global FDR column without recomputing p.adjust() globally.",
+                }
+            )
+            break
+    for ln_no, raw_ln in code_only_lines:
+        if re.search(r"(?i)\b(?:BH_FDR|FDR|q_value|padj)\s*(?::=|<-|=)\s*(?:as\.numeric\s*\()?\s*(?:[A-Za-z0-9_$.]+\$)?(?:P_Value|P_Raw|P_Firth|p_val|raw_p|p_3m[a-z0-9_]*)\b", raw_ln) and "p.adjust" not in raw_ln:
+            findings.append(
+                {
+                    "file": str(path),
+                    "line": ln_no,
+                    "rule": "RAW_P_COPIED_INTO_BH_FDR",
+                    "severity": "CRITICAL",
+                    "detail": f"Line {ln_no} copies raw unadjusted p-value directly into BH_FDR/FDR column without p.adjust().",
+                }
+            )
+            break
+
+    # v3.2.1: SILENT_PENALIZED_TO_MLE_FALLBACK (CRITICAL)
+    if "# PENALIZED_FALLBACK_JUSTIFIED:" not in comment_text:
+        has_firth_primary = bool(re.search(r"\bcoxphf\b", code_joined))
+        if has_firth_primary:
             for ln_no, raw_ln in code_only_lines:
-                if re.search(r"p\.adjust\s*\([^)]*method\s*=\s*['\"](?:BH|fdr)['\"]", raw_ln, re.IGNORECASE):
-                    if re.search(r"\bby\s*=\s*\.\s*\(", raw_ln) or re.search(r"group_by\s*\([^)]*\)\s*(?:%>%|\|>)\s*[^\n]*p\.adjust", code_joined):
+                if re.search(r"\b(?:survival::)?coxph\s*\(", raw_ln):
+                    # Check surrounding context (preceding 15 lines) for LOPO/subgroup/bootstrap helper
+                    ctx_start = max(0, ln_no - 16)
+                    ctx_txt = "\n".join(text.splitlines()[ctx_start:ln_no])
+                    if re.search(r"(?i)(?:sapply|lapply|lopo|p_sub|sd_sub|dd\s*<-\s*d\[-|boot|tryCatch|error\s*=\s*function|function\s*\(\s*(?:k|e|sd_sub|sub))", ctx_txt):
                         findings.append(
                             {
                                 "file": str(path),
                                 "line": ln_no,
-                                "rule": "FRAGMENTED_SMALL_FAMILY_BH_FDR",
+                                "rule": "SILENT_PENALIZED_TO_MLE_FALLBACK",
                                 "severity": "CRITICAL",
                                 "detail": (
-                                    f"Grouped p.adjust(..., method='BH') at line {ln_no} slices multiple testing "
-                                    "into subgroups without a global/layer-wide BH-FDR column."
+                                    f"Line {ln_no} silently falls back from penalized coxphf() to unpenalized survival::coxph() "
+                                    "inside a LOPO/subgroup sensitivity loop (add coxphf() or # PENALIZED_FALLBACK_JUSTIFIED:)."
                                 ),
                             }
                         )
                         break
+
+    # v3.2.1: SILENT_COMPOSITE_VALUE_TRUNCATION (CRITICAL)
+    if "# COMPOSITE_PRIMARY_LESION_VERIFIED:" not in comment_text:
+        raw_all_lines = text.splitlines()
+        for ln_no, raw_ln in code_only_lines:
+            if re.search(r"strsplit\s*\([^)]*['\"][/+]['\"]\s*\)", raw_ln):
+                win_lines = "\n".join(raw_all_lines[max(0, ln_no - 1): min(len(raw_all_lines), ln_no + 5)])
+                if re.search(r"\[\s*1\s*\]", win_lines) and not re.search(r"\bsum\s*\(", win_lines):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": ln_no,
+                            "rule": "SILENT_COMPOSITE_VALUE_TRUNCATION",
+                            "severity": "CRITICAL",
+                            "detail": (
+                                f"Line {ln_no} splits a '/' or '+' composite clinical measurement and silently takes "
+                                "only the first component [1] instead of summing or rejecting."
+                            ),
+                        }
+                    )
+                    break
+
+    # v3.2.1: ASYMMETRIC_LANDMARK_EXCLUSION (CRITICAL) in R
+    if "# SYMMETRIC_LANDMARK_EXCLUSION_VERIFIED:" not in comment_text:
+        for ln_no, raw_ln in code_only_lines:
+            if re.search(
+                r"(?i)(?:is_pre_[a-z0-9_]*pd\b|Excluded_PD_le_|(?:==\s*['\"]PD['\"]|event\s*==\s*1)[^\n;]{0,100}(?:<=|<)\s*[^\n;]*(?:pb2|landmark))",
+                raw_ln,
+            ):
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": ln_no,
+                        "rule": "ASYMMETRIC_LANDMARK_EXCLUSION",
+                        "severity": "CRITICAL",
+                        "detail": (
+                            f"Line {ln_no} excludes pre-landmark subjects selectively on PD/event status "
+                            "(asymmetric left-truncation bias; add # SYMMETRIC_LANDMARK_EXCLUSION_VERIFIED: if symmetric)."
+                        ),
+                    }
+                )
+                break
 
     # P10-R5: INVALID_STOUFFER_ON_FISHER_Z
     if "# PRECISION_WEIGHTED_META_VERIFIED:" not in comment_text:

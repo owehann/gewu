@@ -700,8 +700,8 @@ class GewuPhaseP10ZeroToleranceTest(unittest.TestCase):
         self.assertEqual(len(sub_actions[0].choices), 28)
         agents_bytes = (REPO_ROOT / "rules" / "AGENTS.md").stat().st_size
         self.assertLess(agents_bytes, 5120)
-        self.assertEqual(json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], "3.2.0")
-        self.assertIn('version = "3.2.0"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], "3.2.1")
+        self.assertIn('version = "3.2.1"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     def test_p10_08_replay_edge_case_regressions(self) -> None:
         # 1) Legitimate n_vals - 3.0 precision-weighted Fisher-z must NOT false-trigger
