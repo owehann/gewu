@@ -19,7 +19,7 @@ from gewu import __version__
 
 
 def test_gewu_version_2_2_0() -> None:
-    assert __version__ == "3.2.1"
+    assert __version__ == "3.2.2"
 
 
 def test_validate_visual_intent_hints_infers_recipe_and_blocks_jargon() -> None:

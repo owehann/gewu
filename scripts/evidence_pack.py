@@ -795,7 +795,10 @@ def audit_locked_formula_parity(
         if scan_code_root.exists():
             skip_dirs = {".git", "__pycache__", ".venv", "tests", "99_archive_superseded", "archive", "backup"}
             for cur_s, dnames, fnames in os.walk(str(scan_code_root)):
-                dnames[:] = [d for d in dnames if d not in skip_dirs and not d.startswith("99_archive")]
+                dnames[:] = [
+                    d for d in dnames
+                    if d not in skip_dirs and not d.lower().startswith("99_archive") and not d.lower().startswith("archive_")
+                ]
                 for fn in fnames:
                     if not (fn.endswith(".py") or fn.endswith(".R") or fn.endswith(".r")):
                         continue
@@ -857,7 +860,12 @@ def audit_locked_formula_parity(
         if scan_res_root.exists() and not lm_val:
             lm_collapse_hits: List[str] = []
             for rfp in sorted(scan_res_root.rglob("*standardization*sens*.tsv")) + sorted(scan_res_root.rglob("*landmark*.tsv")):
-                if any(part in {"99_archive_superseded", ".git", "tests"} for part in rfp.parts):
+                if any(
+                    part in {"99_archive_superseded", ".git", "tests"}
+                    or part.lower().startswith("99_archive")
+                    or part.lower().startswith("archive_")
+                    for part in rfp.parts
+                ):
                     continue
                 try:
                     with open(rfp, "r", encoding="utf-8", errors="replace", newline="") as fh:
@@ -1725,7 +1733,7 @@ def cmd_export_evidence_pack(
     to_float: Callable[[Any], Optional[float]],
     sha256_file: Callable[[Path], str],
     verify_freeze_manifest: Callable[[Path, Path], Dict[str, Any]],
-    version: str = "3.2.1",
+    version: str = "3.2.2",
 ) -> int:
     proj = Path(args.project_dir).resolve()
     ledger_p = Path(args.ledger).resolve() if args.ledger else (proj / "00_governance" / "CLAIMS_LEDGER.tsv").resolve()

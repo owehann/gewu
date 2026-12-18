@@ -42,6 +42,10 @@ _SKIP_DIR_NAMES = {
     "venv",
     ".venv",
 }
+_ARCHIVED_DIR_RE = re.compile(
+    r"^(?:99_archive_superseded|99_archive(?:_.*)?|archive_.*|SUPERSEDED_ARCHIVED.*)$",
+    re.IGNORECASE,
+)
 
 _DEFAULT_TRANS_LIGANDS = {
     "EFNB1",
@@ -96,7 +100,10 @@ def _iter_files(root: Path, suffixes: Set[str]) -> List[Path]:
     for p in sorted(root.rglob("*")):
         if not p.is_file():
             continue
-        if any(part in _SKIP_DIR_NAMES or part.startswith(".") for part in p.relative_to(root).parts[:-1]):
+        if any(
+            part in _SKIP_DIR_NAMES or part.startswith(".") or _ARCHIVED_DIR_RE.match(part)
+            for part in p.relative_to(root).parts[:-1]
+        ):
             continue
         if p.suffix.lower() in suffixes:
             out.append(p)
@@ -208,6 +215,10 @@ _CONDEMNED_TAG_RE = re.compile(
 )
 _EXCLUDED_ROW_STATUS_RE = re.compile(
     r"(?i)\b(?:excluded|dropped|filtered|quarantined|condemned|removed|not_evaluable|sparse_not_evaluable|exploratory_sparse|fail|failed|reject|rejected)\b"
+)
+_SPARSE_DECLARED_STATUS_RE = re.compile(
+    r"(?i)(?:^|_|\b)(?:sparse_not_evaluable[a-z0-9_]*|not_evaluable[a-z0-9_]*|exploratory_sparse[a-z0-9_]*|"
+    r"residual[a-z0-9_]*|filtered[a-z0-9_]*|excluded[a-z0-9_]*|dropped|quarantined|condemned|removed|fail|failed|reject|rejected)(?:$|_|\b)"
 )
 
 # Orthogonal lineage contamination pairs: (pure_target_regex, forbidden_source_regex)
@@ -374,7 +385,12 @@ def audit_bio_tables(
             None,
         )
         _qc_counter_rx = re.compile(
-            r"(?i)(?:cross_donor|disconnect|missing|failed|error|warn|skipped|dropped|outlier|invalid|zero|na$|null|conflict|violation|mismatch|orphan)"
+            r"(?i)(?:^|_)(?:"
+            r"cross_donor|disconnect|missing|failed|error|warn|skipped|dropped|outlier|invalid|zero|na|null|conflict|violation|mismatch|orphan|"
+            r"purged|removed|filtered|excluded|doublet|doublets|retained|input|raw|pre_qc|post_qc|"
+            r"islands?|slides?|samples?|patients?|cohorts?|donors?|subjects?|mice|mouse|wells?|batches?|plates?|lanes?|runs?|studies|datasets?|centers?|sites?|"
+            r"rois?|nodules?|fovs?|sections?|slices?|genes?|features?|probes?|umi|umis|reads?|events?|visits?|timepoints?|draws?|cycles?"
+            r")(?:$|_)"
         )
         if donor_col and len(rows) >= 3:
             unit_keys = {
@@ -1000,10 +1016,11 @@ def audit_bio_tables(
                         unified_comp_totals["NK"] = (nk_u, rel)
 
         # --- Oracle v3.2-D: UNIFORM_SPARSITY_AND_ISOTYPE_IMPURITY (CRITICAL) + IMPURE_ISOTYPE_GATING (HIGH) ---
-        stat_status_c = next(
-            (low_map[k] for k in ("evaluable_status", "status", "verdict", "qc_status", "sparsity_flag", "evaluable", "tier", "role") if k in low_map),
-            None,
-        )
+        status_cols_sp = [
+            low_map[k]
+            for k in ("evaluable_status", "status", "qc_status", "verdict", "sparsity_flag", "evaluable", "tier", "role")
+            if k in low_map
+        ]
         med_cells_col = next(
             (low_map[k] for k in ("median_cells", "median_cells_per_well", "median_cells_per_subject", "median_cells_per_patient", "med_cells", "median_n_cells") if k in low_map),
             None,
@@ -1031,8 +1048,11 @@ def audit_bio_tables(
         )
         if med_cells_col or lt5_col or zero_col or (n_zero_col and n_subj_col) or (n_lt5_col and n_subj_col) or (n_ge1_col and n_subj_col) or (n_ge5_col and n_subj_col) or iso_imp_col:
             for idx, row in enumerate(rows, start=2):
-                st_v = str(row.get(stat_status_c) or "").strip() if stat_status_c else ""
-                if st_v and _EXCLUDED_ROW_STATUS_RE.search(st_v):
+                if any(
+                    _SPARSE_DECLARED_STATUS_RE.search(str(row.get(sc) or "").strip())
+                    for sc in status_cols_sp
+                    if str(row.get(sc) or "").strip()
+                ):
                     continue
                 pop_lbl = str(row.get(pop_name_col) or f"row_{idx}").strip() if pop_name_col else f"row_{idx}"
                 reasons: List[str] = []

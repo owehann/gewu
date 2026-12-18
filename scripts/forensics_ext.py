@@ -567,7 +567,10 @@ def scan_excel_comments_and_intake(
         for fp in sorted(proj.rglob("*")):
             if not fp.is_file() or fp.suffix.lower() not in {".xlsx", ".xlsm"}:
                 continue
-            if any(part in _EXCEL_SKIP_DIRS or part.startswith(".") or part.startswith("99_archive") for part in fp.relative_to(proj).parts):
+            if any(
+                part in _EXCEL_SKIP_DIRS or part.startswith(".") or part.lower().startswith("99_archive") or part.lower().startswith("archive_")
+                for part in fp.relative_to(proj).parts
+            ):
                 continue
             cmts = _extract_xlsx_nonempty_comments(fp)
             if cmts:
@@ -583,7 +586,10 @@ def scan_excel_comments_and_intake(
                 continue
             if "test_" in fp.name or fp.parent.name == "tests":
                 continue
-            if any(part in _EXCEL_SKIP_DIRS or part.startswith(".") or part.startswith("99_archive") for part in fp.relative_to(cdir).parts):
+            if any(
+                part in _EXCEL_SKIP_DIRS or part.startswith(".") or part.lower().startswith("99_archive") or part.lower().startswith("archive_")
+                for part in fp.relative_to(cdir).parts
+            ):
                 continue
             txt = fp.read_text(encoding="utf-8", errors="replace")
             if _EXCEL_COMMENT_PARSE_RE.search(txt):

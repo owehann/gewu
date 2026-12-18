@@ -388,6 +388,10 @@ _P11_AUDIT_SKIP_DIR_RE = re.compile(
     r"^(?:\d+_.*_ro|02_literature.*|03_cpos_infra|.*archive.*|.*_bak$|.*_old$|SUPERSEDED_ARCHIVED.*)$",
     re.IGNORECASE,
 )
+_ARCHIVED_DIR_RE = re.compile(
+    r"^(?:99_archive_superseded|99_archive(?:_.*)?|archive_.*|SUPERSEDED_ARCHIVED.*)$",
+    re.IGNORECASE,
+)
 _P11_FREEZE_SKIP_DIR_RE = re.compile(
     r"^(?:.*archive.*|.*bak.*|.*old.*|inputs.*|SUPERSEDED_ARCHIVED.*)$",
     re.IGNORECASE,
@@ -2582,6 +2586,12 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
                 continue
             if any(part in {"__pycache__", ".git", ".venv", ".snapshots", "node_modules"} for part in p.parts):
                 continue
+            try:
+                rel_to_target = p.relative_to(target).parts[:-1]
+            except ValueError:
+                rel_to_target = ()
+            if any(_ARCHIVED_DIR_RE.match(seg) for seg in rel_to_target):
+                continue
             if skip_tests and "tests" in p.parts:
                 continue
             if scope_proj_root is not None and target == scope_proj_root:
@@ -2727,9 +2737,20 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 def cmd_audit_tables(args: argparse.Namespace) -> int:
     res_dir = Path(args.results_dir).resolve()
+    _tbl_skip_dirs = {".git", "__pycache__", ".venv", ".pytest_cache", "node_modules", ".snapshots", "venv"}
     tables: List[Path] = []
     for ext in ("*.csv", "*.tsv", "*.csv.gz", "*.tsv.gz"):
-        tables.extend(res_dir.rglob(ext))
+        for cand_tbl in res_dir.rglob(ext):
+            try:
+                rel_parts_t = cand_tbl.relative_to(res_dir).parts[:-1]
+            except ValueError:
+                rel_parts_t = ()
+            if any(
+                seg in _tbl_skip_dirs or seg.startswith(".") or _ARCHIVED_DIR_RE.match(seg)
+                for seg in rel_parts_t
+            ):
+                continue
+            tables.append(cand_tbl)
     tables = sorted(set(tables))[: args.limit]
 
     findings: List[Dict[str, Any]] = []
@@ -4319,7 +4340,7 @@ def cmd_export_evidence_pack(args: argparse.Namespace) -> int:
         to_float=_to_float,
         sha256_file=_sha256_file,
         verify_freeze_manifest=_verify_freeze_manifest,
-        version="3.2.1",
+        version="3.2.2",
     )
 
 
