@@ -29,8 +29,8 @@ def _run_cli(args: list[str]) -> tuple[int, dict]:
 
 
 def test_v3_2_2_version_sync() -> None:
-    assert __version__ == "3.2.2"
-    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.2.2"
+    assert __version__ == "3.3.0"
+    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.3.0"
 
 
 def test_v3_2_2_skip_retired_archive_dirs_but_keep_active_dirs(tmp_path: Path) -> None:

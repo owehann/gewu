@@ -1943,6 +1943,153 @@ def scan_r_file(
 
     findings.extend(forensics_ext.scan_regex_boundary_timepoint_leak(path, text))
     findings.extend(forensics_ext.scan_code_unparsed_excel_intake(path, text))
+    findings.extend(forensics_ext.scan_code_p05_p95_mapped_to_ci95(path, text))
+
+    # v3.3.0: COMPETING_RISK_IPCW_ASYMMETRY, UNBOUNDED_DISCRETE_CIF, UNCENTERED_OOF_COX_LP, UNCENSORED_SURVIVAL_MEDIAN
+    if "# CR_IPCW_VERIFIED:" not in comment_text:
+        has_cr_ipcw_r = bool(re.search(r"(?i)\b(?:compute_ipcw_weights_cr|ipcw_weights_cr|aalen_johansen)\b", code_joined))
+        if has_cr_ipcw_r:
+            for idx_l, (ln_no, raw_ln) in enumerate(code_only_lines):
+                if re.search(r"\bcompute_ipcw_weights\s*\(", raw_ln) and not re.search(r"\bcompute_ipcw_weights_cr\b", raw_ln):
+                    ctx_r = "\n".join(s for _, s in code_only_lines[max(0, idx_l - 12) : min(len(code_only_lines), idx_l + 6)])
+                    if re.search(r"(?i)(?:cause_?specific|competing|cr_status|calc_ipcw_auc|ipcw_auc|cif|non_?cancer)", ctx_r):
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": ln_no,
+                                "rule": "COMPETING_RISK_IPCW_ASYMMETRY",
+                                "severity": "CRITICAL",
+                                "detail": (
+                                    f"Line {ln_no} calls non-competing-risk compute_ipcw_weights() inside a "
+                                    "CauseSpecific/competing-risk or IPCW-AUC branch despite competing-risk IPCW being defined."
+                                ),
+                            }
+                        )
+                        break
+
+    if "# BOUNDED_CIF_VERIFIED:" not in comment_text:
+        for idx_l, (ln_no, raw_ln) in enumerate(code_only_lines):
+            if re.search(
+                r"(?i)\bcif[a-z0-9_.]*\s*<-\s*cif[a-z0-9_.]*\s*\+\s*[^;\n#]*\*\s*(?:dh|dH|bh|haz|h0)[a-z0-9_.]*\b",
+                raw_ln,
+            ):
+                win_r = "\n".join(s for _, s in code_only_lines[max(0, idx_l - 4) : min(len(code_only_lines), idx_l + 12)])
+                has_exp_r = bool(re.search(r"(?:1(?:\.0)?\s*-\s*exp\s*\(|expm1\s*\()", win_r))
+                has_cap_r = bool(re.search(r"(?i)(?:stopifnot\s*\([^)]*cif[^)]*<=\s*1|max\s*\([^)]*cif[^)]*\)\s*<=\s*1)", win_r))
+                if not has_exp_r and not has_cap_r:
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": ln_no,
+                            "rule": "UNBOUNDED_DISCRETE_CIF",
+                            "severity": "CRITICAL",
+                            "detail": (
+                                f"Line {ln_no} computes discrete CIF via 'cif <- cif + S * dh' without bounded "
+                                "exponential transition (1 - exp(-dh_tot)) or max(cif) <= 1.0 assertion."
+                            ),
+                        }
+                    )
+                    break
+
+    if "# OOF_COX_CENTERING_VERIFIED:" not in comment_text:
+        if re.search(r"\b(?:coxph|coxphf)\s*\(", code_joined):
+            for idx_l, (ln_no, raw_ln) in enumerate(code_only_lines):
+                m_lp = re.search(r"\b(X_te[a-zA-Z0-9_.]*)\s*%\*%\s*(?:[A-Za-z0-9_$.]+\$)?coef", raw_ln)
+                if not m_lp:
+                    continue
+                x_var = m_lp.group(1)
+                # Inspect preceding 18 code lines in the same loop/function for centering of x_var or training-fold mean subtraction
+                pre_r = "\n".join(s for _, s in code_only_lines[max(0, idx_l - 18) : idx_l + 1])
+                in_oof_ctx = bool(
+                    re.search(r"(?i)(?:\bfor\s*\(|\blapply\s*\(|\boof\b|\bloocv\b|\boob\b|\bboot\b|\bfold\b|\bte\b|model\.matrix)", pre_r)
+                )
+                if not in_oof_ctx:
+                    continue
+                has_center_r = bool(
+                    re.search(
+                        rf"(?i)(?:colMeans\s*\(|sweep\s*\(\s*{re.escape(x_var)}|scale\s*\(\s*{re.escape(x_var)}|"
+                        rf"\bmu_tr\b|\bmean_tr\b|\bcenter_tr\b|{re.escape(x_var)}\s*<-\s*sweep\s*\(|"
+                        rf"predict\s*\(\s*fit\b)",
+                        pre_r,
+                    )
+                )
+                # Also verify x_var itself wasn't just created by sweep(..., mu_tr, "-")
+                if re.search(rf"{re.escape(x_var)}\s*<-\s*sweep\s*\(", pre_r):
+                    has_center_r = True
+                if not has_center_r:
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": ln_no,
+                            "rule": "UNCENTERED_OOF_COX_LP",
+                            "severity": "CRITICAL",
+                            "detail": (
+                                f"Line {ln_no} computes out-of-fold/OOB Cox linear predictor '{x_var} %*% coef' "
+                                "without subtracting training-fold covariate means (colMeans(X_tr) / sweep)."
+                            ),
+                        }
+                    )
+
+    if "# UNCENSORED_MEDIAN_FOLLOWUP_ONLY:" not in comment_text:
+        has_surv_t_r = bool(
+            re.search(r"(?i)\b(?:os_mo|efs_mo|pfs_mo|rfs_mo|dfs_mo|os_months?|efs_months?|pfs_months?)\b", code_joined)
+        )
+        has_surv_e_r = bool(
+            re.search(r"(?i)\b(?:os_ev|efs_ev|pfs_ev|cscf_ev|nonc_ev|event|status|censor|death)\b", code_joined)
+        )
+        if has_surv_t_r and has_surv_e_r:
+            all_raw_lines = text.splitlines()
+            for ln_no, raw_ln in code_only_lines:
+                orig_ln = all_raw_lines[ln_no - 1] if 1 <= ln_no <= len(all_raw_lines) else raw_ln
+                if re.search(r"(?i)(?:follow_?up|fu_mo|fu_time|km_median|survfit|UNCENSORED_MEDIAN_FOLLOWUP_ONLY)", orig_ln):
+                    continue
+                if re.search(
+                    r"(?i)(?:(?:stats::)?median\s*\([^)]*(?:os_mo|efs_mo|pfs_mo|rfs_mo|dfs_mo|os_months?|efs_months?|pfs_months?)|"
+                    r"(?:med_os|med_efs|med_pfs|median_os|median_efs|median_pfs)\s*(?:<-|=)\s*(?:stats::)?median\s*\()",
+                    raw_ln,
+                ):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": ln_no,
+                            "rule": "UNCENSORED_SURVIVAL_MEDIAN",
+                            "severity": "CRITICAL",
+                            "detail": (
+                                f"Line {ln_no} computes uncensored stats::median() directly on survival time "
+                                "instead of censoring-aware Kaplan-Meier median survival via survival::survfit()."
+                            ),
+                        }
+                    )
+                    break
+
+    if "# EQUIVALENT_PREDICTOR_BH_VERIFIED:" not in comment_text:
+        if re.search(r"p\.adjust\s*\([^)]*method\s*=\s*['\"](?:BH|fdr)['\"]", code_joined, re.IGNORECASE):
+            has_unit_sd_pair = bool(
+                re.search(r"['\"]([A-Za-z0-9_]+)_UnitSD['\"]", code_joined)
+                and any(
+                    re.search(rf"['\"]{re.escape(m.group(1))}['\"]", code_joined)
+                    for m in re.finditer(r"['\"]([A-Za-z0-9_]+)_UnitSD['\"]", code_joined)
+                )
+            )
+            excludes_dup_pool = bool(
+                re.search(r"(?i)(?:In_BH_Pool|!=\s*['\"][A-Za-z0-9_]+['\"]|!duplicated|exclude.*alias|alias.*exclude)", code_joined)
+            )
+            if has_unit_sd_pair and not excludes_dup_pool:
+                for ln_no, raw_ln in code_only_lines:
+                    if "p.adjust" in raw_ln:
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": ln_no,
+                                "rule": "DUPLICATE_EQUIVALENT_PREDICTOR_IN_BH",
+                                "severity": "CRITICAL",
+                                "detail": (
+                                    f"Line {ln_no} applies BH p.adjust() over both a raw predictor and its "
+                                    "linearly equivalent *_UnitSD alias without excluding the duplicate from the BH pool."
+                                ),
+                            }
+                        )
+                        break
 
     # v3.2.0: META_K_LE3_WALD_WITHOUT_KNHA (CRITICAL) for R metafor/meta calls
     if "# META_K_GT3_VERIFIED:" not in comment_text:

@@ -8,6 +8,7 @@ Runner, and Day-0 Endpoint-Drift Auditor for Gewu (格物) Empirical Research OS
 from __future__ import annotations
 
 import argparse
+import ast
 import csv
 import datetime as _dt
 import hashlib
@@ -837,4 +838,339 @@ def scan_regex_boundary_timepoint_leak(path: Path, text: str) -> List[Dict[str, 
                         ),
                     }
                 )
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# v3.3.0: Python AST & Competing-Risk / Survival-Median / P05-P95 Forensics
+# ---------------------------------------------------------------------------
+
+_SURVIVAL_EVENT_COL_RE = re.compile(
+    r"(?i)^(?:(?:cscf|nonc|non_?cancer|cancer|efs|os|pfs|rfs|dfs|dss|surv|death|fail|prog|relapse|recur)_?"
+    r"(?:ev|event|events|status|flag|ind)|"
+    r"(?:ev|event)_(?:os|efs|pfs|rfs|dfs|cscf|nonc|death|fail|cancer))$",
+)
+_SURVIVAL_TIME_COL_RE = re.compile(
+    r"(?i)(?:^|[^a-z0-9_])(?:os_mo|efs_mo|pfs_mo|rfs_mo|dfs_mo|os_months?|efs_months?|pfs_months?|"
+    r"os_time|efs_time|pfs_time|surv_time|survival_months?|time_to_(?:death|event|prog|fail)|"
+    r"[a-z0-9_]+_mo(?:nths?)?)(?:$|[^a-z0-9_])"
+)
+_SURVIVAL_FOLLOWUP_RE = re.compile(r"(?i)(?:follow_?up|fu_mo|fu_time|censor_time|reverse_km)")
+
+
+def _extract_subscript_col_name(node: ast.AST) -> str:
+    """Return literal column name if node is df['col'] or variable name if Name/Attribute."""
+    if isinstance(node, ast.Subscript):
+        sl = node.slice
+        if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
+            return sl.value
+        if hasattr(ast, "Index") and isinstance(sl, ast.Index):  # py<3.9 compat
+            val = getattr(sl, "value", None)
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                return val.value
+    elif isinstance(node, ast.Attribute):
+        return node.attr
+    elif isinstance(node, ast.Name):
+        return node.id
+    return ""
+
+
+def _is_zero_or_false_arg(call: ast.Call) -> bool:
+    arg0: Optional[ast.AST] = None
+    if call.args:
+        arg0 = call.args[0]
+    else:
+        for kw in call.keywords:
+            if kw.arg == "value":
+                arg0 = kw.value
+                break
+    if arg0 is None:
+        return False
+    if isinstance(arg0, ast.Constant):
+        if arg0.value is False:
+            return True
+        if isinstance(arg0.value, (int, float)) and not isinstance(arg0.value, bool):
+            return float(arg0.value) == 0.0
+    return False
+
+
+def _block_has_unmapped_check(scope_src: str) -> bool:
+    if "# MAP_FILLNA_VERIFIED:" in scope_src:
+        return True
+    return bool(
+        re.search(
+            r"(?i)(?:unmapped\s*==\s*0|isna\s*\(\s*\)\s*\.\s*(?:sum|any)\s*\(\s*\)\s*==\s*0|"
+            r"isnull\s*\(\s*\)\s*\.\s*(?:sum|any)\s*\(\s*\)\s*==\s*0|"
+            r"assert\s+[^\n]*(?:isna|isnull|unmapped|issubset|not\s+in)|"
+            r"set\s*\([^)]+\)\s*-\s*set\s*\([^)]+\))",
+            scope_src,
+        )
+    )
+
+
+def scan_python_map_fillna_and_event_na(path: Path, text: str) -> List[Dict[str, Any]]:
+    """Detect silent .map(...).fillna(...) mass collapse and survival-event .fillna(0) coercion."""
+    findings: List[Dict[str, Any]] = []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return findings
+
+    lines = text.splitlines()
+    allow_map_global = "# MAP_FILLNA_VERIFIED:" in text
+    allow_ev_global = "# SURVIVAL_NA_FILL_VERIFIED:" in text
+
+    # Collect scopes (module + every FunctionDef/AsyncFunctionDef) to localize unmapped checks
+    def _audit_scope(scope_node: ast.AST, scope_lines: str) -> None:
+        has_unmapped_guard = allow_map_global or _block_has_unmapped_check(scope_lines)
+        mapped_vars: Set[str] = set()
+        seen_map_lines: Set[int] = set()
+        seen_ev_lines: Set[int] = set()
+
+        # Traverse statements inside this scope (without descending into nested functions)
+        body = getattr(scope_node, "body", [])
+        stack: List[ast.AST] = list(body)
+        while stack:
+            node = stack.pop(0)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not scope_node:
+                continue
+            # Track x = s.map(...)
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                if isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "map":
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name):
+                            mapped_vars.add(tgt.id)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "fillna":
+                ln = getattr(node, "lineno", 1)
+                ln_txt = lines[ln - 1] if 1 <= ln <= len(lines) else ""
+                recv = node.func.value
+
+                # (a) .map(...).fillna(...) or mapped_var.fillna(...)
+                is_direct_map = (
+                    isinstance(recv, ast.Call)
+                    and isinstance(recv.func, ast.Attribute)
+                    and recv.func.attr == "map"
+                )
+                is_var_map = isinstance(recv, ast.Name) and recv.id in mapped_vars
+                if (is_direct_map or is_var_map) and not has_unmapped_guard and "# MAP_FILLNA_VERIFIED:" not in ln_txt:
+                    if ln not in seen_map_lines:
+                        seen_map_lines.add(ln)
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": ln,
+                                "rule": "MAP_FILLNA_MASS_COLLAPSE",
+                                "severity": "CRITICAL",
+                                "detail": (
+                                    f"Line {ln} chains .map(...).fillna(...) without asserting unmapped keys == 0 "
+                                    "(silent key mismatch can collapse populations into fallback label; "
+                                    "assert unmapped == 0 or annotate # MAP_FILLNA_VERIFIED:)."
+                                ),
+                            }
+                        )
+
+                # (b) Survival event .fillna(0)
+                col_nm = _extract_subscript_col_name(recv)
+                if (
+                    col_nm
+                    and _SURVIVAL_EVENT_COL_RE.match(col_nm)
+                    and _is_zero_or_false_arg(node)
+                    and not allow_ev_global
+                    and "# SURVIVAL_NA_FILL_VERIFIED:" not in ln_txt
+                ):
+                    if ln not in seen_ev_lines:
+                        seen_ev_lines.add(ln)
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": ln,
+                                "rule": "SURVIVAL_EVENT_NA_FILLED_ZERO",
+                                "severity": "CRITICAL",
+                                "detail": (
+                                    f"Line {ln} calls .fillna(0) on survival event column '{col_nm}', "
+                                    "silently coercing missing/excluded subjects into event-free (0) controls."
+                                ),
+                            }
+                        )
+
+            for child in ast.iter_child_nodes(node):
+                if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    stack.append(child)
+
+    _audit_scope(tree, text)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            s_ln = max(1, getattr(node, "lineno", 1))
+            e_ln = min(len(lines), getattr(node, "end_lineno", s_ln) or s_ln)
+            _audit_scope(node, "\n".join(lines[s_ln - 1 : e_ln]))
+
+    # Deduplicate by (rule, line)
+    dedup: List[Dict[str, Any]] = []
+    seen_k: Set[Tuple[str, int]] = set()
+    for f in findings:
+        k = (str(f["rule"]), int(f["line"]))
+        if k not in seen_k:
+            seen_k.add(k)
+            dedup.append(f)
+    return dedup
+
+
+def scan_python_competing_risk_and_survival_median(path: Path, text: str) -> List[Dict[str, Any]]:
+    """Detect Python competing-risk IPCW asymmetry, unbounded discrete CIF, uncentered OOF Cox LP, and uncensored survival median."""
+    findings: List[Dict[str, Any]] = []
+    lines = text.splitlines()
+    code_lines: List[Tuple[int, str]] = []
+    for i, ln in enumerate(lines, start=1):
+        stripped = ln.lstrip()
+        if stripped.startswith("#"):
+            continue
+        code_lines.append((i, ln.split("#", 1)[0]))
+    code_joined = "\n".join(s for _, s in code_lines)
+
+    # (a) COMPETING_RISK_IPCW_ASYMMETRY
+    if "# CR_IPCW_VERIFIED:" not in text:
+        has_cr_ipcw = bool(re.search(r"(?i)\b(?:compute_ipcw_weights_cr|ipcw_weights_cr|aalen_johansen)\b", code_joined))
+        if has_cr_ipcw:
+            for idx_c, (ln_no, code_ln) in enumerate(code_lines):
+                if re.search(r"\bcompute_ipcw_weights\s*\(", code_ln) and not re.search(r"\bcompute_ipcw_weights_cr\b", code_ln):
+                    ctx = "\n".join(s for _, s in code_lines[max(0, idx_c - 12) : min(len(code_lines), idx_c + 6)])
+                    if re.search(r"(?i)(?:cause_?specific|competing|cr_status|calc_ipcw_auc|ipcw_auc|cif|non_?cancer)", ctx):
+                        findings.append(
+                            {
+                                "file": str(path),
+                                "line": ln_no,
+                                "rule": "COMPETING_RISK_IPCW_ASYMMETRY",
+                                "severity": "CRITICAL",
+                                "detail": (
+                                    f"Line {ln_no} invokes non-competing-risk compute_ipcw_weights() inside a "
+                                    "competing-risk/IPCW-AUC context despite competing-risk IPCW being defined."
+                                ),
+                            }
+                        )
+                        break
+
+    # (b) UNBOUNDED_DISCRETE_CIF
+    if "# BOUNDED_CIF_VERIFIED:" not in text:
+        for idx_c, (ln_no, code_ln) in enumerate(code_lines):
+            if re.search(
+                r"(?i)\bcif[a-z0-9_]*\s*(?:=|\+=)\s*(?:cif[a-z0-9_]*\s*\+\s*)?[^;\n]*\*\s*(?:dh|dH|bh|haz|h0)[a-z0-9_]*\b",
+                code_ln,
+            ):
+                win = "\n".join(s for _, s in code_lines[max(0, idx_c - 4) : min(len(code_lines), idx_c + 10)])
+                has_exp_bound = bool(re.search(r"(?:1(?:\.0)?\s*-\s*(?:np\.)?exp\s*\(|expm1\s*\()", win))
+                has_cap_assert = bool(re.search(r"(?i)(?:assert\s+[^\n]*cif[^\n]*<=\s*1|max\s*\([^)]*cif[^)]*\)\s*<=\s*1)", win))
+                if not has_exp_bound and not has_cap_assert:
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": ln_no,
+                            "rule": "UNBOUNDED_DISCRETE_CIF",
+                            "severity": "CRITICAL",
+                            "detail": (
+                                f"Line {ln_no} accumulates discrete CIF via 'cif + S * dh' without bounded "
+                                "exponential transition probability (1 - exp(-dh_tot)) or max(cif) <= 1.0 assertion."
+                            ),
+                        }
+                    )
+                    break
+
+    # (c) UNCENTERED_OOF_COX_LP
+    if "# OOF_COX_CENTERING_VERIFIED:" not in text:
+        has_cox = bool(re.search(r"(?i)\b(?:CoxPHFitter|coxph|cox_ph)\b", code_joined))
+        if has_cox:
+            for idx_c, (ln_no, code_ln) in enumerate(code_lines):
+                if re.search(
+                    r"(?:(?:X_te|X_test|X_val|x_te|x_test)\s*@\s*[^\n]*(?:coef|beta|params)|"
+                    r"np\.dot\s*\(\s*(?:X_te|X_test|X_val|x_te|x_test)\b)",
+                    code_ln,
+                ):
+                    pre_ctx = "\n".join(s for _, s in code_lines[max(0, idx_c - 15) : idx_c + 1])
+                    if re.search(r"(?i)\b(?:for\s+|oof|loocv|oob|boot|fold|cv|test|te\b)", pre_ctx):
+                        has_center = bool(
+                            re.search(
+                                r"(?i)(?:mu_tr|mean_tr|X_tr\.mean|x_tr\.mean|np\.mean\s*\(\s*X_tr|"
+                                r"StandardScaler|center|predict_partial_hazard|predict_log_partial_hazard|"
+                                r"X_te_c\b|x_te_c\b|-\s*(?:mu|mean))",
+                                pre_ctx,
+                            )
+                        )
+                        if not has_center:
+                            findings.append(
+                                {
+                                    "file": str(path),
+                                    "line": ln_no,
+                                    "rule": "UNCENTERED_OOF_COX_LP",
+                                    "severity": "CRITICAL",
+                                    "detail": (
+                                        f"Line {ln_no} computes out-of-fold Cox linear predictor from raw X_te @ coef "
+                                        "without subtracting training-fold covariate means."
+                                    ),
+                                }
+                            )
+                            break
+
+    # (d) UNCENSORED_SURVIVAL_MEDIAN
+    if "# UNCENSORED_MEDIAN_FOLLOWUP_ONLY:" not in text:
+        has_surv_time = bool(_SURVIVAL_TIME_COL_RE.search(code_joined))
+        has_surv_ev = bool(
+            re.search(r"(?i)\b(?:os_ev|efs_ev|pfs_ev|cscf_ev|nonc_ev|event|status|censor|death)\b", code_joined)
+        )
+        if has_surv_time and has_surv_ev:
+            for ln_no, code_ln in code_lines:
+                raw_ln = lines[ln_no - 1] if 1 <= ln_no <= len(lines) else code_ln
+                if _SURVIVAL_FOLLOWUP_RE.search(raw_ln) or "# UNCENSORED_MEDIAN_FOLLOWUP_ONLY:" in raw_ln:
+                    continue
+                if re.search(r"(?i)\b(?:KaplanMeierFitter|km_median|median_survival_time_)\b", code_ln):
+                    continue
+                if re.search(
+                    r"(?i)(?:np\.median\s*\([^)]*(?:os_mo|efs_mo|pfs_mo|rfs_mo|dfs_mo|os_months?|efs_months?|pfs_months?)|"
+                    r"\[\s*['\"](?:os_mo|efs_mo|pfs_mo|rfs_mo|dfs_mo|os_months?|efs_months?|pfs_months?)['\"]\s*\]\s*\.\s*median\s*\(|"
+                    r"(?:med_os|med_efs|med_pfs|median_os|median_efs|median_pfs)\s*=\s*(?:float\s*\(\s*)?(?:np\.median|[^\n]*\.median\s*\())",
+                    code_ln,
+                ):
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": ln_no,
+                            "rule": "UNCENSORED_SURVIVAL_MEDIAN",
+                            "severity": "CRITICAL",
+                            "detail": (
+                                f"Line {ln_no} computes uncensored median() directly on survival time column "
+                                "instead of Kaplan-Meier median survival (survfit / KaplanMeierFitter)."
+                            ),
+                        }
+                    )
+                    break
+
+    return findings
+
+
+def scan_code_p05_p95_mapped_to_ci95(path: Path, text: str) -> List[Dict[str, Any]]:
+    """Detect Python/R code mapping P05/P95 (90% interval) into ci_lo95/ci_hi95 fields."""
+    if "# P05_P95_CI_VERIFIED:" in text:
+        return []
+    findings: List[Dict[str, Any]] = []
+    for ln_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        code_ln = line.split("#", 1)[0]
+        if re.search(
+            r"(?i)(?:['\"]?ci_lo95['\"]?|['\"]?ci_hi95['\"]?)\s*(?:=|:|<-)\s*[^\n;,]{0,80}"
+            r"(?:_p05\b|_p95\b|\bp05\b|\bp95\b|quantile\s*\([^)]*0\.05|quantile\s*\([^)]*0\.95|"
+            r"percentile\s*\([^)]*(?:,\s*5\b|,\s*95\b))",
+            code_ln,
+        ):
+            findings.append(
+                {
+                    "file": str(path),
+                    "line": ln_no,
+                    "rule": "P05_P95_MAPPED_TO_CI95",
+                    "severity": "CRITICAL",
+                    "detail": (
+                        f"Line {ln_no} maps a 5th/95th percentile (90% interval: P05/P95) directly into "
+                        "ci_lo95/ci_hi95; use 2.5th/97.5th percentiles or leave ci_lo95/ci_hi95 as NA."
+                    ),
+                }
+            )
     return findings

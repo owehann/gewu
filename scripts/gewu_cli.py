@@ -717,7 +717,8 @@ def _verify_freeze_manifest(
             unfrozen_active_scripts.append(rel_sp)
     unfrozen_active_scripts = sorted(set(unfrozen_active_scripts))
 
-    findings: List[Dict[str, Any]] = list(attestation_findings) + [
+    parity_defects = evidence_pack.audit_parity_tables(root_res, manifest_path=manifest_path, sha256_file_fn=_sha256_file)
+    findings: List[Dict[str, Any]] = list(attestation_findings) + list(parity_defects) + [
         {
             "rule": "UNFROZEN_ACTIVE_PIPELINE_SCRIPT",
             "severity": "CRITICAL",
@@ -731,6 +732,7 @@ def _verify_freeze_manifest(
         not attestation_invalid
         and len(missing) == 0
         and len(mismatches) == 0
+        and len(parity_defects) == 0
         and verified == len(rows)
     )
     if not entries_intact:
@@ -2072,9 +2074,12 @@ def _scan_python_ast(path: Path, text: str, strict: bool) -> List[Dict[str, Any]
     # Forward Python CROSS_FUNCTION_PRE_SPLIT_LEAKAGE & IMMORTAL_TIME_SURVIVAL_BIAS
     findings.extend(semantic_lineage.scan_python_cross_fn_and_immortal_time(path, text))
 
-    # v3.2.0 Forensics: L0 Excel comment intake, timepoint regex boundaries, small-family BH, K<=3 Wald meta
+    # v3.2.0 & v3.3.0 Forensics: L0 Excel comment intake, timepoint regex, map-fillna, survival NA/median, CR IPCW/CIF/OOF
     findings.extend(forensics_ext.scan_code_unparsed_excel_intake(path, text))
     findings.extend(forensics_ext.scan_regex_boundary_timepoint_leak(path, text))
+    findings.extend(forensics_ext.scan_python_map_fillna_and_event_na(path, text))
+    findings.extend(forensics_ext.scan_python_competing_risk_and_survival_median(path, text))
+    findings.extend(forensics_ext.scan_code_p05_p95_mapped_to_ci95(path, text))
 
     if "# FAMILY_WISE_FDR_SCOPE_VERIFIED:" not in text:
         has_global_bh = bool(re.search(r"(?i)(?:global_?fdr|bh_fdr_global|fdr_global|padj_global)", text))
@@ -2653,10 +2658,58 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
                     ),
                 }
             )
+    # v3.3.0: FORBIDDEN_LEGACY_INPUT_GUARD (auto-discover 00_governance/FORBIDDEN_LEGACY_INPUTS.json or --forbidden-inputs)
+    forbidden_entries: List[Tuple[str, str, str]] = []
+    forb_arg = getattr(args, "forbidden_inputs", None)
+    forb_path: Optional[Path] = None
+    if forb_arg:
+        forb_path = Path(forb_arg).resolve()
+    else:
+        cand_forb_root = scope_proj_root if scope_proj_root is not None else (target if target.is_dir() else target.parent)
+        cand_forb = cand_forb_root / "00_governance" / "FORBIDDEN_LEGACY_INPUTS.json"
+        if cand_forb.is_file():
+            forb_path = cand_forb
+    if forb_path is not None and forb_path.is_file():
+        try:
+            raw_forb = json.loads(forb_path.read_text(encoding="utf-8"))
+            items_forb = raw_forb if isinstance(raw_forb, list) else (
+                raw_forb.get("forbidden_inputs") or raw_forb.get("patterns") or raw_forb.get("files") or []
+            )
+            for item in items_forb:
+                if isinstance(item, str) and item.strip():
+                    forbidden_entries.append((item.strip(), "", ""))
+                elif isinstance(item, dict):
+                    pat_s = str(item.get("pattern") or item.get("file") or item.get("path") or "").strip()
+                    if pat_s:
+                        forbidden_entries.append((pat_s, str(item.get("replacement") or "").strip(), str(item.get("reason") or "").strip()))
+        except Exception:
+            pass
+
     r_engines_used: Set[str] = set()
     all_findings: List[Dict[str, Any]] = list(partial_scope_findings) + list(unauth_kernel_findings)
     for f in files:
         text = f.read_text(encoding="utf-8", errors="replace")
+        if forbidden_entries:
+            for ln_no, raw_ln in enumerate(text.splitlines(), start=1):
+                stripped = raw_ln.lstrip()
+                if stripped.startswith("#"):
+                    continue
+                code_part = raw_ln.split("#", 1)[0]
+                for pat_s, repl_s, reason_s in forbidden_entries:
+                    if pat_s in code_part:
+                        hint = f" Use purified replacement '{repl_s}'." if repl_s else ""
+                        why = f" ({reason_s})" if reason_s else ""
+                        all_findings.append(
+                            {
+                                "file": str(f),
+                                "line": ln_no,
+                                "rule": "FORBIDDEN_LEGACY_INPUT",
+                                "severity": "CRITICAL",
+                                "forbidden_input": pat_s,
+                                "replacement": repl_s,
+                                "detail": f"Line {ln_no} loads deprecated legacy input '{pat_s}'{why}.{hint}",
+                            }
+                        )
         if f.suffix == ".py":
             all_findings.extend(_scan_python_ast(f, text, args.strict))
         elif f.suffix in {".sh", ".pbs"}:
@@ -3449,16 +3502,50 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     }
                 )
 
+    # v3.3.0: Always enforce SMALL_N_ASYMPTOTIC_ZERO_P and LEDGER/SEPARATION invariants in audit-tables
+    proj_arg_t = getattr(args, "project_dir", None)
+    proj_d_t: Optional[Path] = Path(proj_arg_t).resolve() if proj_arg_t else None
+    if proj_d_t is None:
+        for anc in [res_dir, *res_dir.parents]:
+            if (anc / "00_governance").is_dir():
+                proj_d_t = anc.resolve()
+                break
+    for tbl in tables:
+        try:
+            t_fields, t_rows = bio_oracles._read_delimited(tbl)
+        except Exception:
+            continue
+        if not t_fields or not t_rows:
+            continue
+        try:
+            t_rel = tbl.relative_to(res_dir).as_posix()
+        except ValueError:
+            t_rel = tbl.name
+        for v33_d in (
+            bio_oracles.audit_small_n_asymptotic_zero_p(t_rows, t_fields, t_rel)
+            + bio_oracles.audit_ledger_and_separation_invariants(t_rows, t_fields, t_rel, path=tbl, project_dir=proj_d_t)
+        ):
+            findings.append(
+                {
+                    "table": str(v33_d.get("file") or t_rel),
+                    "rule": str(v33_d.get("rule") or ""),
+                    "severity": str(v33_d.get("severity") or "CRITICAL"),
+                    "detail": str(v33_d.get("detail") or ""),
+                    **{k: v for k, v in v33_d.items() if k not in {"file", "rule", "severity", "detail"}},
+                }
+            )
+
     if getattr(args, "with_bio_oracles", False):
-        proj_arg = getattr(args, "project_dir", None)
-        proj_d: Optional[Path] = Path(proj_arg).resolve() if proj_arg else None
-        if proj_d is None:
-            for anc in [res_dir, *res_dir.parents]:
-                if (anc / "00_governance").is_dir():
-                    proj_d = anc.resolve()
-                    break
-        bio_t_rep = bio_oracles.audit_bio_tables(res_dir, project_dir=proj_d)
+        bio_t_rep = bio_oracles.audit_bio_tables(res_dir, project_dir=proj_d_t)
+        seen_tb_keys: Set[Tuple[str, str, Any]] = {
+            (str(f.get("rule") or ""), Path(str(f.get("table") or f.get("file") or "")).name, f.get("row"))
+            for f in findings
+        }
         for bd in bio_t_rep.get("defects") or []:
+            bkey = (str(bd.get("rule") or ""), Path(str(bd.get("file") or "")).name, bd.get("row"))
+            if bkey in seen_tb_keys:
+                continue
+            seen_tb_keys.add(bkey)
             findings.append(
                 {
                     "table": str(bd.get("file") or ""),
@@ -4340,7 +4427,7 @@ def cmd_export_evidence_pack(args: argparse.Namespace) -> int:
         to_float=_to_float,
         sha256_file=_sha256_file,
         verify_freeze_manifest=_verify_freeze_manifest,
-        version="3.2.2",
+        version="3.3.0",
     )
 
 
@@ -4433,6 +4520,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ac.add_argument("--design-audit", default=None)
     p_ac.add_argument("--allow-ephemeral-target", action="store_true")
     p_ac.add_argument("--allow-partial-scope", action="store_true")
+    p_ac.add_argument("--forbidden-inputs", default=None, help="Optional JSON listing deprecated legacy inputs to block")
     p_ac.add_argument("--output", default=None)
 
     p_at = sub.add_parser("audit-tables", help="Scan CSV/TSV outputs for numerical pathologies")
@@ -4508,6 +4596,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_veb.add_argument("--bundle", required=True)
     p_veb.add_argument("--repo-root", required=True)
     p_veb.add_argument("--manifest", default=None)
+    p_veb.add_argument("--frozen-manifest", default=None, help="Optional versioned FROZEN_MANIFEST*.tsv path")
+    p_veb.add_argument("--active-scope-config", default=None, help="Optional JSON declaring active_scope and immutable_legacy_archives")
     p_veb.add_argument("--ledger", default=None)
     p_veb.add_argument("--template", default=None)
     p_veb.add_argument("--compiled", default=None)
@@ -4673,6 +4763,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gp.add_argument("--prev-round-json", default=None, help="Optional previous review round JSON for anti-shrinkage diff")
     p_gp.add_argument("--curr-round-json", default=None, help="Optional current review round JSON for anti-shrinkage diff")
     p_gp.add_argument("--decisions", default=None, help="Optional DECISIONS.md path for documented exclusions")
+    p_gp.add_argument("--forbidden-inputs", default=None, help="Optional JSON listing deprecated legacy inputs to block")
     p_gp.add_argument("--visual-hints-out", default=None, help="Optional path to emit Danqing visual_intent_hints JSON")
     p_gp.add_argument("--output", default=None)
 
@@ -4816,8 +4907,11 @@ def cmd_gate_project(args: argparse.Namespace) -> int:
     code_out = proj / "00_governance" / "_gate_audit_code.json"
     tbl_out = proj / "00_governance" / "_gate_audit_tables.json"
     code_out.parent.mkdir(parents=True, exist_ok=True)
+    code_argv = ["audit-code", "--target-dir", str(target_dir), "--strict", "--output", str(code_out)]
+    if getattr(args, "forbidden_inputs", None):
+        code_argv.extend(["--forbidden-inputs", str(args.forbidden_inputs)])
     with contextlib.redirect_stdout(io.StringIO()):
-        code_rc = main(["audit-code", "--target-dir", str(target_dir), "--strict", "--output", str(code_out)])
+        code_rc = main(code_argv)
         tbl_rc = main(["audit-tables", "--results-dir", str(results_dir), "--require-fdr", "--output", str(tbl_out)])
     code_rep = json.loads(code_out.read_text(encoding="utf-8")) if code_out.exists() else {}
     tbl_rep = json.loads(tbl_out.read_text(encoding="utf-8")) if tbl_out.exists() else {}

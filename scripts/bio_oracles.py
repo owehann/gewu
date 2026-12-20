@@ -144,6 +144,7 @@ _NON_GENE_NAME_TOKENS = {
     "ISG", "IFN", "IFNA", "IFNB", "IFNG", "PAN", "CYTOX", "EXHAUST", "QUIESCENT", "ADAPTIVE",
     "ACTIVATED", "TRANSITIONAL", "FOLLICULAR", "EXTRAFOLLICULAR", "MARGINAL", "ZONE", "LIKE",
     "VISIUM", "CODEX", "XENIUM", "COSMX", "FLEX", "NANOSTRING", "BULK", "SCRNA", "SNRNA",
+    "TLS", "DUAL", "BURST", "CHEMOKINE", "PANLEUK", "WHOLEPBMC", "COMP", "PLAN", "PLANA", "PLANB",
 }
 
 _EPONYMOUS_GENE_ALIAS_MAP = {
@@ -169,6 +170,11 @@ def _extract_eponymous_genes_detailed(feature_name: str) -> Tuple[Set[str], Set[
     raw = str(feature_name or "").strip()
     if not raw:
         return exact_genes, family_genes
+    # v3.3.0: Composite gene-count signatures (e.g. ISG9_9g, CD8_Burst_6g) are not single HGNC gene symbols
+    composite_count_code: Optional[str] = None
+    m_comp = re.match(r"(?i)^([A-Za-z]+)(\d+)[_-](\d+)g\b", raw)
+    if m_comp and m_comp.group(2) == m_comp.group(3):
+        composite_count_code = (m_comp.group(1) + m_comp.group(2)).upper()
     for tok in re.split(r"[^A-Za-z0-9-]+", raw):
         if not tok:
             continue
@@ -184,6 +190,10 @@ def _extract_eponymous_genes_detailed(feature_name: str) -> Tuple[Set[str], Set[
             continue
         up = tok.upper()
         if up in _NON_GENE_NAME_TOKENS:
+            continue
+        if composite_count_code and up == composite_count_code:
+            continue
+        if re.match(r"^\d+G$", up):
             continue
         if re.match(r"^[A-Z][A-Z0-9-]{2,11}$", tok) and (any(ch.isdigit() for ch in tok) or len(tok) <= 6):
             if re.match(r"^(?:GSE\d+|TCGA|ZENODO\d+|HRA\d+|PRJNA\d+|FAM[A-Z0-9]+|AXIS\d+|TIER\d+|FACTOR\d+|GEP\d+|CL\d+|C\d+D\d+|ZAK\d+)$", up):
@@ -254,6 +264,342 @@ _ORTHOGONAL_COMPARTMENT_RULES: Sequence[Tuple[re.Pattern[str], re.Pattern[str], 
         "Immune_Only",
     ),
 )
+
+
+# ---------------------------------------------------------------------------
+# v3.3.0: Small-N Asymptotic Zero-P & Ledger/Separation Invariants
+# ---------------------------------------------------------------------------
+
+_SMALL_N_COL_CANDS = (
+    "n_paired_patients", "n_patients", "n_subjects", "n_samples", "n_paired", "n_valid", "sample_size", "n",
+)
+_CORR_P_COL_RE = re.compile(r"(?i)^(?:p_?spearman|spearman_?p|p_?kendall|kendall_?p|p_?corr|corr_?p|p_?rank)$")
+_GEN_P_COL_RE = re.compile(r"(?i)^(?:p_?value|pval|p_?raw|p_?wilcoxon(?:_paired)?)$")
+_CORR_STAT_COL_RE = re.compile(r"(?i)(?:spearman|kendall|\brho\b|tau_b|corr)")
+
+
+def audit_small_n_asymptotic_zero_p(
+    rows: Sequence[Dict[str, Any]],
+    cols: Sequence[str],
+    rel: str,
+) -> List[Dict[str, Any]]:
+    """Flag N <= 10 rows with P == 0.0 or correlation P < 2 / N! exact two-sided permutation bound."""
+    defects: List[Dict[str, Any]] = []
+    if not rows or not cols:
+        return defects
+    low_map = {c.lower(): c for c in cols}
+    n_col = next((low_map[k] for k in _SMALL_N_COL_CANDS if k in low_map), None)
+    if not n_col:
+        return defects
+    has_corr_stat = any(_CORR_STAT_COL_RE.search(c) for c in cols)
+    p_cols = [c for c in cols if _CORR_P_COL_RE.match(c) or _GEN_P_COL_RE.match(c)]
+    if not p_cols:
+        return defects
+    for idx, r in enumerate(rows, start=2):
+        nv = _to_float(r.get(n_col))
+        if nv is None or nv < 2 or nv > 10 or abs(nv - round(nv)) > 1e-6:
+            continue
+        n_int = int(round(nv))
+        exact_lb = 2.0 / float(math.factorial(n_int))
+        for pc in p_cols:
+            pv = _to_float(r.get(pc))
+            if pv is None or pv < 0.0:
+                continue
+            is_corr_p = bool(_CORR_P_COL_RE.match(pc)) or (has_corr_stat and bool(_GEN_P_COL_RE.match(pc)))
+            if pv == 0.0 or (is_corr_p and pv < exact_lb * 0.995):
+                defects.append(
+                    {
+                        "rule": "SMALL_N_ASYMPTOTIC_ZERO_P",
+                        "severity": "CRITICAL",
+                        "file": rel,
+                        "row": idx,
+                        "column": pc,
+                        "n_units": n_int,
+                        "p_value": pv,
+                        "exact_perm_lower_bound": round(exact_lb, 6),
+                        "detail": (
+                            f"Row {idx} in '{rel}' has {n_col}={n_int} (<=10) with {pc}={pv:.6g} "
+                            f"below exact two-sided permutation lower bound 2/{n_int}! = {exact_lb:.6g} "
+                            "(asymptotic zero-P artifact corrupts downstream BH-FDR)."
+                        ),
+                    }
+                )
+    return defects
+
+
+_SCALE_TOKEN_RE = re.compile(
+    r"(?i)(?:^|_|\b)(pooled_?60|pooled|within_?pb2_?n?26|within_?pb2|within_?tp(?:_?3m)?|raw_?scale|unit_?sd|z_?score|zscore|rank_?norm)(?:$|_|\b)"
+)
+_ENDPOINT_TOKEN_RE = re.compile(
+    r"(?i)(?:^|_|\b)(efs|os|pfs|rfs|dfs|cscf|cf|cancer_?fail|non_?cancer|nonc|non_?pd)(?:$|_|\b)"
+)
+_ALIAS_SUFFIX_RE = re.compile(r"(?i)_(?:unitsd|unit_sd|zscore|z|scaled|std|standardized|norm)$")
+
+
+def audit_ledger_and_separation_invariants(
+    rows: Sequence[Dict[str, Any]],
+    cols: Sequence[str],
+    rel: str,
+    *,
+    path: Optional[Path] = None,
+    project_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Enforce v3.3.0 ledger SUPPORTED/FDR/dual-scale/P05-P95 and BH separation/duplicate-predictor invariants."""
+    defects: List[Dict[str, Any]] = []
+    if not rows or not cols:
+        return defects
+    low_map = {c.lower(): c for c in cols}
+
+    # --- Part 1: Claims Ledger checks (claim_id + status) ---
+    cid_col = low_map.get("claim_id")
+    status_col = low_map.get("status")
+    if cid_col and status_col:
+        fdr_col = next((low_map[k] for k in ("bh_fdr", "fdr", "q_value", "padj", "adj_p") if k in low_map), None)
+        ci_lo_col = next((low_map[k] for k in ("ci_lo95", "ci_low95", "ci_lower_95") if k in low_map), None)
+        ci_hi_col = next((low_map[k] for k in ("ci_hi95", "ci_high95", "ci_upper_95") if k in low_map), None)
+        metric_col = next((low_map[k] for k in ("metric", "metric_col", "feature") if k in low_map), None)
+        note_col = next((low_map[k] for k in ("note", "notes", "comment", "description") if k in low_map), None)
+        src_col = next((low_map[k] for k in ("source_table", "source_file", "table") if k in low_map), None)
+
+        dual_scale_buckets: Dict[Tuple[str, str], Dict[str, Tuple[int, str]]] = {}
+
+        for idx, r in enumerate(rows, start=2):
+            cid = str(r.get(cid_col) or "").strip()
+            st = str(r.get(status_col) or "").strip().upper()
+            if not cid:
+                continue
+
+            # (a) SUPPORTED_CLAIM_FAILS_FDR
+            if st == "SUPPORTED" and fdr_col:
+                qv = _to_float(r.get(fdr_col))
+                if qv is not None and qv >= 0.05 - 1e-12:
+                    defects.append(
+                        {
+                            "rule": "SUPPORTED_CLAIM_FAILS_FDR",
+                            "severity": "CRITICAL",
+                            "file": rel,
+                            "row": idx,
+                            "claim_id": cid,
+                            "bh_fdr": qv,
+                            "detail": (
+                                f"Ledger claim '{cid}' (row {idx}) is marked status='SUPPORTED' "
+                                f"despite {fdr_col}={qv:.6g} >= 0.05."
+                            ),
+                        }
+                    )
+
+            # (b) DUAL_SCALE_SUPPORTED_CONFLICT
+            if st == "SUPPORTED":
+                m_sc = _SCALE_TOKEN_RE.search(cid)
+                if not m_sc and metric_col:
+                    m_sc = _SCALE_TOKEN_RE.search(str(r.get(metric_col) or ""))
+                if m_sc:
+                    scale_tok = re.sub(r"[^a-z0-9]+", "", m_sc.group(1).lower())
+                    ep_m = _ENDPOINT_TOKEN_RE.search(cid) or (
+                        _ENDPOINT_TOKEN_RE.search(str(r.get(metric_col) or "")) if metric_col else None
+                    )
+                    ep_tok = ep_m.group(1).lower() if ep_m else "generic"
+                    root_stem = _SCALE_TOKEN_RE.sub("_", cid)
+                    root_stem = re.sub(r"_+", "_", root_stem).strip("_").lower()
+                    if root_stem:
+                        dual_scale_buckets.setdefault((ep_tok, root_stem), {})[scale_tok] = (idx, cid)
+
+            # (d) P05_P95_MAPPED_TO_CI95
+            if ci_lo_col and ci_hi_col:
+                lo_v = _to_float(r.get(ci_lo_col))
+                hi_v = _to_float(r.get(ci_hi_col))
+                if lo_v is not None and hi_v is not None:
+                    note_s = str(r.get(note_col) or "") if note_col else ""
+                    met_s = str(r.get(metric_col) or "") if metric_col else ""
+                    if re.search(r"(?i)(?:\bP05\b|\bP95\b|5th[-–/ ]*95th|90%\s*(?:CI|interval|range|percentile))", note_s + " " + met_s):
+                        if not re.search(r"(?i)(?:ci_lo95\s*=\s*NA|95%\s*CI\s*(?:from|via|exact|profile))", note_s):
+                            defects.append(
+                                {
+                                    "rule": "P05_P95_MAPPED_TO_CI95",
+                                    "severity": "CRITICAL",
+                                    "file": rel,
+                                    "row": idx,
+                                    "claim_id": cid,
+                                    "detail": (
+                                        f"Ledger claim '{cid}' (row {idx}) populates ci_lo95/ci_hi95 ({lo_v:.4g}, {hi_v:.4g}) "
+                                        "from P05/P95 (90% interval) instead of a true 95% CI or NA."
+                                    ),
+                                }
+                            )
+                    elif src_col and project_dir is not None:
+                        src_rel = str(r.get(src_col) or "").strip()
+                        if src_rel:
+                            src_p = Path(src_rel) if Path(src_rel).is_absolute() else (Path(project_dir) / src_rel)
+                            if src_p.is_file() and src_p.suffix.lower() in {".tsv", ".csv"}:
+                                sfields, srows = _read_delimited(src_p)
+                                p05_cs = [c for c in sfields if re.search(r"(?i)(?:^|_)p05$", c)]
+                                p95_cs = [c for c in sfields if re.search(r"(?i)(?:^|_)p95$", c)]
+                                has_ci95_src = any(re.search(r"(?i)ci_(?:lo|hi)95", c) for c in sfields)
+                                if p05_cs and p95_cs and not has_ci95_src:
+                                    for sr in srows[:500]:
+                                        matched_p05 = any(
+                                            (_to_float(sr.get(c)) is not None and abs(float(_to_float(sr.get(c))) - lo_v) < 1e-4)
+                                            for c in p05_cs
+                                        )
+                                        matched_p95 = any(
+                                            (_to_float(sr.get(c)) is not None and abs(float(_to_float(sr.get(c))) - hi_v) < 1e-4)
+                                            for c in p95_cs
+                                        )
+                                        if matched_p05 and matched_p95:
+                                            defects.append(
+                                                {
+                                                    "rule": "P05_P95_MAPPED_TO_CI95",
+                                                    "severity": "CRITICAL",
+                                                    "file": rel,
+                                                    "row": idx,
+                                                    "claim_id": cid,
+                                                    "detail": (
+                                                        f"Ledger claim '{cid}' (row {idx}) maps source '{src_p.name}' "
+                                                        f"P05/P95 columns ({lo_v:.4g}, {hi_v:.4g}) into ci_lo95/ci_hi95."
+                                                    ),
+                                                }
+                                            )
+                                            break
+
+        for (ep_tok, root_stem), sc_map in sorted(dual_scale_buckets.items()):
+            if len(sc_map) >= 2:
+                scales = sorted(sc_map.keys())
+                cids = [sc_map[s][1] for s in scales]
+                first_row = min(sc_map[s][0] for s in scales)
+                defects.append(
+                    {
+                        "rule": "DUAL_SCALE_SUPPORTED_CONFLICT",
+                        "severity": "CRITICAL",
+                        "file": rel,
+                        "row": first_row,
+                        "claims": cids,
+                        "detail": (
+                            f"Multiple standardization scales ({scales}) for '{root_stem}' ({ep_tok}) are "
+                            f"simultaneously marked SUPPORTED in '{rel}' ({cids}); only one primary scale may be SUPPORTED."
+                        ),
+                    }
+                )
+
+    # --- Part 2: Survival / BH Separation & Duplicate Equivalent Predictors ---
+    hr_col = next((low_map[k] for k in ("hr_firth", "hr", "hazard_ratio", "hr_cox") if k in low_map), None)
+    ci_hi_s = next((low_map[k] for k in ("ci_hi95", "ci_high95", "ci_upper", "ci_hi", "upper95") if k in low_map), None)
+    ci_lo_s = next((low_map[k] for k in ("ci_lo95", "ci_low95", "ci_lower", "ci_lo", "lower95") if k in low_map), None)
+    bh_cols = [
+        c for c in cols
+        if re.match(r"(?i)^(?:bh_fdr(?:_global|_byendpoint|_local)?|fdr(?:_global)?|q_value|padj)$", c)
+    ]
+    in_pool_col = next((low_map[k] for k in ("in_bh_pool", "bh_pool_included", "in_fdr_pool") if k in low_map), None)
+    pred_col = next((low_map[k] for k in ("predictor", "feature", "marker", "biomarker", "signature", "variable") if k in low_map), None)
+    p_surv_col = next((low_map[k] for k in ("p_firth", "p_value", "p_cox", "p_raw", "pval", "p") if k in low_map), None)
+
+    def _row_in_bh_pool(r: Dict[str, Any]) -> bool:
+        if in_pool_col:
+            v = str(r.get(in_pool_col) or "").strip().upper()
+            if v in {"FALSE", "F", "0", "NO", "N"}:
+                return False
+            if v in {"TRUE", "T", "1", "YES", "Y"}:
+                return True
+        for bc in bh_cols:
+            bv = _to_float(r.get(bc))
+            if bv is not None and 0.0 <= bv <= 1.0:
+                return True
+        return False
+
+    # (c) UNCONVERGED_SEPARATION_IN_BH_POOL
+    if hr_col and bh_cols and not cid_col:
+        for idx, r in enumerate(rows, start=2):
+            if not _row_in_bh_pool(r):
+                continue
+            hr_v = _to_float(r.get(hr_col))
+            if hr_v is None:
+                continue
+            lo_raw = str(r.get(ci_lo_s) or "").strip() if ci_lo_s else ""
+            hi_raw = str(r.get(ci_hi_s) or "").strip() if ci_hi_s else ""
+            lo_na = bool(ci_lo_s and (_to_float(lo_raw) is None or lo_raw.upper() in {"NA", "NAN", "INF", "-INF", ""}))
+            hi_na = bool(ci_hi_s and (_to_float(hi_raw) is None or hi_raw.upper() in {"NA", "NAN", "INF", "-INF", ""}))
+            if hr_v > 100.0 or lo_na or hi_na:
+                # Only trigger if BH_FDR is actually populated (or In_BH_Pool explicitly TRUE)
+                bh_vals = [(_to_float(r.get(bc)), bc) for bc in bh_cols if _to_float(r.get(bc)) is not None]
+                explicit_true = bool(in_pool_col and str(r.get(in_pool_col) or "").strip().upper() in {"TRUE", "T", "1", "YES"})
+                if explicit_true or bh_vals:
+                    pred_nm = str(r.get(pred_col) or f"row_{idx}").strip() if pred_col else f"row_{idx}"
+                    defects.append(
+                        {
+                            "rule": "UNCONVERGED_SEPARATION_IN_BH_POOL",
+                            "severity": "CRITICAL",
+                            "file": rel,
+                            "row": idx,
+                            "predictor": pred_nm,
+                            "detail": (
+                                f"Unconverged/separated model '{pred_nm}' (row {idx} in '{rel}': "
+                                f"{hr_col}={hr_v:.4g}, CI=[{lo_raw or '?'}, {hi_raw or '?'}]) "
+                                "remains inside the BH-FDR pool instead of being excluded (In_BH_Pool=FALSE / BH_FDR=NA)."
+                            ),
+                        }
+                    )
+
+    # (e) DUPLICATE_EQUIVALENT_PREDICTOR_IN_BH
+    if pred_col and p_surv_col and bh_cols and not cid_col:
+        grp_cols = [
+            low_map[k]
+            for k in ("cohort", "endpoint", "adjustment", "model", "model_spec", "stratum", "timepoint", "contrast", "specification", "stress_spec")
+            if k in low_map
+        ]
+        n_col_s = next((low_map[k] for k in ("n", "n_patients", "n_valid", "n_subjects") if k in low_map), None)
+        ev_col_s = next((low_map[k] for k in ("events", "n_events", "event_count") if k in low_map), None)
+        buckets: Dict[Tuple[str, ...], List[Tuple[int, str, float, str, str]]] = {}
+        for idx, r in enumerate(rows, start=2):
+            if not _row_in_bh_pool(r):
+                continue
+            pv = _to_float(r.get(p_surv_col))
+            if pv is None:
+                continue
+            pred_nm = str(r.get(pred_col) or "").strip()
+            if not pred_nm:
+                continue
+            # Also require explicit finite BH_FDR on this row
+            if not any(_to_float(r.get(bc)) is not None for bc in bh_cols):
+                continue
+            gkey = tuple(str(r.get(gc) or "").strip() for gc in grp_cols)
+            ns = str(r.get(n_col_s) or "").strip() if n_col_s else ""
+            es = str(r.get(ev_col_s) or "").strip() if ev_col_s else ""
+            buckets.setdefault(gkey, []).append((idx, pred_nm, pv, ns, es))
+
+        seen_alias_pairs: Set[Tuple[str, str]] = set()
+        for gkey, items in buckets.items():
+            if len(items) < 2:
+                continue
+            by_stem: Dict[str, List[Tuple[int, str, float, str, str]]] = {}
+            for item in items:
+                stem = _ALIAS_SUFFIX_RE.sub("", item[1]).lower()
+                by_stem.setdefault(stem, []).append(item)
+            for stem, grp in by_stem.items():
+                if len(grp) < 2:
+                    continue
+                names = sorted({x[1] for x in grp})
+                if len(names) < 2:
+                    continue
+                # Verify P-values match (within 1e-6) and N/Events match -> mathematically equivalent linear-scale predictors
+                p0 = grp[0][2]
+                if all(abs(x[2] - p0) <= 1e-6 and x[3] == grp[0][3] and x[4] == grp[0][4] for x in grp):
+                    pair_k = (names[0], names[1])
+                    if pair_k not in seen_alias_pairs:
+                        seen_alias_pairs.add(pair_k)
+                        defects.append(
+                            {
+                                "rule": "DUPLICATE_EQUIVALENT_PREDICTOR_IN_BH",
+                                "severity": "CRITICAL",
+                                "file": rel,
+                                "row": grp[0][0],
+                                "predictors": names,
+                                "detail": (
+                                    f"Linearly equivalent predictor aliases {names} (identical P={p0:.6g}) "
+                                    f"both enter the same BH-FDR pool in '{rel}' (inflating m and distorting q-values)."
+                                ),
+                            }
+                        )
+
+    return defects
 
 
 # ---------------------------------------------------------------------------
@@ -1253,16 +1599,41 @@ def audit_bio_tables(
                 (low_map[k] for k in ("evaluable_status", "status", "evaluable", "verdict", "panel_status", "coverage_status", "call") if k in low_map),
                 None,
             )
+            n_pres_c = next(
+                (low_map[k] for k in ("n_genes_present", "genes_present_n", "n_present", "present_count", "covered_n") if k in low_map),
+                None,
+            )
+            n_targ_c = next(
+                (low_map[k] for k in ("n_genes_target", "genes_target_n", "n_target", "target_count", "total_genes", "n_genes_total") if k in low_map),
+                None,
+            )
+            cov_c = next(
+                (low_map[k] for k in ("gene_coverage", "probe_coverage", "coverage") if k in low_map),
+                None,
+            )
             for idx, r in enumerate(rows, start=2):
                 ev_str = str(r.get(eval_c) or "").strip() if eval_c else ""
                 if ev_str and re.search(r"(?i)\b(?:not_evaluable|unevaluable|excluded|fail|failed|absent|missing)\b", ev_str):
                     continue
                 sig_nm = str(r.get(sig_col) or "").strip()
+                raw_miss = {t.strip().upper() for t in re.split(r"[,;|\s]+", str(r.get(miss_col) or "")) if t.strip()} if miss_col else set()
+                miss_set = {t for t in raw_miss if t not in {"NONE", "NA", "NAN", "-", ""}}
+                if not miss_set:
+                    full_cov = False
+                    if n_pres_c and n_targ_c:
+                        np_v = _to_float(r.get(n_pres_c))
+                        nt_v = _to_float(r.get(n_targ_c))
+                        if np_v is not None and nt_v is not None and nt_v > 0 and abs(np_v - nt_v) < 1e-6:
+                            full_cov = True
+                    if not full_cov and cov_c:
+                        m_cov = re.match(r"^\s*(\d+)\s*/\s*(\d+)\s*$", str(r.get(cov_c) or ""))
+                        if m_cov and int(m_cov.group(2)) > 0 and int(m_cov.group(1)) == int(m_cov.group(2)):
+                            full_cov = True
+                    if full_cov:
+                        continue
                 exact_epon, fam_epon = _extract_eponymous_genes_detailed(sig_nm)
                 if not exact_epon and not fam_epon:
                     continue
-                raw_miss = {t.strip().upper() for t in re.split(r"[,;|\s]+", str(r.get(miss_col) or "")) if t.strip()} if miss_col else set()
-                miss_set = {t for t in raw_miss if t not in {"NONE", "NA", "NAN", "-", ""}}
                 pres_set = {t.strip().upper() for t in re.split(r"[,;|\s]+", str(r.get(pres_col) or "")) if t.strip() and t.strip().upper() not in {"NONE", "NA", "NAN", "-"}} if pres_col else set()
                 epon_targets = set(exact_epon)
                 if fam_epon:
@@ -1385,6 +1756,10 @@ def audit_bio_tables(
                                 }
                             )
                             break
+
+        # --- Oracle v3.3.0: SMALL_N_ASYMPTOTIC_ZERO_P & LEDGER/SEPARATION INVARIANTS ---
+        defects.extend(audit_small_n_asymptotic_zero_p(rows, fields, rel))
+        defects.extend(audit_ledger_and_separation_invariants(rows, fields, rel, path=fp, project_dir=project_dir))
 
         # --- Oracle v3.2-G: META_K_LE3_WALD_WITHOUT_KNHA (CRITICAL) ---
         k_meta_col = next(
@@ -1722,13 +2097,20 @@ def audit_bio_code(
                         }
                     )
 
-        # --- Oracle 10 (v3.2): UNPARSED_EXCEL_COMMENTS_CLINICAL_DATA_LOSS & REGEX_BOUNDARY_TIMEPOINT_LEAK ---
+        # --- Oracle 10 (v3.2 & v3.3): L0 Excel intake, timepoint regex, map-fillna, survival NA/median, CR IPCW/CIF/OOF ---
         import forensics_ext
 
         for fx_hit in forensics_ext.scan_code_unparsed_excel_intake(fp, text):
             defects.append({**fx_hit, "file": rel})
         for fx_hit in forensics_ext.scan_regex_boundary_timepoint_leak(fp, text):
             defects.append({**fx_hit, "file": rel})
+        for fx_hit in forensics_ext.scan_code_p05_p95_mapped_to_ci95(fp, text):
+            defects.append({**fx_hit, "file": rel})
+        if fp.suffix.lower() == ".py":
+            for fx_hit in forensics_ext.scan_python_map_fillna_and_event_na(fp, text):
+                defects.append({**fx_hit, "file": rel})
+            for fx_hit in forensics_ext.scan_python_competing_risk_and_survival_median(fp, text):
+                defects.append({**fx_hit, "file": rel})
 
         # --- Oracle 11 (v3.2.1): CONDEMNED_QC_ARTIFACT_SMUGGLED_DOWNSTREAM (code + 2-step var indirection) ---
         if "# CONDEMNED_QC_EXCLUDED_VERIFIED:" not in text:

@@ -398,6 +398,13 @@ PUBLIC_JARGON_RULES: List[Tuple[str, re.Pattern[str]]] = [
     ("CLEAN_COHORT_INTERNAL", re.compile(r"\bClean[- ]?(?:[1-9]\d?)\b")),
     ("WAVE_INTERNAL", re.compile(r"\bWave\s+[1-9]\b", re.IGNORECASE)),
     ("SAP_VERSION_INTERNAL", re.compile(r"\bSAP\s+v\d+(?:\.\d+)?\b", re.IGNORECASE)),
+    # v3.3.0: Synced Chinese revision meta-prose firewall with Wenshu v3.5.0
+    ("REVISION_META_PROSE", re.compile(
+        r"(?:补齐[^\n。；，,]{0,24}列|将图例移至[^\n。；，,]{0,24}避免遮挡|图例移至[^\n。；，,]{0,24}避免遮挡|"
+        r"遗留特征|自正文移入|移出主图|排除出主图|移至\s*Extended\s*Data|严禁[^\n。；，,]{0,18}混轴|"
+        r"杜绝[^\n。；，,]{0,18}混轴|对角线置灰|严格限制横轴|诚实标明|诚实标为|诚实报告|诚实标示|"
+        r"透明披露|透明标注|正式降级|写死|回溯补齐)"
+    )),
 ]
 
 
@@ -1724,6 +1731,352 @@ def _export_ro_crate(
     return crate_meta_p, rocrate_validated
 
 
+# ---------------------------------------------------------------------------
+# v3.3.0: Active-Scope Resolution, Strict Monotonic DAG & Parity Audit
+# ---------------------------------------------------------------------------
+
+def _load_active_scope_config(
+    scope_arg: Optional[str],
+    bundle: Optional[Dict[str, Any]],
+    root: Path,
+) -> Dict[str, Any]:
+    """Load optional active_scope + immutable_legacy_archives from CLI JSON or bundle."""
+    out: Dict[str, Any] = {"active_scope": {}, "immutable_legacy_archives": []}
+    if isinstance(bundle, dict):
+        if isinstance(bundle.get("active_scope"), dict):
+            out["active_scope"] = dict(bundle["active_scope"])
+        if isinstance(bundle.get("immutable_legacy_archives"), list):
+            out["immutable_legacy_archives"] = list(bundle["immutable_legacy_archives"])
+    if scope_arg:
+        sp = Path(scope_arg)
+        if not sp.is_absolute():
+            sp = (root / sp).resolve()
+        if sp.is_file():
+            try:
+                raw = json.loads(sp.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    if isinstance(raw.get("active_scope"), dict):
+                        out["active_scope"].update(raw["active_scope"])
+                    if isinstance(raw.get("immutable_legacy_archives"), list):
+                        out["immutable_legacy_archives"] = list(raw["immutable_legacy_archives"])
+            except Exception:
+                pass
+    return out
+
+
+def _is_in_legacy_archives(p: Path, root: Path, legacy_entries: Sequence[Any]) -> bool:
+    if not legacy_entries:
+        return False
+    rp = p.resolve()
+    for ent in legacy_entries:
+        raw_p = ent.get("path") if isinstance(ent, dict) else ent
+        if not raw_p:
+            continue
+        lp = Path(str(raw_p))
+        if not lp.is_absolute():
+            lp = (root / lp).resolve()
+        else:
+            lp = lp.resolve()
+        if rp == lp:
+            return True
+        try:
+            rp.relative_to(lp)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def audit_parity_tables(
+    root: Path,
+    *,
+    manifest_path: Optional[Path] = None,
+    active_scope: Optional[Dict[str, Any]] = None,
+    sha256_file_fn: Optional[Callable[[Path], str]] = None,
+) -> List[Dict[str, Any]]:
+    """Verify all *_PARITY.tsv files referenced by manifest/00_governance have intact local SHA-256 assertions."""
+    defects: List[Dict[str, Any]] = []
+    if sha256_file_fn is None:
+        def _default_sha(fp: Path) -> str:
+            h = hashlib.sha256()
+            with open(fp, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+        sha256_file_fn = _default_sha
+
+    legacy_entries = (active_scope or {}).get("immutable_legacy_archives") or []
+    parity_files: List[Path] = []
+    manifest_rel_paths: List[str] = []
+    seen_p: Set[Path] = set()
+
+    if manifest_path is not None and manifest_path.is_file():
+        try:
+            with open(manifest_path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+                for r in csv.DictReader(fh, delimiter="\t"):
+                    rel_s = str(r.get("rel_path") or "").strip()
+                    if not rel_s:
+                        continue
+                    manifest_rel_paths.append(rel_s)
+                    if rel_s.upper().endswith("_PARITY.TSV"):
+                        cand = (root / rel_s).resolve()
+                        if cand.is_file() and cand not in seen_p and not _is_in_legacy_archives(cand, root, legacy_entries):
+                            seen_p.add(cand)
+                            parity_files.append(cand)
+        except OSError:
+            pass
+
+    gov_d = root / "00_governance"
+    if gov_d.is_dir():
+        for pf in sorted(gov_d.glob("*_PARITY.tsv")):
+            rpf = pf.resolve()
+            if rpf not in seen_p and not _is_in_legacy_archives(rpf, root, legacy_entries):
+                seen_p.add(rpf)
+                parity_files.append(rpf)
+
+    if not parity_files:
+        return defects
+
+    # Build quick basename -> resolved candidate paths index from manifest + common results dirs
+    by_name: Dict[str, List[Path]] = {}
+    for rel_s in manifest_rel_paths:
+        cand = (root / rel_s).resolve()
+        if cand.is_file():
+            by_name.setdefault(cand.name, []).append(cand)
+
+    for pf in parity_files:
+        try:
+            with open(pf, "r", encoding="utf-8", errors="replace", newline="") as fh:
+                reader = csv.DictReader(fh, delimiter="\t")
+                cols = list(reader.fieldnames or [])
+                rows = list(reader)
+        except OSError:
+            continue
+        if not cols or not rows:
+            continue
+        low_map = {c.lower(): c for c in cols}
+        status_col = next(
+            (low_map[k] for k in ("parity_status", "sha256_match", "status", "match_status") if k in low_map),
+            None,
+        )
+        local_path_col = next((low_map[k] for k in ("local_path", "rel_path", "path") if k in low_map), None)
+        fname_col = next((low_map[k] for k in ("filename", "file", "file_name") if k in low_map), None)
+        local_sha_cols = [c for c in cols if re.match(r"(?i)^local[a-z0-9_]*sha256$", c)]
+        if not local_sha_cols:
+            continue
+
+        rel_pf = _rel_label(pf, root)
+        for idx, r in enumerate(rows, start=2):
+            st_val = str(r.get(status_col) or "").strip().upper() if status_col else "MATCH"
+            if re.search(r"SUPERSEDED|ARCHIVED|RETIRED|WAIVED|MISMATCH|FAIL", st_val):
+                continue
+            if status_col and not re.search(r"(?:MATCH|PASS|TRUE|OK|VERIFIED|^1$)", st_val):
+                continue
+
+            fn_val = str(r.get(fname_col) or "").strip() if fname_col else ""
+            lp_val = str(r.get(local_path_col) or "").strip() if local_path_col else ""
+            for sha_c in local_sha_cols:
+                exp_sha = str(r.get(sha_c) or "").strip().lower()
+                if not _HEX64_RE.match(exp_sha):
+                    continue
+                target_disk: Optional[Path] = None
+                if lp_val and sha_c.lower() == "local_sha256":
+                    c_lp = Path(lp_val) if Path(lp_val).is_absolute() else (root / lp_val)
+                    if c_lp.is_file():
+                        target_disk = c_lp.resolve()
+                if target_disk is None and fn_val:
+                    cands = list(by_name.get(fn_val) or [])
+                    if not cands:
+                        # Fallback search in 05_trackB_cns_pipeline/results and 06_presentation_cns
+                        for sub_root_nm in ("05_trackB_cns_pipeline/results", "06_presentation_cns", "results", "derived_tables"):
+                            sr = root / sub_root_nm
+                            if sr.is_dir():
+                                for hit in sr.rglob(fn_val):
+                                    if hit.is_file():
+                                        cands.append(hit.resolve())
+                    if cands:
+                        low_sc = sha_c.lower()
+                        if "derived" in low_sc:
+                            pref = [c for c in cands if "derived" in c.as_posix().lower()]
+                            target_disk = pref[0] if pref else cands[0]
+                        elif "addon" in low_sc:
+                            pref = [c for c in cands if "addon" in c.as_posix().lower()]
+                            target_disk = pref[0] if pref else cands[0]
+                        elif len(cands) == 1:
+                            target_disk = cands[0]
+                        else:
+                            # Prefer exact match if any candidate matches; else first non-archive candidate
+                            non_arch = [c for c in cands if "archive" not in c.as_posix().lower()]
+                            target_disk = non_arch[0] if non_arch else cands[0]
+                if target_disk is not None and target_disk.is_file():
+                    actual_sha = sha256_file_fn(target_disk).lower()
+                    if actual_sha != exp_sha:
+                        defects.append(
+                            {
+                                "rule": "STALE_PARITY_ASSERTION",
+                                "severity": "CRITICAL",
+                                "file": rel_pf,
+                                "row": idx,
+                                "column": sha_c,
+                                "target_file": _rel_label(target_disk, root),
+                                "detail": (
+                                    f"Parity table '{rel_pf}' row {idx} ({sha_c}) asserts status='{st_val}' "
+                                    f"with SHA {exp_sha[:12]}.. but on-disk '{_rel_label(target_disk, root)}' "
+                                    f"is {actual_sha[:12]}..; update parity hash or mark SUPERSEDED_BY_LOCAL_*."
+                                ),
+                            }
+                        )
+    return defects
+
+
+def _artifact_timestamp(path: Path) -> float:
+    """Return created_at_utc epoch for JSON governance artifacts if present, else file mtime."""
+    if path.suffix.lower() == ".json":
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and obj.get("created_at_utc"):
+                ts = _parse_iso_utc_ts(str(obj.get("created_at_utc")))
+                if ts is not None:
+                    return ts
+        except Exception:
+            pass
+    return path.stat().st_mtime
+
+
+def _max_dir_mtime(d: Path, suffixes: Set[str]) -> Optional[Tuple[float, str]]:
+    if not d.is_dir():
+        return None
+    best_ts: Optional[float] = None
+    best_nm = ""
+    for f in d.rglob("*"):
+        if not f.is_file() or f.suffix.lower() not in suffixes:
+            continue
+        mt = f.stat().st_mtime
+        if best_ts is None or mt > best_ts:
+            best_ts = mt
+            best_nm = f.name
+    return (best_ts, best_nm) if best_ts is not None else None
+
+
+def audit_monotonic_dag(
+    root: Path,
+    *,
+    bundle_path: Path,
+    bundle_obj: Dict[str, Any],
+    ledger_path: Optional[Path] = None,
+    manifest_path: Optional[Path] = None,
+    ship_gate_path: Optional[Path] = None,
+    active_scope: Optional[Dict[str, Any]] = None,
+    tol_sec: float = 5.0,
+) -> List[Dict[str, Any]]:
+    """Enforce strict monotonic build DAG timestamps across active pipeline/governance stages."""
+    defects: List[Dict[str, Any]] = []
+    scope = (active_scope or {}).get("active_scope") or {}
+    if not isinstance(scope, dict):
+        scope = {}
+
+    # Stage order: 0 derived_tables -> 1 claims_ledger -> 2 plates -> 3 notes ->
+    # 4 entailment_pairs -> 5 entailment_audit -> 6 audits -> 7 frozen_manifest -> 8 evidence_bundle -> 9 ship_gate
+    stages: List[Tuple[int, str, float, str]] = []
+
+    def _resolve_opt(val: Any) -> Optional[Path]:
+        if not val:
+            return None
+        p = Path(str(val))
+        return p.resolve() if p.is_absolute() else (root / p).resolve()
+
+    # Only run full 10-stage directory discovery when active_scope explicitly declares stages
+    # OR when version-matched governance artifacts exist alongside the bundle.
+    if scope.get("derived_tables_dir"):
+        dt_d = _resolve_opt(scope.get("derived_tables_dir"))
+        if dt_d:
+            mx = _max_dir_mtime(dt_d, {".tsv", ".csv"})
+            if mx:
+                stages.append((0, "derived_tables", mx[0], mx[1]))
+
+    if ledger_path is not None and ledger_path.is_file():
+        stages.append((1, "claims_ledger", ledger_path.stat().st_mtime, ledger_path.name))
+
+    if scope.get("figures_dir"):
+        fg_d = _resolve_opt(scope.get("figures_dir"))
+        if fg_d:
+            mx = _max_dir_mtime(fg_d, {".png", ".pdf"})
+            if mx:
+                stages.append((2, "plates", mx[0], mx[1]))
+
+    if scope.get("notes_dir"):
+        nt_d = _resolve_opt(scope.get("notes_dir"))
+        if nt_d:
+            mx = _max_dir_mtime(nt_d, {".txt", ".md"})
+            if mx:
+                stages.append((3, "notes", mx[0], mx[1]))
+
+    if scope.get("entailment_pairs"):
+        ep_p = _resolve_opt(scope.get("entailment_pairs"))
+        if ep_p and ep_p.is_file():
+            stages.append((4, "entailment_pairs", _artifact_timestamp(ep_p), ep_p.name))
+
+    if scope.get("entailment_audit"):
+        ea_p = _resolve_opt(scope.get("entailment_audit"))
+        if ea_p and ea_p.is_file():
+            stages.append((5, "entailment_audit", _artifact_timestamp(ea_p), ea_p.name))
+
+    audit_paths = scope.get("audit_reports") or []
+    if isinstance(audit_paths, list):
+        audit_ts_items: List[Tuple[float, str]] = []
+        for ap in audit_paths:
+            ap_p = _resolve_opt(ap)
+            if ap_p and ap_p.is_file():
+                audit_ts_items.append((_artifact_timestamp(ap_p), ap_p.name))
+        if audit_ts_items:
+            # Check earliest audit report against upstream stages AND latest audit against downstream
+            earliest_a = min(audit_ts_items, key=lambda x: x[0])
+            stages.append((6, "audit_reports", earliest_a[0], earliest_a[1]))
+
+    if manifest_path is not None and manifest_path.is_file():
+        stages.append((7, "frozen_manifest", manifest_path.stat().st_mtime, manifest_path.name))
+
+    if bundle_path.is_file():
+        stages.append((8, "evidence_bundle", _artifact_timestamp(bundle_path), bundle_path.name))
+
+    if ship_gate_path is not None and ship_gate_path.is_file():
+        stages.append((9, "ship_gate", _artifact_timestamp(ship_gate_path), ship_gate_path.name))
+
+    # Only check pairwise ordering when explicit active_scope is supplied OR for core governance chain
+    # (claims_ledger <= frozen_manifest <= evidence_bundle <= ship_gate) when timestamps diverge > tol_sec
+    check_full = bool(scope)
+    for i in range(len(stages)):
+        idx_i, nm_i, ts_i, file_i = stages[i]
+        for j in range(i + 1, len(stages)):
+            idx_j, nm_j, ts_j, file_j = stages[j]
+            if not check_full:
+                # Without explicit active_scope, still enforce audit/bundle/ship_gate monotonicity
+                if (nm_i, nm_j) not in {
+                    ("claims_ledger", "evidence_bundle"),
+                    ("frozen_manifest", "evidence_bundle"),
+                    ("evidence_bundle", "ship_gate"),
+                    ("claims_ledger", "ship_gate"),
+                }:
+                    continue
+            if ts_j < ts_i - float(tol_sec):
+                defects.append(
+                    {
+                        "rule": "STALE_AUDIT_BEFORE_ARTIFACT",
+                        "severity": "CRITICAL",
+                        "file": file_j,
+                        "upstream_stage": nm_i,
+                        "downstream_stage": nm_j,
+                        "upstream_file": file_i,
+                        "delta_seconds": round(ts_i - ts_j, 2),
+                        "detail": (
+                            f"Monotonic DAG violation: downstream '{nm_j}' ({file_j}) predates upstream "
+                            f"'{nm_i}' ({file_i}) by {ts_i - ts_j:.1f}s (> {tol_sec:.1f}s tolerance)."
+                        ),
+                    }
+                )
+    return defects
+
+
 def cmd_export_evidence_pack(
     args: argparse.Namespace,
     *,
@@ -1733,7 +2086,7 @@ def cmd_export_evidence_pack(
     to_float: Callable[[Any], Optional[float]],
     sha256_file: Callable[[Path], str],
     verify_freeze_manifest: Callable[[Path, Path], Dict[str, Any]],
-    version: str = "3.2.2",
+    version: str = "3.3.0",
 ) -> int:
     proj = Path(args.project_dir).resolve()
     ledger_p = Path(args.ledger).resolve() if args.ledger else (proj / "00_governance" / "CLAIMS_LEDGER.tsv").resolve()
@@ -2229,6 +2582,8 @@ def cmd_export_evidence_pack(
         "negative_and_null_findings": null_findings,
         "verdict_certificates": verdict_certs,
     }
+    if frozen_manifest_sha256 and frozen_p.exists():
+        payload["frozen_manifest_path"] = _rel_label(frozen_p, proj)
 
     if confounder_stress_block is not None:
         payload["confounder_stress"] = confounder_stress_block
@@ -2404,17 +2759,56 @@ def cmd_verify_evidence_binding(
             if db_p.exists():
                 world_model.ingest_defect_tickets(db_p, dt_obj)
 
+    scope_cfg_obj = _load_active_scope_config(getattr(args, "active_scope_config", None), bundle, root)
+    legacy_archives = scope_cfg_obj.get("immutable_legacy_archives") or []
+
     ledger_p = Path(args.ledger).resolve() if args.ledger else (root / "00_governance" / "CLAIMS_LEDGER.tsv").resolve()
     if not ledger_p.exists():
         defects.append({"rule": "CLAIMS_LEDGER_MISSING", "detail": _rel_label(ledger_p, root)})
-    elif sha256_file(ledger_p).lower() != str(bundle.get("claims_ledger_sha256") or "").lower():
-        defects.append({"rule": "CLAIMS_LEDGER_SHA256_MISMATCH", "detail": "On-disk CLAIMS_LEDGER.tsv diverges from signed evidence bundle"})
+    else:
+        if sha256_file(ledger_p).lower() != str(bundle.get("claims_ledger_sha256") or "").lower():
+            defects.append({"rule": "CLAIMS_LEDGER_SHA256_MISMATCH", "detail": "On-disk CLAIMS_LEDGER.tsv diverges from signed evidence bundle"})
+        # v3.3.0: Enforce ledger SUPPORTED/FDR/dual-scale/P05-P95 invariants on verified ledger
+        try:
+            import bio_oracles as _bo_v33
+            l_fields, l_rows = _bo_v33._read_delimited(ledger_p)
+            if l_fields and l_rows:
+                defects.extend(
+                    _bo_v33.audit_ledger_and_separation_invariants(
+                        l_rows, l_fields, _rel_label(ledger_p, root), path=ledger_p, project_dir=root
+                    )
+                )
+        except Exception:
+            pass
 
+    frz_p: Optional[Path] = None
     frz_sha = str(bundle.get("frozen_manifest_sha256") or "").strip().lower()
     if frz_sha:
-        frz_p = (root / "00_governance" / "FROZEN_MANIFEST.tsv").resolve()
-        if not frz_p.exists() or sha256_file(frz_p).lower() != frz_sha:
-            defects.append({"rule": "FROZEN_MANIFEST_SHA256_MISMATCH", "detail": "On-disk FROZEN_MANIFEST.tsv missing or diverges from signed bundle"})
+        # v3.3.0: Resolve frozen manifest cleanly via --frozen-manifest > (.tsv --manifest) > bundle.frozen_manifest_path > active_scope > default > SHA match
+        cli_frz = getattr(args, "frozen_manifest", None)
+        cli_man_raw = getattr(args, "manifest", None)
+        if not cli_frz and cli_man_raw and str(cli_man_raw).lower().endswith(".tsv"):
+            cli_frz = cli_man_raw
+        if cli_frz:
+            frz_p = Path(cli_frz).resolve() if Path(cli_frz).is_absolute() else (root / cli_frz).resolve()
+        elif bundle.get("frozen_manifest_path"):
+            frz_p = _resolve_under_root(str(bundle["frozen_manifest_path"]), root)
+        elif (scope_cfg_obj.get("active_scope") or {}).get("frozen_manifest"):
+            frz_p = _resolve_under_root(str(scope_cfg_obj["active_scope"]["frozen_manifest"]), root)
+        else:
+            frz_p = (root / "00_governance" / "FROZEN_MANIFEST.tsv").resolve()
+            if (not frz_p.exists()) or sha256_file(frz_p).lower() != frz_sha:
+                gov_d_m = root / "00_governance"
+                if gov_d_m.is_dir():
+                    for cand_m in sorted(gov_d_m.glob("FROZEN_MANIFEST*.tsv")):
+                        if cand_m.is_file() and sha256_file(cand_m).lower() == frz_sha:
+                            frz_p = cand_m.resolve()
+                            break
+        if frz_p is None or not frz_p.exists() or sha256_file(frz_p).lower() != frz_sha:
+            defects.append({
+                "rule": "FROZEN_MANIFEST_SHA256_MISMATCH",
+                "detail": f"On-disk frozen manifest ({_rel_label(frz_p, root) if frz_p else 'FROZEN_MANIFEST.tsv'}) missing or diverges from signed bundle",
+            })
 
     da_sha = str(bundle.get("design_audit_sha256") or "").strip().lower()
     if da_sha:
@@ -2854,13 +3248,50 @@ def cmd_verify_evidence_binding(
                     }
                 )
 
-    # v3.2.0 Auto-check any *ASSAY_LOCK*.json in 00_governance/ for formula parity / landmark collapse
+    # v3.2.0 / v3.3.0: Auto-check active *ASSAY_LOCK*.json in 00_governance/ (isolating immutable legacy archives)
     gov_lock_dir = root / "00_governance"
+    active_lock_spec = (scope_cfg_obj.get("active_scope") or {}).get("assay_lock")
+    bundle_lock_file_sha = str(bundle.get("assay_lock_file_sha256") or bundle.get("assay_lock_sha256") or "").strip().lower()
     if gov_lock_dir.exists():
-        for lp_cand in sorted(gov_lock_dir.glob("*ASSAY_LOCK*.json")):
-            if re.search(r"(?i)(?:receipt|verify)\.json$", lp_cand.name):
-                continue
+        lock_cands: List[Path] = []
+        if active_lock_spec:
+            alp = _resolve_under_root(str(active_lock_spec), root)
+            if alp.is_file():
+                lock_cands = [alp]
+        else:
+            all_locks = [
+                lp_c for lp_c in sorted(gov_lock_dir.glob("*ASSAY_LOCK*.json"))
+                if not re.search(r"(?i)(?:receipt|verify)\.json$", lp_c.name)
+                and not _is_in_legacy_archives(lp_c, root, legacy_archives)
+            ]
+            if bundle_lock_file_sha and len(all_locks) > 1:
+                matched_locks = [lp_c for lp_c in all_locks if sha256_file(lp_c).lower() == bundle_lock_file_sha]
+                lock_cands = matched_locks if matched_locks else all_locks
+            else:
+                lock_cands = all_locks
+        for lp_cand in lock_cands:
             defects.extend(audit_locked_formula_parity(root, lp_cand, target_dir=root, results_dir=root))
+
+    # v3.3.0: STRICT_MONOTONIC_DAG_AND_PARITY_VERIFY
+    sg_for_dag: Optional[Path] = None
+    if ship_gate_arg:
+        sg_for_dag = Path(ship_gate_arg).resolve()
+    elif verified_ship_gate_meta.get("ship_gate_path"):
+        sg_for_dag = _resolve_under_root(verified_ship_gate_meta["ship_gate_path"], root)
+    defects.extend(
+        audit_parity_tables(root, manifest_path=frz_p, active_scope=scope_cfg_obj, sha256_file_fn=sha256_file)
+    )
+    defects.extend(
+        audit_monotonic_dag(
+            root,
+            bundle_path=bundle_p,
+            bundle_obj=bundle,
+            ledger_path=ledger_p if ledger_p.exists() else None,
+            manifest_path=frz_p,
+            ship_gate_path=sg_for_dag,
+            active_scope=scope_cfg_obj,
+        )
+    )
 
     # P10 Pre-Compute FORMULA_AND_DESIGN_CARD.json Gate
     design_card_author_fp = ""
