@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 try:
@@ -382,6 +383,47 @@ def _map_rscript_token(tok: str, text: str) -> Tuple[str, str]:
     return "OP", text
 
 
+_RSCRIPT_BATCH_DUMPER = (
+    "a <- commandArgs(trailingOnly=TRUE); "
+    "paths <- readLines(a[1], warn=FALSE, encoding='UTF-8'); "
+    "bs <- intToUtf8(92L); nl <- intToUtf8(10L); tb <- intToUtf8(9L); cr <- intToUtf8(13L); "
+    "for (i in seq_along(paths)) {"
+    "cat(paste0('__GEWU_FILE_BEGIN__', tb, i, nl)); "
+    "tryCatch({"
+    "p <- parse(file=paths[i], keep.source=TRUE); "
+    "d <- getParseData(p, includeText=TRUE); "
+    "t <- d[d$terminal, c('line1','col1','token','text')]; "
+    "if (nrow(t) > 0) {"
+    "e <- gsub(bs, paste0(bs, bs), t$text, fixed=TRUE); "
+    "e <- gsub(nl, paste0(bs, 'n'), e, fixed=TRUE); "
+    "e <- gsub(cr, '', e, fixed=TRUE); "
+    "e <- gsub(tb, paste0(bs, 't'), e, fixed=TRUE); "
+    "cat(paste(t$line1, t$col1, t$token, e, sep=tb), sep=nl)"
+    "}"
+    "}, error=function(e) {"
+    "cat(paste0('__GEWU_FILE_ERR__', tb, i, tb, conditionMessage(e), nl))"
+    "}); "
+    "cat(paste0('__GEWU_FILE_END__', tb, i, nl))"
+    "}"
+)
+
+
+def _parse_rscript_token_line(raw_ln: str, out_tokens: List[RToken]) -> None:
+    parts = raw_ln.split("\t", 3)
+    if len(parts) < 4:
+        return
+    line1 = int(parts[0])
+    col1 = int(parts[1])
+    rtok = parts[2]
+    txt = parts[3].replace(r"\t", "\t").replace(r"\n", "\n").replace(r"\\", "\\")
+    if rtok == "LBB":
+        out_tokens.append(RToken(line=line1, col=col1, kind="LBRACKET", text="["))
+        out_tokens.append(RToken(line=line1, col=col1 + 1, kind="LBRACKET", text="["))
+    else:
+        kind, norm_txt = _map_rscript_token(rtok, txt)
+        out_tokens.append(RToken(line=line1, col=col1, kind=kind, text=norm_txt))
+
+
 def _tokenize_rscript(path: Path) -> Tuple[List[RToken], Optional[str]]:
     rscript_bin = shutil.which("Rscript")
     if not rscript_bin:
@@ -402,20 +444,91 @@ def _tokenize_rscript(path: Path) -> Tuple[List[RToken], Optional[str]]:
     for raw_ln in proc.stdout.splitlines():
         if not raw_ln:
             continue
-        parts = raw_ln.split("\t", 3)
-        if len(parts) < 4:
-            continue
-        line1 = int(parts[0])
-        col1 = int(parts[1])
-        rtok = parts[2]
-        txt = parts[3].replace(r"\t", "\t").replace(r"\n", "\n").replace(r"\\", "\\")
-        if rtok == "LBB":
-            tokens.append(RToken(line=line1, col=col1, kind="LBRACKET", text="["))
-            tokens.append(RToken(line=line1, col=col1 + 1, kind="LBRACKET", text="["))
-        else:
-            kind, norm_txt = _map_rscript_token(rtok, txt)
-            tokens.append(RToken(line=line1, col=col1, kind=kind, text=norm_txt))
+        _parse_rscript_token_line(raw_ln, tokens)
     return tokens, None
+
+
+def tokenize_rscript_batch(
+    paths: Sequence[Path],
+    *,
+    chunk_size: int = 200,
+) -> Dict[Path, Tuple[List[RToken], Optional[str]]]:
+    """Parse multiple R files in a single batched `Rscript --vanilla` invocation per chunk."""
+    rscript_bin = shutil.which("Rscript")
+    if not rscript_bin:
+        raise RuntimeError("Rscript binary not found on PATH")
+    unique_paths = list(dict.fromkeys(paths))
+    results: Dict[Path, Tuple[List[RToken], Optional[str]]] = {}
+    if not unique_paths:
+        return results
+
+    step = max(1, int(chunk_size))
+    for start in range(0, len(unique_paths), step):
+        chunk = unique_paths[start : start + step]
+        manifest_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                suffix=".txt",
+                delete=False,
+            ) as tf:
+                manifest_path = Path(tf.name)
+                tf.write("\n".join(str(p) for p in chunk) + "\n")
+            proc = subprocess.run(
+                [rscript_bin, "--vanilla", "-e", _RSCRIPT_BATCH_DUMPER, str(manifest_path)],
+                capture_output=True,
+                text=True,
+                timeout=max(60, 3 * len(chunk)),
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"Batch Rscript exited {proc.returncode}: {proc.stderr.strip()}")
+
+            cur_idx: Optional[int] = None
+            cur_tokens: List[RToken] = []
+            cur_err_lines: Optional[List[str]] = None
+            for raw_ln in proc.stdout.splitlines():
+                if raw_ln.startswith("__GEWU_FILE_BEGIN__\t"):
+                    idx_s = raw_ln.split("\t", 1)[1].strip()
+                    cur_idx = int(idx_s)
+                    cur_tokens = []
+                    cur_err_lines = None
+                elif raw_ln.startswith("__GEWU_FILE_END__\t"):
+                    idx_s = raw_ln.split("\t", 1)[1].strip()
+                    end_idx = int(idx_s)
+                    if cur_idx == end_idx and 1 <= end_idx <= len(chunk):
+                        p_obj = chunk[end_idx - 1]
+                        if cur_err_lines is not None:
+                            err_msg = "\n".join(cur_err_lines).strip() or proc.stderr.strip()
+                            results[p_obj] = ([], err_msg)
+                        else:
+                            results[p_obj] = (cur_tokens, None)
+                    cur_idx = None
+                    cur_tokens = []
+                    cur_err_lines = None
+                elif cur_idx is not None:
+                    if raw_ln.startswith("__GEWU_FILE_ERR__\t"):
+                        err_parts = raw_ln.split("\t", 2)
+                        first_msg = err_parts[2] if len(err_parts) >= 3 else ""
+                        cur_err_lines = [first_msg]
+                    elif cur_err_lines is not None:
+                        cur_err_lines.append(raw_ln)
+                    elif raw_ln:
+                        _parse_rscript_token_line(raw_ln, cur_tokens)
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+            pass
+        finally:
+            if manifest_path is not None:
+                try:
+                    manifest_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        # Fallback per-file for any chunk entry missing from batch output
+        for p_obj in chunk:
+            if p_obj not in results:
+                results[p_obj] = _tokenize_rscript(p_obj)
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -908,8 +1021,12 @@ def scan_r_file(
     strict: bool = False,
     r_parser: str = "auto",
     design_audit: Optional[Dict[str, Any]] = None,
+    preparsed: Optional[Tuple[List[RToken], str, Optional[str]]] = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
-    tokens, engine_used, syntax_err = parse_r_tokens(path, text, r_parser=r_parser)
+    if preparsed is not None:
+        tokens, engine_used, syntax_err = preparsed
+    else:
+        tokens, engine_used, syntax_err = parse_r_tokens(path, text, r_parser=r_parser)
     findings: List[Dict[str, Any]] = []
     if syntax_err:
         findings.append(
@@ -2243,6 +2360,63 @@ def scan_r_file(
                     }
                 )
                 break
+
+    # v3.3.1: FINEGRAY_MISSING_CLUSTER_ID (CRITICAL)
+    if "# FINEGRAY_CLUSTER_VERIFIED:" not in comment_text:
+        has_finegray_call = any(c.name == "finegray" for c in calls) or bool(re.search(r"\bfinegray\s*\(", code_joined))
+        fg_data_vars: Set[str] = set()
+        for a in assigns:
+            if re.search(r"\bfinegray\s*\(", _tokens_text(a.rhs_tokens)):
+                fg_data_vars.add(a.target)
+        claims_robust_se = bool(re.search(r"(?:\bRobust_SE\b|\brobust_se\b)", code_joined))
+        for c in calls:
+            if c.name != "coxph":
+                continue
+            call_txt = _tokens_text(c.raw_tokens)
+            has_cluster = (
+                ("cluster" in c.kwargs)
+                or ("id" in c.kwargs)
+                or bool(re.search(r"\bcluster\s*\(", call_txt))
+            )
+            data_txt = _tokens_text(c.kwargs.get("data", []))
+            uses_fgwt = bool(re.search(r"\bweights?\s*=\s*[^\s,)]*fgwt\b", call_txt, re.IGNORECASE))
+            uses_fg_cols = bool(re.search(r"\b(?:fgstart|fgstop|fgstat|fgwt)\b", call_txt))
+            uses_fg_var = any(re.search(rf"\b{re.escape(v)}\b", data_txt) for v in fg_data_vars) if fg_data_vars else False
+            is_fg_cox = uses_fgwt or (has_finegray_call and (uses_fg_cols or uses_fg_var or "weights" in c.kwargs or "weight" in c.kwargs))
+            if is_fg_cox and not has_cluster:
+                robust_note = (
+                    " (and reports Robust_SE without patient-level clustering)"
+                    if claims_robust_se
+                    else ""
+                )
+                findings.append(
+                    {
+                        "file": str(path),
+                        "line": c.line,
+                        "rule": "FINEGRAY_MISSING_CLUSTER_ID",
+                        "severity": "CRITICAL",
+                        "detail": (
+                            f"Line {c.line} fits Fine-Gray coxph(..., weights=fgwt) without cluster=<id> or id=<id> "
+                            f"patient-level robust variance clustering{robust_note}; split Fine-Gray intervals "
+                            "require subject clustering (pass cluster=<patient_id> or id=<patient_id>)."
+                        ),
+                    }
+                )
+            elif not is_fg_cox and not has_cluster and claims_robust_se:
+                has_robust_flag = bool(re.search(r"\brobust\s*=\s*(?:TRUE|T)\b", call_txt))
+                if not has_robust_flag:
+                    findings.append(
+                        {
+                            "file": str(path),
+                            "line": c.line,
+                            "rule": "FINEGRAY_MISSING_CLUSTER_ID",
+                            "severity": "CRITICAL",
+                            "detail": (
+                                f"Line {c.line} outputs Robust_SE from coxph() without cluster=/id= clustering "
+                                "or robust=TRUE variance estimation."
+                            ),
+                        }
+                    )
 
     # P10-R5: INVALID_STOUFFER_ON_FISHER_Z
     if "# PRECISION_WEIGHTED_META_VERIFIED:" not in comment_text:

@@ -398,14 +398,20 @@ PUBLIC_JARGON_RULES: List[Tuple[str, re.Pattern[str]]] = [
     ("CLEAN_COHORT_INTERNAL", re.compile(r"\bClean[- ]?(?:[1-9]\d?)\b")),
     ("WAVE_INTERNAL", re.compile(r"\bWave\s+[1-9]\b", re.IGNORECASE)),
     ("SAP_VERSION_INTERNAL", re.compile(r"\bSAP\s+v\d+(?:\.\d+)?\b", re.IGNORECASE)),
-    # v3.3.0: Synced Chinese revision meta-prose firewall with Wenshu v3.5.0
+    # v3.3.1: Synced Chinese revision meta-prose firewall with Wenshu v3.5.1
     ("REVISION_META_PROSE", re.compile(
-        r"(?:补齐[^\n。；，,]{0,24}列|将图例移至[^\n。；，,]{0,24}避免遮挡|图例移至[^\n。；，,]{0,24}避免遮挡|"
+        r"(?:补齐[^\n。；，,]{0,24}列|增补[^\n。；，,]{0,24}列|将图例移至[^\n。；，,]{0,24}避免遮挡|图例移至[^\n。；，,]{0,24}避免遮挡|"
         r"遗留特征|自正文移入|移出主图|排除出主图|移至\s*Extended\s*Data|严禁[^\n。；，,]{0,18}混轴|"
         r"杜绝[^\n。；，,]{0,18}混轴|对角线置灰|严格限制横轴|诚实标明|诚实标为|诚实报告|诚实标示|"
-        r"透明披露|透明标注|正式降级|写死|回溯补齐)"
+        r"透明披露|透明标注|正式降级|写死|回溯补齐|"
+        r"密码学锁定|基于修正洁净表|完整独立全量重算|敏感性审计表|直接动态读取|降级排除|另注上游微态表)"
     )),
 ]
+
+_FINANCIAL_RECEIPT_CTX_RE = re.compile(
+    r"(?:报销|发票|费用|付款|缴费|支付|金额|财务|收费|门诊|住院|人民币|港币|美元|元|HKD|USD|RMB)",
+    re.IGNORECASE,
+)
 
 
 def scan_public_jargon_lines(lines: Sequence[str], rel_label: str) -> List[Dict[str, Any]]:
@@ -429,6 +435,24 @@ def scan_public_jargon_lines(lines: Sequence[str], rel_label: str) -> List[Dict[
                         "match": m.group(0),
                     }
                 )
+        for m in re.finditer(r"收据", line):
+            span = (m.start(), m.end())
+            if span in seen_spans:
+                continue
+            win = line[max(0, m.start() - 18) : min(len(line), m.end() + 18)]
+            if _FINANCIAL_RECEIPT_CTX_RE.search(win):
+                continue
+            seen_spans.add(span)
+            hits.append(
+                {
+                    "file": rel_label,
+                    "line": line_no,
+                    "rule": "PUBLIC_INTERNAL_JARGON_LEAK",
+                    "severity": "HIGH",
+                    "token_tag": "REVISION_META_PROSE",
+                    "match": m.group(0),
+                }
+            )
     return hits
 
 
@@ -547,6 +571,7 @@ def audit_locked_formula_parity(
     discovery_script_path: Optional[Path] = None,
     results_dir: Optional[Path] = None,
     target_dir: Optional[Path] = None,
+    legacy_archives: Optional[Sequence[Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Verify locked assay/formula JSON is non-collapsed, matches discovery term/scaling parity, and holds on landmark."""
     defects: List[Dict[str, Any]] = []
@@ -580,6 +605,13 @@ def audit_locked_formula_parity(
     # Skip non-model receipt dicts that only store hashes
     if obj.get("schema_version") and "receipt" in str(obj.get("schema_version")).lower():
         return defects
+
+    # v3.3.1: IFN-inducible housekeeping gene (B2M) on IFN/ISG assay guard
+    try:
+        import bio_oracles as _bo_hkg
+        defects.extend(_bo_hkg.audit_ifn_inducible_hkg_on_isg_assay(lp, obj))
+    except Exception:
+        pass
 
     # 1. Structural collapse checks
     f_spec = str(obj.get("formula_spec") or obj.get("formula") or "").strip()
@@ -810,6 +842,8 @@ def audit_locked_formula_parity(
                     if not (fn.endswith(".py") or fn.endswith(".R") or fn.endswith(".r")):
                         continue
                     fp_sc = Path(cur_s) / fn
+                    if legacy_archives and _is_in_legacy_archives(fp_sc, proj, legacy_archives):
+                        continue
                     try:
                         sc_t = fp_sc.read_text(encoding="utf-8", errors="replace")
                     except OSError:
@@ -1787,6 +1821,193 @@ def _is_in_legacy_archives(p: Path, root: Path, legacy_entries: Sequence[Any]) -
     return False
 
 
+def _path_is_within_or_equal(child: Path, parent: Path) -> bool:
+    c = child.resolve()
+    p = parent.resolve()
+    if c == p:
+        return True
+    try:
+        c.relative_to(p)
+        return True
+    except ValueError:
+        return False
+
+
+def load_and_validate_active_scope_for_audit(
+    scope_arg: Optional[str],
+    root: Path,
+    *,
+    bundle: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Load active_scope_config and validate immutable_legacy_archives (overlap, SHA-256, mtime anti-cheat)."""
+    root_r = Path(root).resolve()
+    out: Dict[str, Any] = {
+        "configured": False,
+        "active_scope": {},
+        "immutable_legacy_archives": [],
+        "verified_legacy_archives": [],
+        "archive_cutoff_utc": "",
+    }
+    findings: List[Dict[str, Any]] = []
+
+    if isinstance(bundle, dict):
+        if isinstance(bundle.get("active_scope"), dict):
+            out["active_scope"] = dict(bundle["active_scope"])
+            out["configured"] = True
+        if isinstance(bundle.get("immutable_legacy_archives"), list):
+            out["immutable_legacy_archives"] = list(bundle["immutable_legacy_archives"])
+            out["configured"] = True
+        if bundle.get("archive_cutoff_utc"):
+            out["archive_cutoff_utc"] = str(bundle["archive_cutoff_utc"])
+
+    if scope_arg:
+        sp = Path(scope_arg)
+        if not sp.is_absolute():
+            sp = (root_r / sp).resolve()
+        else:
+            sp = sp.resolve()
+        if not sp.is_file():
+            findings.append(
+                {
+                    "rule": "INVALID_ACTIVE_SCOPE_CONFIG",
+                    "severity": "CRITICAL",
+                    "file": str(scope_arg),
+                    "line": 1,
+                    "detail": f"Active scope config not found: {scope_arg}",
+                }
+            )
+            return out, findings
+        try:
+            raw = json.loads(sp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            findings.append(
+                {
+                    "rule": "INVALID_ACTIVE_SCOPE_CONFIG",
+                    "severity": "CRITICAL",
+                    "file": sp.name,
+                    "line": 1,
+                    "detail": f"Invalid JSON in active scope config '{sp.name}': {exc}",
+                }
+            )
+            return out, findings
+        if isinstance(raw, dict):
+            if isinstance(raw.get("active_scope"), dict):
+                out["active_scope"].update(raw["active_scope"])
+            if isinstance(raw.get("immutable_legacy_archives"), list):
+                out["immutable_legacy_archives"] = list(raw["immutable_legacy_archives"])
+            if raw.get("archive_cutoff_utc"):
+                out["archive_cutoff_utc"] = str(raw["archive_cutoff_utc"])
+            out["configured"] = True
+
+    if not out["configured"]:
+        return out, findings
+
+    act = out["active_scope"]
+    active_paths: List[Path] = []
+    for k in ("code_dirs", "results_dirs"):
+        for item in (act.get(k) or []):
+            if item:
+                active_paths.append(_resolve_under_root(str(item), root_r))
+    for k in (
+        "figures_dir",
+        "notes_dir",
+        "scripts_dir",
+        "derived_tables_dir",
+        "frozen_manifest",
+        "assay_lock",
+        "claims_ledger",
+        "evidence_bundle",
+    ):
+        if act.get(k):
+            active_paths.append(_resolve_under_root(str(act[k]), root_r))
+
+    cutoff_ts: Optional[float] = None
+    if out.get("archive_cutoff_utc"):
+        try:
+            cutoff_ts = _dt.datetime.fromisoformat(str(out["archive_cutoff_utc"]).replace("Z", "+00:00")).timestamp()
+        except Exception:
+            cutoff_ts = None
+
+    def _sha256_local(fp: Path) -> str:
+        h = hashlib.sha256()
+        with open(fp, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    verified_entries: List[Any] = []
+    for ent in out["immutable_legacy_archives"]:
+        if isinstance(ent, dict):
+            raw_p = str(ent.get("path") or "").strip()
+            exp_sha = str(ent.get("sha256") or "").strip().lower()
+        else:
+            raw_p = str(ent or "").strip()
+            exp_sha = ""
+        if not raw_p:
+            continue
+        lp = _resolve_under_root(raw_p, root_r)
+        entry_ok = True
+
+        for ap in active_paths:
+            if _path_is_within_or_equal(ap, lp) or _path_is_within_or_equal(lp, ap):
+                entry_ok = False
+                findings.append(
+                    {
+                        "rule": "ACTIVE_FILE_SMUGGLED_INTO_LEGACY_ARCHIVE",
+                        "severity": "CRITICAL",
+                        "file": raw_p,
+                        "line": 1,
+                        "detail": (
+                            f"Active-scope path '{_rel_label(ap, root_r)}' overlaps immutable_legacy_archives "
+                            f"entry '{raw_p}'; refusing audit exemption."
+                        ),
+                    }
+                )
+                break
+
+        if exp_sha and lp.is_file():
+            act_sha = _sha256_local(lp).lower()
+            if act_sha != exp_sha:
+                entry_ok = False
+                findings.append(
+                    {
+                        "rule": "LEGACY_ARCHIVE_TAMPERED",
+                        "severity": "CRITICAL",
+                        "file": raw_p,
+                        "line": 1,
+                        "detail": (
+                            f"Immutable legacy archive '{raw_p}' SHA-256 ({act_sha[:12]}..) "
+                            f"diverges from declared baseline ({exp_sha[:12]}..)."
+                        ),
+                    }
+                )
+
+        if cutoff_ts is not None and lp.exists():
+            check_files = [lp] if lp.is_file() else [f for f in lp.rglob("*") if f.is_file()][:200]
+            for cf in check_files:
+                if cf.stat().st_mtime > cutoff_ts + 5.0:
+                    entry_ok = False
+                    findings.append(
+                        {
+                            "rule": "ACTIVE_FILE_SMUGGLED_INTO_LEGACY_ARCHIVE",
+                            "severity": "CRITICAL",
+                            "file": _rel_label(cf, root_r),
+                            "line": 1,
+                            "detail": (
+                                f"File '{_rel_label(cf, root_r)}' inside immutable_legacy_archives was modified "
+                                "after archive_cutoff_utc (suspected post-hoc smuggling)."
+                            ),
+                        }
+                    )
+                    break
+
+        if entry_ok:
+            verified_entries.append(ent)
+
+    out["verified_legacy_archives"] = verified_entries
+    return out, findings
+
+
 def audit_parity_tables(
     root: Path,
     *,
@@ -2086,7 +2307,7 @@ def cmd_export_evidence_pack(
     to_float: Callable[[Any], Optional[float]],
     sha256_file: Callable[[Path], str],
     verify_freeze_manifest: Callable[[Path, Path], Dict[str, Any]],
-    version: str = "3.3.0",
+    version: str = "3.3.1",
 ) -> int:
     proj = Path(args.project_dir).resolve()
     ledger_p = Path(args.ledger).resolve() if args.ledger else (proj / "00_governance" / "CLAIMS_LEDGER.tsv").resolve()
@@ -3270,7 +3491,15 @@ def cmd_verify_evidence_binding(
             else:
                 lock_cands = all_locks
         for lp_cand in lock_cands:
-            defects.extend(audit_locked_formula_parity(root, lp_cand, target_dir=root, results_dir=root))
+            defects.extend(
+                audit_locked_formula_parity(
+                    root,
+                    lp_cand,
+                    target_dir=root,
+                    results_dir=root,
+                    legacy_archives=legacy_archives,
+                )
+            )
 
     # v3.3.0: STRICT_MONOTONIC_DAG_AND_PARITY_VERIFY
     sg_for_dag: Optional[Path] = None

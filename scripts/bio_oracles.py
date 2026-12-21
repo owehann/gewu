@@ -603,6 +603,288 @@ def audit_ledger_and_separation_invariants(
 
 
 # ---------------------------------------------------------------------------
+# v3.3.1: Power/MDE Direction Contradiction & IFN-Inducible HKG (B2M) on ISG Assay
+# ---------------------------------------------------------------------------
+
+_POWER_VAL_COL_RE = re.compile(
+    r"(?i)^(?:achievable_?power|achieved_?power|estimated_?power|stat(?:istical)?_?power|"
+    r"power(?:_at_target|_obs|_est|_pct)?)$"
+)
+_MDE80_COL_RE = re.compile(
+    r"(?i)^(?:mde_?at_?80(?:pct|%)?_?power|mde_?80(?:pct)?|mde_?at_?80|"
+    r"min_?detectable_?(?:effect|g|d|hr|log_?hr)(?:_?80(?:pct)?)?)$"
+)
+_TARGET_EFF_NON_HR_COL_RE = re.compile(
+    r"(?i)^(?:hedges_?g|target_?g|target_?effect(?:_?size)?|effect_?size|cohens?_?d|"
+    r"assumed_?g|assumed_?d|expected_?g|expected_?effect|true_?g|observed_?g|log_?hr|target_?log_?hr)$"
+)
+_TARGET_HR_COL_RE = re.compile(r"(?i)^(?:target_?hr|assumed_?hr|expected_?hr|hr_?target|hazard_?ratio)$")
+
+
+def audit_power_mde_direction(
+    rows: Sequence[Dict[str, Any]],
+    cols: Sequence[str],
+    rel: str,
+) -> List[Dict[str, Any]]:
+    """Flag mathematically contradictory Power vs 80%-Power MDE vs Target Effect rows."""
+    defects: List[Dict[str, Any]] = []
+    if not rows or not cols:
+        return defects
+    power_col = next((c for c in cols if _POWER_VAL_COL_RE.match(c)), None)
+    mde_col = next((c for c in cols if _MDE80_COL_RE.match(c)), None)
+    if not power_col or not mde_col:
+        return defects
+
+    mde_is_hr = bool(re.search(r"(?i)(?:^|_)hr(?:_|$)", mde_col) and "log" not in mde_col.lower())
+    if mde_is_hr:
+        targ_col = next((c for c in cols if _TARGET_HR_COL_RE.match(c)), None)
+    else:
+        targ_col = next((c for c in cols if _TARGET_EFF_NON_HR_COL_RE.match(c)), None)
+    if not targ_col:
+        return defects
+
+    power_is_pct = bool(re.search(r"(?i)(?:pct|percent|%)", power_col))
+    for idx, r in enumerate(rows, start=2):
+        pv = _to_float(r.get(power_col))
+        tv = _to_float(r.get(targ_col))
+        mv = _to_float(r.get(mde_col))
+        if pv is None or tv is None or mv is None:
+            continue
+        if power_is_pct and 1.0 < pv <= 100.0:
+            pv = pv / 100.0
+        if not (0.0 <= pv <= 1.0):
+            continue
+
+        if mde_is_hr:
+            if tv <= 0.0 or mv <= 0.0 or abs(tv - 1.0) <= 1e-9 or abs(mv - 1.0) <= 1e-9:
+                continue
+            abs_t = abs(math.log(tv))
+            abs_m = abs(math.log(mv))
+        else:
+            abs_t = abs(tv)
+            abs_m = abs(mv)
+            if abs_t <= 1e-9 or abs_m <= 1e-9:
+                continue
+
+        if pv >= 0.80 and abs_m > abs_t * 1.05:
+            defects.append(
+                {
+                    "rule": "POWER_MDE_DIRECTION_CONTRADICTION",
+                    "severity": "CRITICAL",
+                    "file": rel,
+                    "row": idx,
+                    "power": round(pv, 4),
+                    "target_effect": tv,
+                    "mde_80": mv,
+                    "detail": (
+                        f"Row {idx} in '{rel}' reports {power_col}={pv:.3f} (>=0.80) yet "
+                        f"{mde_col}={mv:.4g} > 1.05 * |{targ_col}| ({abs_t:.4g}); "
+                        "at >=80% power the 80%-power MDE cannot exceed the target effect size."
+                    ),
+                }
+            )
+        elif pv < 0.78 and abs_m < abs_t * 0.95:
+            defects.append(
+                {
+                    "rule": "POWER_MDE_DIRECTION_CONTRADICTION",
+                    "severity": "CRITICAL",
+                    "file": rel,
+                    "row": idx,
+                    "power": round(pv, 4),
+                    "target_effect": tv,
+                    "mde_80": mv,
+                    "detail": (
+                        f"Row {idx} in '{rel}' reports {power_col}={pv:.3f} (<0.78) yet "
+                        f"{mde_col}={mv:.4g} < 0.95 * |{targ_col}| ({abs_t:.4g}); "
+                        "when achieved power is below 80%, the 80%-power MDE must exceed the target effect size."
+                    ),
+                }
+            )
+    return defects
+
+
+_ISG_ASSAY_TARGET_RE = re.compile(
+    r"\b(?:ISG9|ISG15|ISG20|MX1|MX2|IFIT1|IFIT2|IFIT3|IFITM1|IFITM3|IFI44|IFI44L|IFI6|"
+    r"OAS1|OAS2|OAS3|IFNG|IFN[- ]?(?:alpha|beta|gamma|I|II|type\s*I)|STAT1|STAT2|IRF7|IRF9|GBP1|CXCL10|RSAD2)\b",
+    re.IGNORECASE,
+)
+_HKG_KEY_RE = re.compile(
+    r"(?i)(?:housekeeping|hkg|reference_?genes?|ref_?genes?|normaliz(?:ation|er)_?genes?|"
+    r"endogenous_?controls?|internal_?controls?|control_?genes?)"
+)
+_HKG_EXCL_KEY_RE = re.compile(r"(?i)(?:excluded|removed|rejected|deprecated|forbidden|replaced|banned|dropped)")
+_B2M_NEGATED_RE = re.compile(
+    r"(?i)(?:(?:exclude|excluded|remove|removed|replace|replaced|avoid|avoided|do\s+not\s+use|not\s+use|"
+    r"drop|dropped|ban|banned|forbid|forbidden|prohibit|prohibited|reject|rejected|排除|剔除|替换|避免|禁止|不得)"
+    r"[^.\n;]{0,60}\bB2M\b|"
+    r"\bB2M\b[^.\n;]{0,45}(?:excluded|removed|replaced|dropped|avoided|prohibited|rejected|banned|已排除|已剔除|已替换|不可作为内参|不得作为内参))"
+)
+
+
+def _walk_json_isg_and_hkg(obj: Any) -> Tuple[List[str], List[Tuple[str, str]]]:
+    """Return (non_hkg_text_blobs, [(hkg_key_path, hkg_text_value)]) from a JSON object."""
+    non_hkg: List[str] = []
+    hkg_vals: List[Tuple[str, str]] = []
+
+    def _rec(node: Any, key_path: str, in_hkg: bool, in_excl: bool) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                ks = str(k)
+                sub_path = f"{key_path}.{ks}" if key_path else ks
+                sub_excl = in_excl or bool(_HKG_EXCL_KEY_RE.search(ks))
+                sub_hkg = (in_hkg or bool(_HKG_KEY_RE.search(ks))) and not sub_excl
+                _rec(v, sub_path, sub_hkg, sub_excl)
+        elif isinstance(node, list):
+            for it in node:
+                _rec(it, key_path, in_hkg, in_excl)
+        elif isinstance(node, str):
+            s = node.strip()
+            if not s:
+                return
+            if in_hkg and not in_excl:
+                hkg_vals.append((key_path, s))
+            elif not in_excl:
+                non_hkg.append(s)
+
+    _rec(obj, "", False, False)
+    return non_hkg, hkg_vals
+
+
+def audit_ifn_inducible_hkg_on_isg_assay(
+    path: Path,
+    obj_or_text: Any,
+) -> List[Dict[str, Any]]:
+    """Block using IFN-inducible B2M as housekeeping/reference gene on an IFN/ISG assay."""
+    defects: List[Dict[str, Any]] = []
+    fname = Path(path).name
+    if isinstance(obj_or_text, dict):
+        non_hkg, hkg_vals = _walk_json_isg_and_hkg(obj_or_text)
+        target_blob = "\n".join(non_hkg)
+        m_isg = _ISG_ASSAY_TARGET_RE.search(target_blob)
+        if not m_isg:
+            return defects
+        for kpath, hval in hkg_vals:
+            if re.search(r"\bB2M\b", hval, re.IGNORECASE) and not _B2M_NEGATED_RE.search(hval):
+                defects.append(
+                    {
+                        "rule": "IFN_INDUCIBLE_HKG_ON_ISG_ASSAY",
+                        "severity": "CRITICAL",
+                        "file": fname,
+                        "field": kpath,
+                        "isg_target": m_isg.group(0),
+                        "detail": (
+                            f"Assay specification '{fname}' targets IFN/ISG program ('{m_isg.group(0)}') "
+                            f"while listing IFN-inducible 'B2M' as a housekeeping/reference gene in '{kpath}'; "
+                            "B2M co-induces with IFN signaling and cancels numerator/denominator signal "
+                            "(use IFN-invariant HKGs such as RPLP0, HPRT1, TBP, or ACTB)."
+                        ),
+                    }
+                )
+                break
+        return defects
+
+    txt = str(obj_or_text or "")
+    if not txt:
+        return defects
+    m_isg = _ISG_ASSAY_TARGET_RE.search(txt)
+    if not m_isg:
+        return defects
+    hkg_line_re = re.compile(
+        r"(?i)(?:housekeeping|\bhkg\b|reference\s+genes?|normaliz(?:ation|er)\s+genes?|endogenous\s+controls?|internal\s+controls?|内参)"
+    )
+    for ln_no, line in enumerate(txt.splitlines(), start=1):
+        if hkg_line_re.search(line) and re.search(r"\bB2M\b", line, re.IGNORECASE):
+            if _B2M_NEGATED_RE.search(line):
+                continue
+            defects.append(
+                {
+                    "rule": "IFN_INDUCIBLE_HKG_ON_ISG_ASSAY",
+                    "severity": "CRITICAL",
+                    "file": fname,
+                    "line": ln_no,
+                    "isg_target": m_isg.group(0),
+                    "detail": (
+                        f"Line {ln_no} of '{fname}' specifies IFN-inducible 'B2M' as a housekeeping/reference gene "
+                        f"on an IFN/ISG assay ('{m_isg.group(0)}'); replace B2M with IFN-invariant HKGs."
+                    ),
+                }
+            )
+            break
+    return defects
+
+
+def audit_ifn_inducible_hkg_on_isg_assay_table(
+    rows: Sequence[Dict[str, Any]],
+    cols: Sequence[str],
+    rel: str,
+) -> List[Dict[str, Any]]:
+    """Block TSV/CSV assay panel tables combining ISG targets with B2M as a housekeeping/reference gene."""
+    defects: List[Dict[str, Any]] = []
+    if not rows or not cols:
+        return defects
+    low_map = {c.lower(): c for c in cols}
+    gene_col = next((low_map[k] for k in ("gene", "gene_symbol", "symbol", "target", "probe", "assay_gene") if k in low_map), None)
+    role_col = next((low_map[k] for k in ("role", "panel_role", "category", "gene_role", "assay_role", "type", "class", "module") if k in low_map), None)
+    if not gene_col or not role_col:
+        return defects
+    status_col = next((low_map[k] for k in ("status", "decision", "action", "include", "included") if k in low_map), None)
+
+    isg_found = ""
+    b2m_hkg_row: Optional[Tuple[int, str]] = None
+    for idx, r in enumerate(rows, start=2):
+        g = str(r.get(gene_col) or "").strip()
+        role = str(r.get(role_col) or "").strip()
+        st = str(r.get(status_col) or "").strip() if status_col else ""
+        if st and re.search(r"(?i)\b(?:excluded|removed|dropped|false|0|no|deprecated|replaced)\b", st):
+            continue
+        if _HKG_EXCL_KEY_RE.search(role):
+            continue
+        is_hkg = bool(_HKG_KEY_RE.search(role) or re.search(r"(?i)(?:housekeeping|\bhkg\b|reference|normaliz|内参)", role))
+        if is_hkg and g.upper() == "B2M":
+            b2m_hkg_row = (idx, role)
+        elif not is_hkg and not isg_found:
+            m = _ISG_ASSAY_TARGET_RE.search(f"{g} {role}")
+            if m:
+                isg_found = m.group(0)
+    if isg_found and b2m_hkg_row is not None:
+        defects.append(
+            {
+                "rule": "IFN_INDUCIBLE_HKG_ON_ISG_ASSAY",
+                "severity": "CRITICAL",
+                "file": rel,
+                "row": b2m_hkg_row[0],
+                "isg_target": isg_found,
+                "detail": (
+                    f"Assay panel '{rel}' row {b2m_hkg_row[0]} assigns IFN-inducible 'B2M' to role "
+                    f"'{b2m_hkg_row[1]}' alongside IFN/ISG target '{isg_found}'."
+                ),
+            }
+        )
+    return defects
+
+
+def _is_legacy_archive_path(fp: Path, proj: Optional[Path], legacy_archives: Optional[Sequence[Any]]) -> bool:
+    if not legacy_archives:
+        return False
+    rfp = fp.resolve()
+    base = Path(proj).resolve() if proj is not None else rfp.parent
+    for ent in legacy_archives:
+        raw_p = ent.get("path") if isinstance(ent, dict) else ent
+        if not raw_p:
+            continue
+        lp = Path(str(raw_p))
+        lp = lp.resolve() if lp.is_absolute() else (base / lp).resolve()
+        if rfp == lp:
+            return True
+        try:
+            rfp.relative_to(lp)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+# ---------------------------------------------------------------------------
 # 1. Biology Table Oracles
 # ---------------------------------------------------------------------------
 def audit_bio_tables(
@@ -610,10 +892,16 @@ def audit_bio_tables(
     causal_dag: Optional[Sequence[Dict[str, Any]]] = None,
     *,
     project_dir: Optional[Path] = None,
+    legacy_archives: Optional[Sequence[Any]] = None,
+    active_code_dirs: Optional[Sequence[Path]] = None,
 ) -> Dict[str, Any]:
     """Run biology-aware table forensics oracles across all TSV/CSV outputs."""
     root = Path(results_dir).resolve()
-    files = _iter_files(root, {".tsv", ".csv"})
+    scope_base = Path(project_dir).resolve() if project_dir is not None else root
+    files = [
+        p for p in _iter_files(root, {".tsv", ".csv"})
+        if not _is_legacy_archive_path(p, scope_base, legacy_archives)
+    ]
     defects: List[Dict[str, Any]] = []
     calibration_failed_engines: Set[str] = set()
     forbidden_unadjusted_headlines: List[Dict[str, Any]] = []
@@ -629,7 +917,10 @@ def audit_bio_tables(
     if project_dir is not None:
         gov_dir = Path(project_dir).resolve() / "00_governance"
         if gov_dir.exists():
-            gov_clinical_files = sorted(gov_dir.glob("*.tsv")) + sorted(gov_dir.glob("*.csv"))
+            gov_clinical_files = [
+                p for p in (sorted(gov_dir.glob("*.tsv")) + sorted(gov_dir.glob("*.csv")))
+                if not _is_legacy_archive_path(p, scope_base, legacy_archives)
+            ]
             scan_qc_files.extend(gov_clinical_files)
     for qfp in scan_qc_files:
         qfields, qrows = _read_delimited(qfp)
@@ -671,7 +962,13 @@ def audit_bio_tables(
 
     # L0 Excel XML comment check when project_dir supplied or workbooks sit under results_dir
     xl_root = Path(project_dir).resolve() if project_dir is not None else root
-    defects.extend(forensics_ext.scan_excel_comments_and_intake(xl_root))
+    defects.extend(
+        forensics_ext.scan_excel_comments_and_intake(
+            xl_root,
+            legacy_archives=legacy_archives,
+            active_code_dirs=active_code_dirs,
+        )
+    )
 
     mediators: Set[str] = set()
     for edge in causal_dag or []:
@@ -1757,9 +2054,11 @@ def audit_bio_tables(
                             )
                             break
 
-        # --- Oracle v3.3.0: SMALL_N_ASYMPTOTIC_ZERO_P & LEDGER/SEPARATION INVARIANTS ---
+        # --- Oracle v3.3.0 / v3.3.1: SMALL_N_ASYMPTOTIC_ZERO_P, LEDGER/SEPARATION, POWER_MDE, IFN_HKG ---
         defects.extend(audit_small_n_asymptotic_zero_p(rows, fields, rel))
         defects.extend(audit_ledger_and_separation_invariants(rows, fields, rel, path=fp, project_dir=project_dir))
+        defects.extend(audit_power_mde_direction(rows, fields, rel))
+        defects.extend(audit_ifn_inducible_hkg_on_isg_assay_table(rows, fields, rel))
 
         # --- Oracle v3.2-G: META_K_LE3_WALD_WITHOUT_KNHA (CRITICAL) ---
         k_meta_col = next(
@@ -1988,10 +2287,17 @@ def audit_bio_tables(
 def audit_bio_code(
     target_dir: Path,
     molecule_ontology: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    legacy_archives: Optional[Sequence[Any]] = None,
+    project_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Run 4 biology-aware static code forensics oracles across .py and .R scripts."""
+    """Run biology-aware static code forensics oracles across .py and .R scripts."""
     root = Path(target_dir).resolve()
-    files = _iter_files(root, {".py", ".r"})
+    scope_base = Path(project_root).resolve() if project_root is not None else root
+    files = [
+        p for p in _iter_files(root, {".py", ".r"})
+        if not _is_legacy_archive_path(p, scope_base, legacy_archives)
+    ]
     defects: List[Dict[str, Any]] = []
 
     trans_ligands: Set[str] = set(_DEFAULT_TRANS_LIGANDS)

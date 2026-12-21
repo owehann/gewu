@@ -43,8 +43,8 @@ def _sha256_bytes(b: bytes) -> str:
 def test_v3_3_0_version_sync():
     from gewu import __version__
 
-    assert __version__ == "3.3.0"
-    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.3.0"
+    assert __version__ == "3.3.1"
+    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.3.1"
     assert (REPO_ROOT / "rules" / "AGENTS.md").stat().st_size < 5120
 
 

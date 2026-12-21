@@ -567,10 +567,10 @@ class GewuPhaseP12HardeningTest(unittest.TestCase):
         sub_actions = [a for a in parser._actions if getattr(a, "choices", None) is not None]
         self.assertEqual(len(sub_actions[0].choices), 28)
         self.assertLess((REPO_ROOT / "rules" / "AGENTS.md").stat().st_size, 5120)
-        self.assertEqual(json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], "3.3.0")
-        self.assertIn('version = "3.3.0"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn('__version__ = "3.3.0"', (REPO_ROOT / "src" / "gewu" / "__init__.py").read_text(encoding="utf-8"))
-        self.assertIn("version: 3.3.0", (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8"))
+        self.assertEqual(json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"], "3.3.1")
+        self.assertIn('version = "3.3.1"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertIn('__version__ = "3.3.1"', (REPO_ROOT / "src" / "gewu" / "__init__.py").read_text(encoding="utf-8"))
+        self.assertIn("version: 3.3.1", (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8"))
         self.assertFalse(any("kernel" in d.lower() for d in gewu_cli._P11_AUDIT_SKIP_DIR_NAMES))
 
         src_cli = (SCRIPTS_DIR / "gewu_cli.py").read_text(encoding="utf-8")

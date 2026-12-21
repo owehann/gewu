@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import datetime as dt
 import gzip
@@ -615,11 +616,29 @@ def _is_raw_readonly_rel(rel: str) -> bool:
     return "00_raw_readonly" in parts[:-1]
 
 
+def _resolve_worker_count(
+    serial: bool,
+    workers: int,
+    item_count: int,
+    *,
+    cap: int = 8,
+    min_items: int = 3,
+) -> int:
+    """Resolve deterministic worker count; auto-serial below min_items or when --serial."""
+    if serial or item_count < min_items:
+        return 1
+    if workers > 0:
+        return min(item_count, max(1, workers))
+    return min(item_count, min(cap, os.cpu_count() or 4))
+
+
 def _verify_freeze_manifest(
     manifest_path: Path,
     root: Path,
     *,
     remote_raw_attestation: Optional[Path] = None,
+    serial: bool = False,
+    workers: int = 0,
 ) -> Dict[str, Any]:
     root_res = root.resolve()
     local_manifest_sha = _sha256_file(manifest_path)
@@ -629,7 +648,8 @@ def _verify_freeze_manifest(
     frozen_rels: Set[str] = set()
     frozen_paths: Set[Path] = set()
     verified = 0
-    for row in rows:
+
+    def _check_manifest_row(row: Dict[str, Any]) -> Tuple[str, Path, bool, Optional[Dict[str, Any]]]:
         rel = row.get("rel_path", "").strip()
         exp_sha = row.get("sha256", "").strip()
         exp_bytes = int(row.get("bytes", "-1"))
@@ -638,24 +658,36 @@ def _verify_freeze_manifest(
             target = (root_res / target).resolve()
         else:
             target = target.resolve()
-        if rel:
-            frozen_rels.add(rel.lstrip("./"))
-            frozen_paths.add(target)
         if not target.exists():
-            missing.append(rel)
-            continue
+            return rel, target, False, None
         obs_bytes = target.stat().st_size
         obs_sha = _sha256_file(target)
         if obs_bytes != exp_bytes or obs_sha != exp_sha:
-            mismatches.append(
-                {
-                    "rel_path": rel,
-                    "expected_sha256": exp_sha,
-                    "observed_sha256": obs_sha,
-                    "expected_bytes": exp_bytes,
-                    "observed_bytes": obs_bytes,
-                }
-            )
+            return rel, target, True, {
+                "rel_path": rel,
+                "expected_sha256": exp_sha,
+                "observed_sha256": obs_sha,
+                "expected_bytes": exp_bytes,
+                "observed_bytes": obs_bytes,
+            }
+        return rel, target, True, None
+
+    nw_frz = _resolve_worker_count(serial, workers, len(rows), cap=8, min_items=4)
+    if nw_frz > 1:
+        with ThreadPoolExecutor(max_workers=nw_frz) as ex_frz:
+            row_checks = list(ex_frz.map(_check_manifest_row, rows))
+    else:
+        row_checks = [_check_manifest_row(r) for r in rows]
+
+    for rel, target, exists_flag, mismatch_obj in row_checks:
+        if rel:
+            frozen_rels.add(rel.lstrip("./"))
+            frozen_paths.add(target)
+        if not exists_flag:
+            missing.append(rel)
+            continue
+        if mismatch_obj is not None:
+            mismatches.append(mismatch_obj)
         else:
             verified += 1
 
@@ -758,6 +790,8 @@ def _verify_freeze_manifest(
 def cmd_freeze(args: argparse.Namespace) -> int:
     manifest = Path(args.manifest).resolve()
     root = Path(args.root).resolve() if args.root else manifest.parent.parent.resolve()
+    serial = bool(getattr(args, "serial", False))
+    workers = int(getattr(args, "workers", 0) or 0)
 
     if args.mode == "create":
         if not args.paths:
@@ -765,11 +799,23 @@ def cmd_freeze(args: argparse.Namespace) -> int:
         targets = _expand_paths(args.paths, root)
         manifest.parent.mkdir(parents=True, exist_ok=True)
         now_iso = _utc_now_iso()
+
+        def _hash_target(item: Tuple[str, Path]) -> Tuple[str, int, str]:
+            rel_s, f_p = item
+            return rel_s, f_p.stat().st_size, _sha256_file(f_p)
+
+        nw_c = _resolve_worker_count(serial, workers, len(targets), cap=8, min_items=4)
+        if nw_c > 1:
+            with ThreadPoolExecutor(max_workers=nw_c) as ex_c:
+                hashed = list(ex_c.map(_hash_target, targets))
+        else:
+            hashed = [_hash_target(it) for it in targets]
+
         with open(manifest, "w", encoding="utf-8", newline="") as fh:
             writer = csv.writer(fh, delimiter="\t")
             writer.writerow(["rel_path", "bytes", "sha256", "frozen_at"])
-            for rel, f in targets:
-                writer.writerow([rel, f.stat().st_size, _sha256_file(f), now_iso])
+            for rel, fsize, fsha in hashed:
+                writer.writerow([rel, fsize, fsha, now_iso])
         report = {
             "status": "FROZEN",
             "manifest": str(manifest),
@@ -786,7 +832,13 @@ def cmd_freeze(args: argparse.Namespace) -> int:
 
     att_arg = getattr(args, "remote_raw_attestation", None)
     att_path = Path(att_arg).resolve() if att_arg else None
-    report = _verify_freeze_manifest(manifest, root, remote_raw_attestation=att_path)
+    report = _verify_freeze_manifest(
+        manifest,
+        root,
+        remote_raw_attestation=att_path,
+        serial=serial,
+        workers=workers,
+    )
     _write_json_out(report, args.output)
     return 0 if report["status"] == "PROVENANCE-INTACT" else 1
 
@@ -2577,6 +2629,14 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
                     }
                 )
 
+    # v3.3.1: Load and anti-cheat validate optional --active-scope-config for audit-code
+    lock_proj_root = scope_proj_root if scope_proj_root is not None else (target if target.is_dir() else target.parent)
+    scope_cfg_ac, scope_cheat_ac = evidence_pack.load_and_validate_active_scope_for_audit(
+        getattr(args, "active_scope_config", None),
+        lock_proj_root,
+    )
+    verified_legacy_ac = scope_cfg_ac.get("verified_legacy_archives") or []
+
     files: List[Path] = []
     if target.is_file():
         files = [target]
@@ -2590,6 +2650,8 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
             if not p.is_file():
                 continue
             if any(part in {"__pycache__", ".git", ".venv", ".snapshots", "node_modules"} for part in p.parts):
+                continue
+            if verified_legacy_ac and evidence_pack._is_in_legacy_archives(p, lock_proj_root, verified_legacy_ac):
                 continue
             try:
                 rel_to_target = p.relative_to(target).parts[:-1]
@@ -2685,9 +2747,26 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
         except Exception:
             pass
 
-    r_engines_used: Set[str] = set()
-    all_findings: List[Dict[str, Any]] = list(partial_scope_findings) + list(unauth_kernel_findings)
-    for f in files:
+    serial_ac = bool(getattr(args, "serial", False))
+    workers_ac = int(getattr(args, "workers", 0) or 0)
+    r_files_batch = [f for f in files if f.suffix not in {".py", ".sh", ".pbs"}]
+    preparsed_r_map: Dict[Path, Tuple[List[r_forensics.RToken], str, Optional[str]]] = {}
+    if (
+        not serial_ac
+        and r_parser_req in {"auto", "rscript"}
+        and len(r_files_batch) >= 2
+        and shutil.which("Rscript")
+    ):
+        try:
+            raw_batch = r_forensics.tokenize_rscript_batch(r_files_batch)
+            for p_r, (toks_r, err_r) in raw_batch.items():
+                preparsed_r_map[p_r] = (toks_r, "rscript", err_r)
+        except Exception:
+            preparsed_r_map = {}
+
+    def _scan_single_code_file(f: Path) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        f_findings: List[Dict[str, Any]] = []
+        r_eng_local: Optional[str] = None
         text = f.read_text(encoding="utf-8", errors="replace")
         if forbidden_entries:
             for ln_no, raw_ln in enumerate(text.splitlines(), start=1):
@@ -2699,7 +2778,7 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
                     if pat_s in code_part:
                         hint = f" Use purified replacement '{repl_s}'." if repl_s else ""
                         why = f" ({reason_s})" if reason_s else ""
-                        all_findings.append(
+                        f_findings.append(
                             {
                                 "file": str(f),
                                 "line": ln_no,
@@ -2711,22 +2790,60 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
                             }
                         )
         if f.suffix == ".py":
-            all_findings.extend(_scan_python_ast(f, text, args.strict))
+            f_findings.extend(_scan_python_ast(f, text, args.strict))
         elif f.suffix in {".sh", ".pbs"}:
-            all_findings.extend(_scan_shell_script(f, text))
+            f_findings.extend(_scan_shell_script(f, text))
         else:
-            r_findings, r_eng = r_forensics.scan_r_file(
+            r_findings, r_eng_local = r_forensics.scan_r_file(
                 f,
                 text,
                 strict=args.strict,
                 r_parser=r_parser_req,
                 design_audit=design_audit,
+                preparsed=preparsed_r_map.get(f),
             )
-            r_engines_used.add(r_eng)
-            all_findings.extend(r_findings)
+            f_findings.extend(r_findings)
+        return f_findings, r_eng_local
 
-    if getattr(args, "with_bio_oracles", False):
-        bio_c_rep = bio_oracles.audit_bio_code(target)
+    r_engines_used: Set[str] = set()
+    all_findings: List[Dict[str, Any]] = list(partial_scope_findings) + list(unauth_kernel_findings) + list(scope_cheat_ac)
+    with_bio_ac = bool(getattr(args, "with_bio_oracles", False))
+    nw_ac = _resolve_worker_count(serial_ac, workers_ac, len(files), cap=8, min_items=3)
+    bio_c_rep: Optional[Dict[str, Any]] = None
+    if nw_ac > 1 or (with_bio_ac and not serial_ac and len(files) >= 1):
+        pool_n = max(nw_ac, 2 if with_bio_ac else 1)
+        with ThreadPoolExecutor(max_workers=pool_n) as ex_ac:
+            bio_fut = (
+                ex_ac.submit(
+                    bio_oracles.audit_bio_code,
+                    target,
+                    legacy_archives=verified_legacy_ac,
+                    project_root=lock_proj_root,
+                )
+                if with_bio_ac
+                else None
+            )
+            if nw_ac > 1:
+                per_file_results = list(ex_ac.map(_scan_single_code_file, files))
+            else:
+                per_file_results = [_scan_single_code_file(f) for f in files]
+            if bio_fut is not None:
+                bio_c_rep = bio_fut.result()
+    else:
+        per_file_results = [_scan_single_code_file(f) for f in files]
+        if with_bio_ac:
+            bio_c_rep = bio_oracles.audit_bio_code(
+                target,
+                legacy_archives=verified_legacy_ac,
+                project_root=lock_proj_root,
+            )
+
+    for f_hits, r_eng_local in per_file_results:
+        if r_eng_local is not None:
+            r_engines_used.add(r_eng_local)
+        all_findings.extend(f_hits)
+
+    if with_bio_ac and bio_c_rep is not None:
         seen_c_keys: Set[Tuple[str, str, int]] = {
             (str(x.get("rule") or ""), Path(str(x.get("file") or "")).name, int(x.get("line") or 0))
             for x in all_findings
@@ -2743,19 +2860,47 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
             seen_c_keys.add(bkey)
             all_findings.append({**bd, "file": bf_full, "line": int(bd.get("line") or 1)})
 
-        lock_proj_root = scope_proj_root if scope_proj_root is not None else (target if target.is_dir() else target.parent)
         gov_lock_dir = lock_proj_root / "00_governance"
         if gov_lock_dir.is_dir():
+            audited_locks: Set[Path] = set()
             for lp_cand in sorted(gov_lock_dir.glob("*ASSAY_LOCK*.json")):
                 if re.search(r"(?i)(?:receipt|verify)\.json$", lp_cand.name):
                     continue
+                if verified_legacy_ac and evidence_pack._is_in_legacy_archives(lp_cand, lock_proj_root, verified_legacy_ac):
+                    continue
+                audited_locks.add(lp_cand.resolve())
                 for ld in evidence_pack.audit_locked_formula_parity(
                     lock_proj_root,
                     lp_cand,
                     target_dir=lock_proj_root,
                     results_dir=lock_proj_root,
+                    legacy_archives=verified_legacy_ac,
                 ):
-                    all_findings.append({**ld, "file": str(lp_cand), "line": 1})
+                    all_findings.append({**ld, "file": str(lp_cand), "line": int(ld.get("line") or 1)})
+
+            # v3.3.1: Audit active SAP / RT-qPCR specification files for IFN-inducible B2M HKG
+            for spec_p in sorted(gov_lock_dir.iterdir()):
+                if not spec_p.is_file() or spec_p.resolve() in audited_locks:
+                    continue
+                if spec_p.suffix.lower() not in {".json", ".md", ".txt"}:
+                    continue
+                if not re.search(r"(?i)(?:sap|qpcr|rt_?qpcr|assay)", spec_p.name):
+                    continue
+                if re.search(r"(?i)(?:receipt|verify)\.json$", spec_p.name):
+                    continue
+                if verified_legacy_ac and evidence_pack._is_in_legacy_archives(spec_p, lock_proj_root, verified_legacy_ac):
+                    continue
+                raw_sp = spec_p.read_text(encoding="utf-8", errors="replace")
+                sp_obj: Any = raw_sp
+                if spec_p.suffix.lower() == ".json":
+                    try:
+                        parsed_sp = json.loads(raw_sp)
+                        if isinstance(parsed_sp, dict):
+                            sp_obj = parsed_sp
+                    except Exception:
+                        pass
+                for hd in bio_oracles.audit_ifn_inducible_hkg_on_isg_assay(spec_p, sp_obj):
+                    all_findings.append({**hd, "file": str(spec_p), "line": int(hd.get("line") or 1)})
 
     critical = [x for x in all_findings if x["severity"] == "CRITICAL"]
     high = [x for x in all_findings if x["severity"] == "HIGH"]
@@ -2790,6 +2935,27 @@ def cmd_audit_code(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 def cmd_audit_tables(args: argparse.Namespace) -> int:
     res_dir = Path(args.results_dir).resolve()
+    proj_arg_t = getattr(args, "project_dir", None)
+    proj_d_t: Optional[Path] = Path(proj_arg_t).resolve() if proj_arg_t else None
+    if proj_d_t is None:
+        for anc in [res_dir, *res_dir.parents]:
+            if (anc / "00_governance").is_dir():
+                proj_d_t = anc.resolve()
+                break
+    scope_base_t = proj_d_t if proj_d_t is not None else res_dir
+    scope_cfg_at, scope_cheat_at = evidence_pack.load_and_validate_active_scope_for_audit(
+        getattr(args, "active_scope_config", None),
+        scope_base_t,
+    )
+    verified_legacy_at = scope_cfg_at.get("verified_legacy_archives") or []
+    active_code_dirs_at: List[Path] = []
+    for cd_raw in ((scope_cfg_at.get("active_scope") or {}).get("code_dirs") or []):
+        if cd_raw:
+            cd_p = Path(str(cd_raw))
+            cd_res = cd_p.resolve() if cd_p.is_absolute() else (scope_base_t / cd_p).resolve()
+            if cd_res.exists():
+                active_code_dirs_at.append(cd_res)
+
     _tbl_skip_dirs = {".git", "__pycache__", ".venv", ".pytest_cache", "node_modules", ".snapshots", "venv"}
     tables: List[Path] = []
     for ext in ("*.csv", "*.tsv", "*.csv.gz", "*.tsv.gz"):
@@ -2803,14 +2969,48 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                 for seg in rel_parts_t
             ):
                 continue
+            if verified_legacy_at and evidence_pack._is_in_legacy_archives(cand_tbl, scope_base_t, verified_legacy_at):
+                continue
             tables.append(cand_tbl)
     tables = sorted(set(tables))[: args.limit]
 
-    findings: List[Dict[str, Any]] = []
-    for tbl in tables:
+    serial_at = bool(getattr(args, "serial", False))
+    workers_at = int(getattr(args, "workers", 0) or 0)
+    require_fdr = bool(getattr(args, "require_fdr", False))
+    with_bio_at = bool(getattr(args, "with_bio_oracles", False))
+
+    def _detect_share_collapse(vals: Sequence[float]) -> Optional[Tuple[int, float, float]]:
+        k = len(vals)
+        if k < 10 or any(v < 0.0 for v in vals):
+            return None
+        total = sum(vals)
+        if not (0.95 <= total <= 1.05 or 95.0 <= total <= 105.0):
+            return None
+        norm = [v / total for v in vals]
+        mean_v = 1.0 / k
+        cv = statistics.stdev(norm) / mean_v
+        max_share = max(norm)
+        if cv < 0.20 and max_share < (2.0 / k):
+            return k, cv, max_share
+        return None
+
+    def _eff_sign(raw_v: Any) -> int:
+        fv = _to_float(raw_v)
+        if fv is not None:
+            return 1 if fv > 1e-12 else (-1 if fv < -1e-12 else 0)
+        sv = str(raw_v or "").strip().lower()
+        if sv in {"+", "up", "pos", "positive", "enriched", "higher", "increased"}:
+            return 1
+        if sv in {"-", "down", "neg", "negative", "depleted", "lower", "decreased"}:
+            return -1
+        return 0
+
+    def _audit_single_table(tbl: Path) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        t_core: List[Dict[str, Any]] = []
+        t_v33: List[Dict[str, Any]] = []
         cols, rows = _read_table_rows(tbl)
         if not rows:
-            findings.append(
+            t_core.append(
                 {
                     "table": str(tbl),
                     "rule": "EMPTY_TABLE",
@@ -2818,7 +3018,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     "detail": "Table contains zero data rows",
                 }
             )
-            continue
+            return t_core, t_v33
 
         for col in cols:
             raw_vals = [r.get(col, "") for r in rows]
@@ -2836,7 +3036,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     num_vals.append(fv)
 
             if inf_hits > 0:
-                findings.append(
+                t_core.append(
                     {
                         "table": str(tbl),
                         "column": col,
@@ -2846,7 +3046,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     }
                 )
             elif nan_hits > 0 and nan_hits >= len(rows) * 0.5:
-                findings.append(
+                t_core.append(
                     {
                         "table": str(tbl),
                         "column": col,
@@ -2863,7 +3063,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     for tok in ("pval", "p_val", "fdr", "padj", "auc", "f1", "score", "effect", "log2fc", "ratio")
                 )
                 if metric_like:
-                    findings.append(
+                    t_core.append(
                         {
                             "table": str(tbl),
                             "column": col,
@@ -2892,7 +3092,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     if cv is not None and pv is not None and abs(cv) <= 1e-12 and abs(pv - 1.0) <= 1e-12:
                         p1_hits += 1
                 if p1_hits > 0:
-                    findings.append(
+                    t_core.append(
                         {
                             "table": str(tbl),
                             "column": pcol,
@@ -2903,21 +3103,6 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     )
 
         # 2. VARIATIONAL_POSTERIOR_PRIOR_COLLAPSE: K>=10 states with share/pct collapsing to 1/K (CV<0.20 & max<2/K)
-        def _detect_share_collapse(vals: Sequence[float]) -> Optional[Tuple[int, float, float]]:
-            k = len(vals)
-            if k < 10 or any(v < 0.0 for v in vals):
-                return None
-            total = sum(vals)
-            if not (0.95 <= total <= 1.05 or 95.0 <= total <= 105.0):
-                return None
-            norm = [v / total for v in vals]
-            mean_v = 1.0 / k
-            cv = statistics.stdev(norm) / mean_v
-            max_share = max(norm)
-            if cv < 0.20 and max_share < (2.0 / k):
-                return k, cv, max_share
-            return None
-
         share_cols = [
             c
             for c in cols
@@ -2955,7 +3140,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                         collapsed_rows.append((r_idx, res[0], res[1], res[2]))
             if collapsed_rows:
                 _, k_val, cv_val, max_val = collapsed_rows[0]
-                findings.append(
+                t_core.append(
                     {
                         "table": str(tbl),
                         "column": ",".join(share_cols[:3]) + "...",
@@ -2984,7 +3169,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                         collapsed_groups.append((gkey, res[0], res[1], res[2]))
                 if collapsed_groups:
                     gk0, k_val, cv_val, max_val = collapsed_groups[0]
-                    findings.append(
+                    t_core.append(
                         {
                             "table": str(tbl),
                             "column": scol,
@@ -3010,7 +3195,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     if dh is not None and dnh is not None and abs(dh) > abs(dnh):
                         floor_hits += 1
             if floor_hits > 0:
-                findings.append(
+                t_core.append(
                     {
                         "table": str(tbl),
                         "column": fs_col,
@@ -3029,7 +3214,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                 if str(r.get(sc) or "").strip() and str(r.get(sc) or "").strip().lower() not in {"none", "na", "false", "0"}
             ]
             if non_empty_soc:
-                findings.append(
+                t_core.append(
                     {
                         "table": str(tbl),
                         "column": sc,
@@ -3060,7 +3245,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     if tv is not None and nv is not None and nv >= 0.0 and tv < 0.35 * nv:
                         ceil_hits += 1
                 if ceil_hits > 0:
-                    findings.append(
+                    t_core.append(
                         {
                             "table": str(tbl),
                             "column": tc,
@@ -3078,14 +3263,13 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
         }
         raw_p_cols = [c for c in cols if c.lower() in raw_p_names]
         adj_p_cols = [c for c in cols if c.lower() in adj_p_names]
-        require_fdr = bool(getattr(args, "require_fdr", False))
         min_fdr_rows = 2 if require_fdr else 5
         if raw_p_cols and not adj_p_cols:
             for rcol in raw_p_cols:
                 rvals = [v for v in (_to_float(r.get(rcol)) for r in rows) if v is not None]
                 distinct_p = len({round(v, 12) for v in rvals})
                 if len(rvals) >= min_fdr_rows and (distinct_p >= 2 or require_fdr):
-                    findings.append(
+                    t_core.append(
                         {
                             "table": str(tbl),
                             "column": rcol,
@@ -3105,7 +3289,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                 if rp is not None and ap is not None and 0.0 <= rp <= 1.0 and 0.0 <= ap <= 1.0 and (ap + 1e-6 < rp):
                     invalid_adj_count += 1
             if invalid_adj_count > 0:
-                findings.append(
+                t_core.append(
                     {
                         "table": str(tbl),
                         "column": ac0,
@@ -3115,7 +3299,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     }
                 )
 
-            # v3.2.1: RAW_P_COPIED_INTO_BH_FDR (CRITICAL) — table check for isolated BH_FDR == P_Value
+            # v3.2.1: RAW_P_COPIED_INTO_BH_FDR (CRITICAL)
             valid_pq_rows: List[Tuple[int, float, float, str]] = []
             slice_col = next(
                 (c for c in cols if c.lower() in {"adjustment", "stratum", "section", "model_spec", "family", "fdr_family", "group", "contrast"}),
@@ -3145,7 +3329,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                         ]
                         copied_rows.extend(has_non_max_eq)
                 if copied_rows:
-                    findings.append(
+                    t_core.append(
                         {
                             "table": str(tbl),
                             "column": ac0,
@@ -3159,7 +3343,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                         }
                     )
 
-            # v3.2.1: FORGED_GLOBAL_FDR_ALIAS (CRITICAL) — BH_FDR_Global bit-identical to local BH_FDR despite differing from global BH
+            # v3.2.1: FORGED_GLOBAL_FDR_ALIAS (CRITICAL)
             glob_fdr_col = next(
                 (c for c in adj_p_cols if re.search(r"(?i)(?:global_?fdr|bh_fdr_global|fdr_global|padj_global)", c)),
                 None,
@@ -3180,7 +3364,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     true_g = bio_oracles._bh_adjust([t[0] for t in trip])
                     max_diff = max(abs(tg - gq) for tg, (_, _, gq) in zip(true_g, trip))
                     if max_diff > 1e-3:
-                        findings.append(
+                        t_core.append(
                             {
                                 "table": str(tbl),
                                 "column": glob_fdr_col,
@@ -3224,7 +3408,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                 if hit_row:
                     leak_rows += 1
             if leak_rows > 0:
-                findings.append(
+                t_core.append(
                     {
                         "table": str(tbl),
                         "rule": "SELF_POOLED_DISCOVERY_IN_META",
@@ -3233,7 +3417,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     }
                 )
 
-        # 8. DUPLICATE_SENSITIVITY_COLUMN (CRITICAL): bit-identical distinct sensitivity/endpoint p-value columns
+        # 8. DUPLICATE_SENSITIVITY_COLUMN (CRITICAL)
         if len(rows) >= 5:
             sens_col_re = re.compile(
                 r"(?:^p_|pval|p_val|_p$|^sens_|^alt_|mrecist|recist|primary_p|legacy_p|endpoint_p|sensitivity_)",
@@ -3245,7 +3429,6 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
             for i_c in range(len(cand_sens_cols)):
                 for j_c in range(i_c + 1, len(cand_sens_cols)):
                     c1, c2 = cand_sens_cols[i_c], cand_sens_cols[j_c]
-                    # Skip raw-p vs adjusted-FDR pairs
                     if bool(adj_tok_re.search(c1)) != bool(adj_tok_re.search(c2)):
                         continue
                     pairs_num: List[Tuple[float, float]] = []
@@ -3260,7 +3443,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                             pkey = (c1, c2)
                             if pkey not in reported_dup_pairs:
                                 reported_dup_pairs.add(pkey)
-                                findings.append(
+                                t_core.append(
                                     {
                                         "table": str(tbl),
                                         "column": f"{c1},{c2}",
@@ -3273,7 +3456,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                                     }
                                 )
 
-        # 9. LOCAL_ONLY_SUBGROUP_FDR (HIGH): stratified table with local FDR lacking global FDR
+        # 9. LOCAL_ONLY_SUBGROUP_FDR (HIGH)
         if len(rows) >= 6:
             subgroup_names = {
                 "subgroup", "stratum", "strata", "cohort", "cell_type", "celltype",
@@ -3296,7 +3479,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                         if sv:
                             counts_by_stratum[sv] = counts_by_stratum.get(sv, 0) + 1
                     if len(counts_by_stratum) >= 2 and max(counts_by_stratum.values()) >= 2:
-                        findings.append(
+                        t_core.append(
                             {
                                 "table": str(tbl),
                                 "column": sc,
@@ -3310,7 +3493,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                         )
                         break
 
-        # 10. LOW_COUNT_SUPPORT_FRAGILITY (HIGH): significant claim backed by ultra-low raw read/count support
+        # 10. LOW_COUNT_SUPPORT_FRAGILITY (HIGH)
         read_support_cols = [
             c for c in cols
             if c.lower() in {"median_raw_reads", "min_raw_reads", "raw_reads", "median_umi", "min_umi"}
@@ -3331,7 +3514,6 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
             fragile_hits = 0
             fragile_col_hit = ""
             for r in rows:
-                # Check if caveat column already flags this row
                 has_row_caveat = any(
                     str(r.get(cc) or "").strip().lower() not in {"", "0", "false", "no", "none", "ok", "pass", "na", "nan"}
                     for cc in caveat_cols
@@ -3365,7 +3547,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                 if row_low:
                     fragile_hits += 1
             if fragile_hits > 0:
-                findings.append(
+                t_core.append(
                     {
                         "table": str(tbl),
                         "column": fragile_col_hit,
@@ -3378,7 +3560,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     }
                 )
 
-        # 11. BULK_SCRNA_ECOLOGICAL_DISCORDANCE (HIGH): opposite bulk vs scRNA direction claimed CONCORDANT/CONFIRMED
+        # 11. BULK_SCRNA_ECOLOGICAL_DISCORDANCE (HIGH)
         bulk_eff_cols = [
             c for c in cols
             if c.lower() in {
@@ -3401,18 +3583,6 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
         ]
         if bulk_eff_cols and sc_eff_cols and conc_cols:
             bc0, sc0 = bulk_eff_cols[0], sc_eff_cols[0]
-
-            def _eff_sign(raw_v: Any) -> int:
-                fv = _to_float(raw_v)
-                if fv is not None:
-                    return 1 if fv > 1e-12 else (-1 if fv < -1e-12 else 0)
-                sv = str(raw_v or "").strip().lower()
-                if sv in {"+", "up", "pos", "positive", "enriched", "higher", "increased"}:
-                    return 1
-                if sv in {"-", "down", "neg", "negative", "depleted", "lower", "decreased"}:
-                    return -1
-                return 0
-
             discordant_hits = 0
             for r in rows:
                 bs = _eff_sign(r.get(bc0))
@@ -3425,7 +3595,7 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     ):
                         discordant_hits += 1
             if discordant_hits > 0:
-                findings.append(
+                t_core.append(
                     {
                         "table": str(tbl),
                         "column": f"{bc0},{sc0}",
@@ -3437,6 +3607,70 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                         ),
                     }
                 )
+
+        # v3.3.0 / v3.3.1 per-table bio invariants
+        try:
+            t_fields, t_rows = bio_oracles._read_delimited(tbl)
+        except Exception:
+            t_fields, t_rows = [], []
+        if t_fields and t_rows:
+            try:
+                t_rel = tbl.relative_to(res_dir).as_posix()
+            except ValueError:
+                t_rel = tbl.name
+            for v33_d in (
+                bio_oracles.audit_small_n_asymptotic_zero_p(t_rows, t_fields, t_rel)
+                + bio_oracles.audit_ledger_and_separation_invariants(t_rows, t_fields, t_rel, path=tbl, project_dir=proj_d_t)
+                + bio_oracles.audit_power_mde_direction(t_rows, t_fields, t_rel)
+                + bio_oracles.audit_ifn_inducible_hkg_on_isg_assay_table(t_rows, t_fields, t_rel)
+            ):
+                t_v33.append(
+                    {
+                        "table": str(v33_d.get("file") or t_rel),
+                        "rule": str(v33_d.get("rule") or ""),
+                        "severity": str(v33_d.get("severity") or "CRITICAL"),
+                        "detail": str(v33_d.get("detail") or ""),
+                        **{k: v for k, v in v33_d.items() if k not in {"file", "rule", "severity", "detail"}},
+                    }
+                )
+
+        return t_core, t_v33
+
+    findings: List[Dict[str, Any]] = list(scope_cheat_at)
+    nw_at = _resolve_worker_count(serial_at, workers_at, len(tables), cap=8, min_items=3)
+    bio_t_rep: Optional[Dict[str, Any]] = None
+    if nw_at > 1 or (with_bio_at and not serial_at and len(tables) >= 1):
+        pool_t = max(nw_at, 2 if with_bio_at else 1)
+        with ThreadPoolExecutor(max_workers=pool_t) as ex_at:
+            bio_t_fut = (
+                ex_at.submit(
+                    bio_oracles.audit_bio_tables,
+                    res_dir,
+                    project_dir=proj_d_t,
+                    legacy_archives=verified_legacy_at,
+                    active_code_dirs=active_code_dirs_at or None,
+                )
+                if with_bio_at
+                else None
+            )
+            if nw_at > 1:
+                per_table_res = list(ex_at.map(_audit_single_table, tables))
+            else:
+                per_table_res = [_audit_single_table(tbl) for tbl in tables]
+            if bio_t_fut is not None:
+                bio_t_rep = bio_t_fut.result()
+    else:
+        per_table_res = [_audit_single_table(tbl) for tbl in tables]
+        if with_bio_at:
+            bio_t_rep = bio_oracles.audit_bio_tables(
+                res_dir,
+                project_dir=proj_d_t,
+                legacy_archives=verified_legacy_at,
+                active_code_dirs=active_code_dirs_at or None,
+            )
+
+    for t_core_hits, _ in per_table_res:
+        findings.extend(t_core_hits)
 
     # 5. ORPHAN_FRANKEN_TABLE (CRITICAL): check table writer provenance when governed or --scripts-dir supplied
     scripts_dir_arg = getattr(args, "scripts_dir", None)
@@ -3502,41 +3736,11 @@ def cmd_audit_tables(args: argparse.Namespace) -> int:
                     }
                 )
 
-    # v3.3.0: Always enforce SMALL_N_ASYMPTOTIC_ZERO_P and LEDGER/SEPARATION invariants in audit-tables
-    proj_arg_t = getattr(args, "project_dir", None)
-    proj_d_t: Optional[Path] = Path(proj_arg_t).resolve() if proj_arg_t else None
-    if proj_d_t is None:
-        for anc in [res_dir, *res_dir.parents]:
-            if (anc / "00_governance").is_dir():
-                proj_d_t = anc.resolve()
-                break
-    for tbl in tables:
-        try:
-            t_fields, t_rows = bio_oracles._read_delimited(tbl)
-        except Exception:
-            continue
-        if not t_fields or not t_rows:
-            continue
-        try:
-            t_rel = tbl.relative_to(res_dir).as_posix()
-        except ValueError:
-            t_rel = tbl.name
-        for v33_d in (
-            bio_oracles.audit_small_n_asymptotic_zero_p(t_rows, t_fields, t_rel)
-            + bio_oracles.audit_ledger_and_separation_invariants(t_rows, t_fields, t_rel, path=tbl, project_dir=proj_d_t)
-        ):
-            findings.append(
-                {
-                    "table": str(v33_d.get("file") or t_rel),
-                    "rule": str(v33_d.get("rule") or ""),
-                    "severity": str(v33_d.get("severity") or "CRITICAL"),
-                    "detail": str(v33_d.get("detail") or ""),
-                    **{k: v for k, v in v33_d.items() if k not in {"file", "rule", "severity", "detail"}},
-                }
-            )
+    # v3.3.0 / v3.3.1: Merge per-table bio invariants in canonical sorted table order
+    for _, t_v33_hits in per_table_res:
+        findings.extend(t_v33_hits)
 
-    if getattr(args, "with_bio_oracles", False):
-        bio_t_rep = bio_oracles.audit_bio_tables(res_dir, project_dir=proj_d_t)
+    if with_bio_at and bio_t_rep is not None:
         seen_tb_keys: Set[Tuple[str, str, Any]] = {
             (str(f.get("rule") or ""), Path(str(f.get("table") or f.get("file") or "")).name, f.get("row"))
             for f in findings
@@ -4352,18 +4556,21 @@ def cmd_audit_privacy(args: argparse.Namespace) -> int:
                 extra_rules.append((f"CUSTOM_PATTERN_{idx}", re.compile(p_clean, flags=re.IGNORECASE)))
 
     check_jargon = bool(getattr(args, "check_public_jargon", False))
-    findings: List[Dict[str, Any]] = []
-    scanned = 0
+    serial_ap = bool(getattr(args, "serial", False))
+    workers_ap = int(getattr(args, "workers", 0) or 0)
+    eligible_files: List[Path] = []
     for f in sorted(target.rglob("*")):
         if not f.is_file() or f.suffix not in text_exts:
             continue
         if any(part in {".git", "__pycache__", ".venv", ".snapshots"} for part in f.parts):
             continue
-        scanned += 1
+        eligible_files.append(f)
+
+    def _scan_one_privacy_file(f: Path) -> List[Dict[str, Any]]:
         rel_lbl = f.relative_to(target).as_posix()
         raw_text = f.read_text(encoding="utf-8", errors="replace")
         lines = raw_text.splitlines()
-        findings.extend(_scan_privacy_lines(lines, rel_lbl, extra_rules))
+        out_f: List[Dict[str, Any]] = list(_scan_privacy_lines(lines, rel_lbl, extra_rules))
         if check_jargon:
             if f.name.endswith(".canvas.json"):
                 canvas_lines: List[str] = []
@@ -4398,14 +4605,27 @@ def cmd_audit_privacy(args: argparse.Namespace) -> int:
                                             if ln_s not in seen_cs:
                                                 seen_cs.add(ln_s)
                                                 canvas_lines.append(ln_s)
-                findings.extend(
+                out_f.extend(
                     evidence_pack.scan_public_jargon_lines(
                         canvas_lines if canvas_lines else lines,
                         rel_lbl,
                     )
                 )
             else:
-                findings.extend(evidence_pack.scan_public_jargon_lines(lines, rel_lbl))
+                out_f.extend(evidence_pack.scan_public_jargon_lines(lines, rel_lbl))
+        return out_f
+
+    nw_ap = _resolve_worker_count(serial_ap, workers_ap, len(eligible_files), cap=8, min_items=4)
+    if nw_ap > 1:
+        with ThreadPoolExecutor(max_workers=nw_ap) as ex_ap:
+            per_priv = list(ex_ap.map(_scan_one_privacy_file, eligible_files))
+    else:
+        per_priv = [_scan_one_privacy_file(f) for f in eligible_files]
+
+    findings: List[Dict[str, Any]] = []
+    for pf_hits in per_priv:
+        findings.extend(pf_hits)
+    scanned = len(eligible_files)
 
     report = {
         "status": "PRIVACY-CLEAN" if len(findings) == 0 else "PRIVACY-LEAK-DETECTED",
@@ -4427,7 +4647,7 @@ def cmd_export_evidence_pack(args: argparse.Namespace) -> int:
         to_float=_to_float,
         sha256_file=_sha256_file,
         verify_freeze_manifest=_verify_freeze_manifest,
-        version="3.3.0",
+        version="3.3.1",
     )
 
 
@@ -4487,6 +4707,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_frz.add_argument("--root", default=None)
     p_frz.add_argument("--paths", nargs="*", default=[])
     p_frz.add_argument("--remote-raw-attestation", default=None)
+    p_frz.add_argument("--serial", action="store_true", help="Disable parallel hashing (debug mode)")
+    p_frz.add_argument("--workers", type=int, default=0, help="Worker thread cap (0=auto)")
     p_frz.add_argument("--output", default=None)
 
     p_shd = sub.add_parser("shadow-diff", help="Compare baseline results/ vs results_shadow/")
@@ -4521,6 +4743,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ac.add_argument("--allow-ephemeral-target", action="store_true")
     p_ac.add_argument("--allow-partial-scope", action="store_true")
     p_ac.add_argument("--forbidden-inputs", default=None, help="Optional JSON listing deprecated legacy inputs to block")
+    p_ac.add_argument("--active-scope-config", default=None, help="Optional JSON declaring active_scope and immutable_legacy_archives")
+    p_ac.add_argument("--serial", action="store_true", help="Disable batch Rscript & parallel scanning (debug mode)")
+    p_ac.add_argument("--workers", type=int, default=0, help="Worker thread cap (0=auto)")
     p_ac.add_argument("--output", default=None)
 
     p_at = sub.add_parser("audit-tables", help="Scan CSV/TSV outputs for numerical pathologies")
@@ -4529,7 +4754,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_at.add_argument("--require-fdr", action="store_true")
     p_at.add_argument("--with-bio-oracles", action="store_true")
     p_at.add_argument("--project-dir", default=None)
+    p_at.add_argument("--active-scope-config", default=None, help="Optional JSON declaring active_scope and immutable_legacy_archives")
     p_at.add_argument("--limit", type=int, default=200)
+    p_at.add_argument("--serial", action="store_true", help="Disable parallel table scanning (debug mode)")
+    p_at.add_argument("--workers", type=int, default=0, help="Worker thread cap (0=auto)")
     p_at.add_argument("--output", default=None)
 
     p_av = sub.add_parser("audit-verdict", help="Verify review markdown citations & disk grounding")
@@ -4621,6 +4849,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ap.add_argument("--target-dir", required=True)
     p_ap.add_argument("--extra-patterns", default=None)
     p_ap.add_argument("--check-public-jargon", action="store_true")
+    p_ap.add_argument("--serial", action="store_true", help="Disable parallel privacy scanning (debug mode)")
+    p_ap.add_argument("--workers", type=int, default=0, help="Worker thread cap (0=auto)")
     p_ap.add_argument("--output", default=None)
 
     p_wi = sub.add_parser("world-init", help="Initialize SQLite Structured World Model")
@@ -4764,7 +4994,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_gp.add_argument("--curr-round-json", default=None, help="Optional current review round JSON for anti-shrinkage diff")
     p_gp.add_argument("--decisions", default=None, help="Optional DECISIONS.md path for documented exclusions")
     p_gp.add_argument("--forbidden-inputs", default=None, help="Optional JSON listing deprecated legacy inputs to block")
+    p_gp.add_argument("--active-scope-config", default=None, help="Optional JSON declaring active_scope and immutable_legacy_archives")
     p_gp.add_argument("--visual-hints-out", default=None, help="Optional path to emit Danqing visual_intent_hints JSON")
+    p_gp.add_argument("--serial", action="store_true", help="Disable parallel sub-checks in gate-project (debug mode)")
+    p_gp.add_argument("--workers", type=int, default=0, help="Worker thread cap (0=auto)")
     p_gp.add_argument("--output", default=None)
 
     return p
@@ -4867,22 +5100,125 @@ def cmd_gate_project(args: argparse.Namespace) -> int:
     db_path = Path(args.db).resolve() if args.db else (proj / "00_governance" / "research_world.sqlite")
     bio_state = world_model.load_living_biology_state(db_path)
 
-    # 1. Biology code & table oracles (including L0 Excel XML comments & v3.2 oracles)
-    bio_code_rep = bio_oracles.audit_bio_code(target_dir, molecule_ontology=bio_state["molecule_ontology"])
-    bio_tbl_rep = bio_oracles.audit_bio_tables(results_dir, causal_dag=bio_state["causal_dag"], project_dir=proj)
+    scope_cfg_gp, scope_cheat_gp = evidence_pack.load_and_validate_active_scope_for_audit(
+        getattr(args, "active_scope_config", None),
+        proj,
+    )
+    verified_legacy_gp = scope_cfg_gp.get("verified_legacy_archives") or []
+    active_code_dirs_gp: List[Path] = []
+    for cd_raw in ((scope_cfg_gp.get("active_scope") or {}).get("code_dirs") or []):
+        if cd_raw:
+            cd_p = Path(str(cd_raw))
+            cd_res = cd_p.resolve() if cd_p.is_absolute() else (proj / cd_p).resolve()
+            if cd_res.exists():
+                active_code_dirs_gp.append(cd_res)
 
-    # 1b. Locked assay/formula parity check
-    formula_lock_defects: List[Dict[str, Any]] = []
+    serial_gp = bool(getattr(args, "serial", False))
+    workers_gp = int(getattr(args, "workers", 0) or 0)
     gov_dir_gp = proj / "00_governance"
-    if gov_dir_gp.exists():
-        for lp_cand in sorted(gov_dir_gp.glob("*ASSAY_LOCK*.json")):
-            if re.search(r"(?i)(?:receipt|verify)\.json$", lp_cand.name):
-                continue
-            formula_lock_defects.extend(
-                evidence_pack.audit_locked_formula_parity(
-                    proj, lp_cand, results_dir=results_dir, target_dir=target_dir
+    gov_dir_gp.mkdir(parents=True, exist_ok=True)
+    code_out = gov_dir_gp / "_gate_audit_code.json"
+    tbl_out = gov_dir_gp / "_gate_audit_tables.json"
+    frz_out = gov_dir_gp / "_gate_freeze.json"
+    cli_self = str(Path(__file__).resolve())
+
+    code_argv = ["audit-code", "--target-dir", str(target_dir), "--strict", "--output", str(code_out)]
+    if getattr(args, "forbidden_inputs", None):
+        code_argv.extend(["--forbidden-inputs", str(args.forbidden_inputs)])
+    if getattr(args, "active_scope_config", None):
+        code_argv.extend(["--active-scope-config", str(args.active_scope_config)])
+    if serial_gp:
+        code_argv.append("--serial")
+
+    tbl_argv = ["audit-tables", "--results-dir", str(results_dir), "--require-fdr", "--output", str(tbl_out)]
+    if getattr(args, "active_scope_config", None):
+        tbl_argv.extend(["--active-scope-config", str(args.active_scope_config)])
+    if serial_gp:
+        tbl_argv.append("--serial")
+
+    man_p = Path(args.manifest).resolve() if args.manifest else (gov_dir_gp / "FROZEN_MANIFEST.tsv")
+    frz_argv = ["freeze", "--mode", "verify", "--manifest", str(man_p), "--root", str(proj), "--output", str(frz_out)]
+    if serial_gp:
+        frz_argv.append("--serial")
+
+    def _run_formula_locks() -> List[Dict[str, Any]]:
+        out_ld: List[Dict[str, Any]] = list(scope_cheat_gp)
+        if gov_dir_gp.exists():
+            for lp_cand in sorted(gov_dir_gp.glob("*ASSAY_LOCK*.json")):
+                if re.search(r"(?i)(?:receipt|verify)\.json$", lp_cand.name):
+                    continue
+                if verified_legacy_gp and evidence_pack._is_in_legacy_archives(lp_cand, proj, verified_legacy_gp):
+                    continue
+                out_ld.extend(
+                    evidence_pack.audit_locked_formula_parity(
+                        proj,
+                        lp_cand,
+                        results_dir=results_dir,
+                        target_dir=target_dir,
+                        legacy_archives=verified_legacy_gp,
+                    )
                 )
+        return out_ld
+
+    def _run_sub_cli(sub_argv: List[str]) -> int:
+        proc = subprocess.run(
+            [sys.executable, cli_self, *sub_argv],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return int(proc.returncode)
+
+    if serial_gp:
+        bio_code_rep = bio_oracles.audit_bio_code(
+            target_dir,
+            molecule_ontology=bio_state["molecule_ontology"],
+            legacy_archives=verified_legacy_gp,
+            project_root=proj,
+        )
+        bio_tbl_rep = bio_oracles.audit_bio_tables(
+            results_dir,
+            causal_dag=bio_state["causal_dag"],
+            project_dir=proj,
+            legacy_archives=verified_legacy_gp,
+            active_code_dirs=active_code_dirs_gp or None,
+        )
+        formula_lock_defects = _run_formula_locks()
+        code_rc = _run_sub_cli(code_argv)
+        tbl_rc = _run_sub_cli(tbl_argv)
+        freeze_rc = _run_sub_cli(frz_argv) if man_p.exists() else 0
+        visual_hints = bio_oracles.infer_visual_intent_hints(results_dir)
+    else:
+        gp_pool_n = workers_gp if workers_gp > 0 else min(6, os.cpu_count() or 4)
+        with ThreadPoolExecutor(max_workers=max(1, gp_pool_n)) as ex_gp:
+            f_bc = ex_gp.submit(
+                bio_oracles.audit_bio_code,
+                target_dir,
+                molecule_ontology=bio_state["molecule_ontology"],
+                legacy_archives=verified_legacy_gp,
+                project_root=proj,
             )
+            f_bt = ex_gp.submit(
+                bio_oracles.audit_bio_tables,
+                results_dir,
+                causal_dag=bio_state["causal_dag"],
+                project_dir=proj,
+                legacy_archives=verified_legacy_gp,
+                active_code_dirs=active_code_dirs_gp or None,
+            )
+            f_fl = ex_gp.submit(_run_formula_locks)
+            f_code = ex_gp.submit(_run_sub_cli, code_argv)
+            f_tbl = ex_gp.submit(_run_sub_cli, tbl_argv)
+            f_frz = ex_gp.submit(_run_sub_cli, frz_argv) if man_p.exists() else None
+            f_vh = ex_gp.submit(bio_oracles.infer_visual_intent_hints, results_dir)
+
+            bio_code_rep = f_bc.result()
+            bio_tbl_rep = f_bt.result()
+            formula_lock_defects = f_fl.result()
+            code_rc = f_code.result()
+            tbl_rc = f_tbl.result()
+            freeze_rc = f_frz.result() if f_frz is not None else 0
+            visual_hints = f_vh.result()
 
     # 2. Cross-round anti-shrinkage regression diff
     decisions_txt = ""
@@ -4900,34 +5236,13 @@ def cmd_gate_project(args: argparse.Namespace) -> int:
             bio_state["review_rounds"][-2], bio_state["review_rounds"][-1], decisions_text=decisions_txt
         )
 
-    # 3. Standard AST audit-code & audit-tables (captured cleanly without polluting stdout)
-    import contextlib
-    import io
-
-    code_out = proj / "00_governance" / "_gate_audit_code.json"
-    tbl_out = proj / "00_governance" / "_gate_audit_tables.json"
-    code_out.parent.mkdir(parents=True, exist_ok=True)
-    code_argv = ["audit-code", "--target-dir", str(target_dir), "--strict", "--output", str(code_out)]
-    if getattr(args, "forbidden_inputs", None):
-        code_argv.extend(["--forbidden-inputs", str(args.forbidden_inputs)])
-    with contextlib.redirect_stdout(io.StringIO()):
-        code_rc = main(code_argv)
-        tbl_rc = main(["audit-tables", "--results-dir", str(results_dir), "--require-fdr", "--output", str(tbl_out)])
     code_rep = json.loads(code_out.read_text(encoding="utf-8")) if code_out.exists() else {}
     tbl_rep = json.loads(tbl_out.read_text(encoding="utf-8")) if tbl_out.exists() else {}
-
-    # 4. Optional freeze manifest verification
-    freeze_rc = 0
-    freeze_status = "SKIPPED_NO_MANIFEST"
-    man_p = Path(args.manifest).resolve() if args.manifest else (proj / "00_governance" / "FROZEN_MANIFEST.tsv")
     if man_p.exists():
-        frz_out = proj / "00_governance" / "_gate_freeze.json"
-        with contextlib.redirect_stdout(io.StringIO()):
-            freeze_rc = main(["freeze", "--mode", "verify", "--manifest", str(man_p), "--root", str(proj), "--output", str(frz_out)])
         freeze_status = json.loads(frz_out.read_text(encoding="utf-8")).get("status", "UNKNOWN") if frz_out.exists() else "UNKNOWN"
+    else:
+        freeze_status = "SKIPPED_NO_MANIFEST"
 
-    # 5. Auto-inferred visual intent hints for Danqing routing
-    visual_hints = bio_oracles.infer_visual_intent_hints(results_dir)
     if args.visual_hints_out:
         vh_p = Path(args.visual_hints_out).resolve()
         vh_p.parent.mkdir(parents=True, exist_ok=True)

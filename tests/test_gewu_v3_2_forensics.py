@@ -257,9 +257,9 @@ def test_v3_2_locked_formula_parity_and_meta_r_ast(tmp_path: Path) -> None:
 
 
 def test_v3_2_release_seal_requires_passing_ship_gate_and_version_sync(tmp_path: Path) -> None:
-    # Verify version 3.3.0 sync (no stale 2.1.1 in gewu_cli / evidence_pack)
-    assert 'version="3.3.0"' in GEWU_CLI.read_text(encoding="utf-8")
-    assert 'version: str = "3.3.0"' in (SCRIPTS_DIR / "evidence_pack.py").read_text(encoding="utf-8")
+    # Verify version 3.3.1 sync (no stale 2.1.1 in gewu_cli / evidence_pack)
+    assert 'version="3.3.1"' in GEWU_CLI.read_text(encoding="utf-8")
+    assert 'version: str = "3.3.1"' in (SCRIPTS_DIR / "evidence_pack.py").read_text(encoding="utf-8")
 
     # Minimal valid project to test RELEASE_SEAL_WITHOUT_SHIP_GATE_PASS
     proj = tmp_path / "proj_seal"
@@ -284,7 +284,7 @@ def test_v3_2_release_seal_requires_passing_ship_gate_and_version_sync(tmp_path:
         env_overrides={"ANTIGRAVITY_CONVERSATION_ID": "author_sess_v32"},
     )
     assert r_exp.returncode == 0, r_exp.stdout + r_exp.stderr
-    assert json.loads(bundle.read_text(encoding="utf-8"))["producer"]["version"] == "3.3.0"
+    assert json.loads(bundle.read_text(encoding="utf-8"))["producer"]["version"] == "3.3.1"
 
     tmpl = proj / "draft.tmpl.md"
     tmpl.write_text("Primary score is {{CLAIM:CL_1}}.\n", encoding="utf-8")

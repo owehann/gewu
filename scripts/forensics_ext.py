@@ -556,11 +556,37 @@ def scan_code_unparsed_excel_intake(path: Path, text: str) -> List[Dict[str, Any
     return findings
 
 
+def _is_in_legacy_paths(fp: Path, proj: Path, legacy_archives: Optional[Sequence[Any]]) -> bool:
+    if not legacy_archives:
+        return False
+    rfp = fp.resolve()
+    for ent in legacy_archives:
+        raw_p = ent.get("path") if isinstance(ent, dict) else ent
+        if not raw_p:
+            continue
+        lp = Path(str(raw_p))
+        lp = lp.resolve() if lp.is_absolute() else (proj / lp).resolve()
+        if rfp == lp:
+            return True
+        try:
+            rfp.relative_to(lp)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+_WB_FILENAME_REF_RE = re.compile(r"([A-Za-z0-9_.\-]+\.xls[xm])\b", re.IGNORECASE)
+
+
 def scan_excel_comments_and_intake(
     project_dir: Path,
     code_dir: Optional[Path] = None,
+    *,
+    legacy_archives: Optional[Sequence[Any]] = None,
+    active_code_dirs: Optional[Sequence[Path]] = None,
 ) -> List[Dict[str, Any]]:
-    """Scan all .xlsx/.xlsm archives for non-empty XML comments and verify upstream scripts parse them."""
+    """Scan active .xlsx/.xlsm archives for non-empty XML comments and verify active scripts parse them."""
     proj = Path(project_dir).resolve()
     cdir = Path(code_dir).resolve() if code_dir else proj
     workbooks_with_comments: List[Tuple[Path, int]] = []
@@ -573,38 +599,98 @@ def scan_excel_comments_and_intake(
                 for part in fp.relative_to(proj).parts
             ):
                 continue
+            if _is_in_legacy_paths(fp, proj, legacy_archives):
+                continue
             cmts = _extract_xlsx_nonempty_comments(fp)
             if cmts:
                 workbooks_with_comments.append((fp, len(cmts)))
     if not workbooks_with_comments:
         return []
 
-    bare_scripts: List[Tuple[Path, int]] = []
+    scan_roots: List[Path] = []
+    if active_code_dirs:
+        for acd in active_code_dirs:
+            ap = Path(acd).resolve()
+            if ap.exists() and not _is_in_legacy_paths(ap, proj, legacy_archives):
+                scan_roots.append(ap)
+    if not scan_roots and cdir.exists():
+        scan_roots = [cdir]
+
+    # Collect per-script metadata: (path, bare_line_or_0, has_parser, wb_refs_lower, txt_lower)
+    script_records: List[Tuple[Path, int, bool, Set[str], str]] = []
+    seen_scripts: Set[Path] = set()
     any_parser_found = False
-    if cdir.exists():
-        for fp in sorted(cdir.rglob("*")):
-            if not fp.is_file() or fp.suffix.lower() not in {".py", ".r"}:
-                continue
-            if "test_" in fp.name or fp.parent.name == "tests":
-                continue
-            if any(
-                part in _EXCEL_SKIP_DIRS or part.startswith(".") or part.lower().startswith("99_archive") or part.lower().startswith("archive_")
-                for part in fp.relative_to(cdir).parts
-            ):
-                continue
-            txt = fp.read_text(encoding="utf-8", errors="replace")
-            if _EXCEL_COMMENT_PARSE_RE.search(txt):
-                any_parser_found = True
-            elif _BARE_EXCEL_READ_RE.search(txt):
-                m = _BARE_EXCEL_READ_RE.search(txt)
-                ln = txt[: m.start()].count("\n") + 1 if m else 1
-                bare_scripts.append((fp, ln))
+
+    def _inspect_script(fp: Path, base_root: Path) -> None:
+        nonlocal any_parser_found
+        rfp = fp.resolve()
+        if rfp in seen_scripts:
+            return
+        if not rfp.is_file() or rfp.suffix.lower() not in {".py", ".r"}:
+            return
+        if "test_" in rfp.name or rfp.parent.name == "tests":
+            return
+        try:
+            rel_parts = rfp.relative_to(base_root).parts
+        except ValueError:
+            rel_parts = rfp.parts
+        if any(
+            part in _EXCEL_SKIP_DIRS or part.startswith(".") or part.lower().startswith("99_archive") or part.lower().startswith("archive_")
+            for part in rel_parts
+        ):
+            return
+        if _is_in_legacy_paths(rfp, proj, legacy_archives):
+            return
+        seen_scripts.add(rfp)
+        txt = rfp.read_text(encoding="utf-8", errors="replace")
+        has_parser = bool(_EXCEL_COMMENT_PARSE_RE.search(txt))
+        if has_parser:
+            any_parser_found = True
+        bare_ln = 0
+        if not has_parser:
+            m = _BARE_EXCEL_READ_RE.search(txt)
+            if m:
+                bare_ln = txt[: m.start()].count("\n") + 1
+        wb_refs = {m.group(1).lower() for m in _WB_FILENAME_REF_RE.finditer(txt)}
+        script_records.append((rfp, bare_ln, has_parser, wb_refs, txt.lower()))
+
+    for sr in scan_roots:
+        if sr.is_file():
+            _inspect_script(sr, sr.parent)
+        else:
+            for fp in sorted(sr.rglob("*")):
+                _inspect_script(fp, sr)
 
     findings: List[Dict[str, Any]] = []
-    if bare_scripts or not any_parser_found:
-        for wb_path, n_cmts in workbooks_with_comments:
-            rel_wb = str(wb_path.relative_to(proj))
-            offenders = ", ".join(f"{p.name}:L{ln}" for p, ln in bare_scripts[:5]) or "no XML comment parser found"
+    for wb_path, n_cmts in workbooks_with_comments:
+        rel_wb = str(wb_path.relative_to(proj))
+        wb_name_low = wb_path.name.lower()
+        wb_stem_low = wb_path.stem.lower()
+
+        bare_for_wb: List[Tuple[Path, int]] = []
+        generic_bare: List[Tuple[Path, int]] = []
+        parsers_for_wb: List[Path] = []
+
+        for sp, bare_ln, has_parser, wb_refs, txt_low in script_records:
+            refs_this_wb = (
+                wb_name_low in wb_refs
+                or any(Path(r).stem.lower() == wb_stem_low for r in wb_refs)
+                or (wb_name_low in txt_low)
+            )
+            if has_parser:
+                if refs_this_wb or not wb_refs:
+                    parsers_for_wb.append(sp)
+            elif bare_ln > 0:
+                if refs_this_wb:
+                    bare_for_wb.append((sp, bare_ln))
+                elif not wb_refs:
+                    # Script reads an Excel path from variable/arg without naming another workbook
+                    generic_bare.append((sp, bare_ln))
+                # Otherwise script explicitly reads a different specific .xlsx/.xlsm workbook -> do not cross-blame
+
+        matched_offenders = bare_for_wb + generic_bare
+        if matched_offenders or (not parsers_for_wb and not any_parser_found):
+            offenders = ", ".join(f"{p.name}:L{ln}" for p, ln in matched_offenders[:5]) or "no XML comment parser found"
             findings.append(
                 {
                     "rule": "UNPARSED_EXCEL_COMMENTS_CLINICAL_DATA_LOSS",

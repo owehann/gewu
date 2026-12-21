@@ -18,13 +18,16 @@ description: Master empirical verification OS (Stage-0 Biology Lock, Living Worl
    python3 scripts/gewu_cli.py gate-project --project-dir <proj> --results-dir <proj>/results
    ```
 
-## 2. Four Battle-Tested Reasoning Prompts (Mandatory on Major Milestones)
-- **Cold-Read Reality Check**: Hand raw tables/code without narrative framing to an isolated reviewer; demand independent recomputation before trusting any claim.
-- **Pre-Dispatch Loophole Audit**: Before dispatching any collaborator PPT/email or paper submission, run `gate-project` + cross-round diff + `wenshu ship-gate`.
-- **4-Question Expert Depth**: For every headline result ask: *(1) What would a top wet-lab biologist ask next? (2) What raw biological/assay assumption wasn't checked? (3) What orthogonal method/control falsifies this? (4) What proves the result outside our own pipeline?*
-- **Conflict Roundtable**: When statistical and biological interpretations collide, write competing hypotheses into `world_model.py` and run pairwise falsification instead of patching prose.
+## 2. Four Battle-Tested Reasoning Prompts
+- **Cold-Read Reality Check**: Hand raw tables/code without narrative to an isolated reviewer; demand independent recomputation first.
+- **Pre-Dispatch Loophole Audit**: Run `gate-project` + cross-round diff + `wenshu ship-gate` before any PPT/email/submission.
+- **4-Question Expert Depth**: Ask *(1) What would a top wet-lab biologist ask next? (2) What raw assay assumption wasn't checked? (3) What orthogonal control falsifies this? (4) What proves it outside our pipeline?*
+- **Conflict Roundtable**: Put competing biological/statistical hypotheses in `world_model.py` and run pairwise falsification.
 
-## 3. Pillar Handoff & Extended Reference
-- `gewu` owns `00_governance/` (`research_world.sqlite`, `CLAIMS_LEDGER.tsv`, `evidence_bundle.json`, `visual_intent_hints[]`), CompBio/ML validation (`gewu-method-forge`), `design-power` (`0.6x-0.7x` Winner's Curse shrinkage when `|g| > 1.0`), and `audit-privacy`.
-- Delegate plotting to **Danqing (`danqing plot` / `savefig_verified`)** and prose/decks to **Wenshu (`wenshu route` / `ship-gate`)**.
-- Full 28-subcommand reference: [references/cli_reference.md](references/cli_reference.md)
+## 3. Parallel Execution DAG & Self-Check
+- **4-Stage DAG**: **Stage A** (5-way read-only ∥: `audit-code ∥ audit-tables ∥ audit-privacy ∥ audit-visual ∥ audit-entailment`) → **Stage B** (serial: `freeze` → `evidence_bundle`) → **Stage C** (3-way ∥: `freeze verify ∥ audit-deck ∥ verify-evidence-binding`) → **Stage D** (last-write `wenshu ship-gate`).
+- **Self-Check**: Parallelize iff read-only/independent + `N>=3` + sorted merge (batch `Rscript`, `ThreadPool` I/O/SHA, `ProcessPool` PDF/CPU; `--serial` debug). Never parallelize shared manifest/SQLite writes.
+
+## 4. Pillar Handoff & Extended Reference
+- `gewu` owns `00_governance/` (`research_world.sqlite`, `CLAIMS_LEDGER.tsv`, `evidence_bundle.json`, `visual_intent_hints[]`), `gewu-method-forge`, `design-power`, and `audit-privacy`.
+- Delegate plotting to **Danqing** and prose/decks to **Wenshu**. Full CLI: [references/cli_reference.md](references/cli_reference.md)
