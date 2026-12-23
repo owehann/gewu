@@ -2325,6 +2325,294 @@ def cmd_meta_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_scan_anomalies(args: argparse.Namespace) -> int:
+    import anomaly_scanner  # type: ignore
+
+    res = anomaly_scanner.scan_project_anomalies(
+        args.results_dirs,
+        ledger_path=args.ledger,
+        project_root=args.project_root,
+    )
+    now = world_model._utc_now_iso()
+    if args.db:
+        with world_model._connect(Path(args.db)) as conn:
+            world_model.ensure_schema(conn)
+            for idx, item in enumerate(res["anomalies"], 1):
+                aid = f"ANOM_{args.domain.upper()}_{idx:03d}"
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO anomaly_register (
+                        anomaly_id, domain, anomaly_class, source_file, entity, metric,
+                        observed_value, summary, suggested_seats_json, status, detected_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)
+                    """,
+                    (
+                        aid,
+                        args.domain,
+                        item["anomaly_class"],
+                        item["source_file"],
+                        item["entity"],
+                        item["metric"],
+                        item.get("value"),
+                        item["summary"],
+                        json.dumps(item.get("suggested_frontier_seats") or [], ensure_ascii=False),
+                        now,
+                    ),
+                )
+            conn.commit()
+    _write_json_out(res, args.output)
+    return 0
+
+
+def cmd_register_platt_tree(args: argparse.Namespace) -> int:
+    spec = json.loads(Path(args.tree_json).read_text(encoding="utf-8"))
+    tree_id = str(spec.get("tree_id") or args.tree_id or "").strip()
+    domain = str(spec.get("domain") or args.domain or "").strip()
+    problem_statement = str(spec.get("problem_statement") or "").strip()
+    hypotheses = spec.get("hypotheses") or []
+    kill_tests = spec.get("kill_tests") or []
+    routes = spec.get("routes") or []
+    wf_mode = str(spec.get("workflow_mode") or "exploration").lower()
+
+    errors: List[str] = []
+    if not tree_id or not domain or not problem_statement:
+        errors.append("PLATT_MISSING_METADATA: tree_id, domain, and problem_statement are required")
+
+    cats = {str(h.get("category") or "").strip().upper() for h in hypotheses if isinstance(h, dict)}
+    for req_cat in ("MECHANISTIC_OR_METHOD", "ARTIFACT_CONFOUNDER", "CONSERVATIVE_NULL"):
+        if req_cat not in cats:
+            errors.append(f"PLATT_MISSING_HYPOTHESIS_CATEGORY:{req_cat}")
+
+    drylab_tests = [
+        t for t in kill_tests
+        if isinstance(t, dict)
+        and str(t.get("execution_tier") or "").upper() == "DRYLAB_48H_KILL_TEST"
+        and str(t.get("kill_threshold") or "").strip()
+        and str(t.get("discriminating_observable") or "").strip()
+    ]
+    if not drylab_tests:
+        errors.append("PLATT_MISSING_DRYLAB_48H_KILL_TEST_WITH_THRESHOLD")
+
+    route_types = {str(r.get("route_type") or "").strip().upper() for r in routes if isinstance(r, dict)}
+    for req_rt in ("SAFE_FLOOR", "FRONTIER_LEAP", "PARADIGM_INVERSION"):
+        if req_rt not in route_types:
+            errors.append(f"PLATT_MISSING_FRONTIER_ROUTE:{req_rt}")
+
+    if errors:
+        _write_json_out({"status": "PLATT-TREE-REJECTED", "tree_id": tree_id, "errors": errors}, args.output)
+        return 1
+
+    now = world_model._utc_now_iso()
+    with world_model._connect(Path(args.db)) as conn:
+        world_model.ensure_schema(conn)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO platt_inference_trees (
+                tree_id, domain, problem_statement, hypotheses_json, status, workflow_mode, created_at
+            ) VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?)
+            """,
+            (tree_id, domain, problem_statement, json.dumps(hypotheses, ensure_ascii=False), wf_mode, now),
+        )
+        for idx, kt in enumerate(kill_tests, 1):
+            tid = str(kt.get("test_id") or f"{tree_id}_KT{idx:02d}")
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO platt_kill_tests (
+                    test_id, tree_id, hypothesis_a, hypothesis_b, discriminating_observable,
+                    pred_under_a, pred_under_b, pred_under_null, execution_tier,
+                    kill_threshold, status, outcome_receipt_path, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tid,
+                    tree_id,
+                    str(kt.get("hypothesis_a") or ""),
+                    str(kt.get("hypothesis_b") or ""),
+                    str(kt.get("discriminating_observable") or ""),
+                    str(kt.get("pred_under_a") or ""),
+                    str(kt.get("pred_under_b") or ""),
+                    str(kt.get("pred_under_null") or ""),
+                    str(kt.get("execution_tier") or "DRYLAB_48H_KILL_TEST"),
+                    str(kt.get("kill_threshold") or ""),
+                    str(kt.get("status") or "PENDING"),
+                    str(kt.get("outcome_receipt_path") or ""),
+                    now,
+                ),
+            )
+        for idx, rt in enumerate(routes, 1):
+            rid = str(rt.get("route_id") or f"{tree_id}_R{idx:02d}")
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO frontier_routes (
+                    route_id, tree_id, route_type, archetype, title, rationale, blocking_keys_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rid,
+                    tree_id,
+                    str(rt["route_type"]).upper(),
+                    str(rt.get("archetype") or ""),
+                    str(rt.get("title") or ""),
+                    str(rt.get("rationale") or ""),
+                    json.dumps(rt.get("blocking_keys") or [], ensure_ascii=False),
+                    now,
+                ),
+            )
+        conn.commit()
+
+    rep = {
+        "status": "PLATT-TREE-REGISTERED",
+        "tree_id": tree_id,
+        "domain": domain,
+        "workflow_mode": wf_mode,
+        "hypotheses_count": len(hypotheses),
+        "kill_tests_count": len(kill_tests),
+        "routes_count": len(routes),
+    }
+    _write_json_out(rep, args.output)
+    return 0
+
+
+def cmd_record_kill_test(args: argparse.Namespace) -> int:
+    now = world_model._utc_now_iso()
+    with world_model._connect(Path(args.db)) as conn:
+        world_model.ensure_schema(conn)
+        row = conn.execute("SELECT test_id FROM platt_kill_tests WHERE test_id = ?", (args.test_id,)).fetchone()
+        if row is None:
+            _write_json_out({"status": "NOT_FOUND", "test_id": args.test_id}, args.output)
+            return 1
+        conn.execute(
+            "UPDATE platt_kill_tests SET status = ?, outcome_receipt_path = ?, updated_at = ? WHERE test_id = ?",
+            (args.status, args.receipt_path or "", now, args.test_id),
+        )
+        conn.commit()
+    _write_json_out({"status": "KILL-TEST-UPDATED", "test_id": args.test_id, "outcome": args.status}, args.output)
+    return 0
+
+
+def cmd_load_frontier_priors(args: argparse.Namespace) -> int:
+    import evidence_pack  # type: ignore
+
+    priors_p = (
+        Path(args.priors_json).expanduser().resolve()
+        if args.priors_json
+        else (Path(__file__).resolve().parent.parent / "resources" / "frontier_exemplar_priors.json")
+    )
+    if not priors_p.exists():
+        _write_json_out({"status": "PRIORS-MISSING", "path": str(priors_p)}, args.output)
+        return 1
+    raw_txt = priors_p.read_text(encoding="utf-8")
+    data = json.loads(raw_txt)
+    calc_sha = evidence_pack.canonical_payload_sha256(data, "priors_sha256")
+    decl_sha = str(data.get("priors_sha256") or "").lower()
+    jargon_hits = evidence_pack.scan_public_jargon_lines(raw_txt.splitlines(), priors_p.name)
+    if calc_sha != decl_sha:
+        _write_json_out(
+            {"status": "PRIORS-SHA-MISMATCH", "expected": decl_sha, "computed": calc_sha},
+            args.output,
+        )
+        return 1
+    if jargon_hits:
+        _write_json_out({"status": "PRIORS-JARGON-REJECTED", "jargon_hits": jargon_hits}, args.output)
+        return 1
+    out = {
+        "status": "PRIORS-VERIFIED",
+        "priors_tag": "UNVERIFIED_EXTERNAL_PRIOR",
+        "priors_sha256": calc_sha,
+        "template_count": len(data.get("archetype_templates") or []),
+        "archetype_templates": data.get("archetype_templates") or [],
+    }
+    _write_json_out(out, args.output)
+    return 0
+
+
+def cmd_council_index(args: argparse.Namespace) -> int:
+    import council_fsm  # type: ignore
+    import council_router  # type: ignore
+    import surface_indexer  # type: ignore
+
+    manifest = surface_indexer.build_surface_manifest(
+        args.project_dir,
+        active_scope_config=args.active_scope_config,
+        chunk_lines=int(args.chunk_lines),
+        include_files=args.include_files or None,
+    )
+    if args.manifest_out:
+        mp = Path(args.manifest_out).expanduser().resolve()
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    seats = [s.strip() for s in str(args.seats).split(",") if s.strip()]
+    slices = surface_indexer.partition_slices(manifest, seat_ids=seats, mode=args.workflow_mode)
+    init_rep = council_fsm.init_run(
+        args.council_db,
+        run_id=args.run_id,
+        project_dir=args.project_dir,
+        manifest=manifest,
+        workflow_mode=args.workflow_mode,
+        tier=args.tier,
+        seat_assignments=slices,
+    )
+    drifts = council_router.detect_cross_file_version_drift(manifest, args.project_dir)
+    rep = {
+        "status": "COUNCIL-INDEXED",
+        "run": init_rep,
+        "manifest_sha256": manifest["manifest_sha256"],
+        "total_files": manifest["total_files"],
+        "total_chunks": manifest["total_chunks"],
+        "seat_chunk_counts": {k: len(v["chunk_ids"]) for k, v in slices.items()},
+        "cross_file_version_drifts": drifts,
+    }
+    _write_json_out(rep, args.output)
+    return 0
+
+
+def cmd_council_ingest(args: argparse.Namespace) -> int:
+    import council_fsm  # type: ignore
+
+    receipt = json.loads(Path(args.receipt_json).read_text(encoding="utf-8"))
+    res = council_fsm.ingest_seat_receipt(
+        args.council_db,
+        args.run_id,
+        receipt,
+        args.project_dir,
+        sweep_round=int(args.sweep_round),
+    )
+    _write_json_out(res, args.output)
+    return 0 if res.get("accepted") else 1
+
+
+def cmd_council_route(args: argparse.Namespace) -> int:
+    import council_router  # type: ignore
+
+    res = council_router.route_council_round(args.council_db, args.run_id, args.project_dir)
+    _write_json_out(res, args.output)
+    return 1 if res.get("blocked_by_uncovered") else 0
+
+
+def cmd_council_status(args: argparse.Namespace) -> int:
+    import council_fsm  # type: ignore
+
+    res = council_fsm.get_council_status(args.council_db, run_id=args.run_id)
+    _write_json_out(res, args.output)
+    return 0
+
+
+def cmd_council_close_ticket(args: argparse.Namespace) -> int:
+    import council_fsm  # type: ignore
+
+    res = council_fsm.close_ticket(
+        args.council_db,
+        args.ticket_id,
+        args.project_dir,
+        acceptance_passed=bool(args.acceptance_passed),
+        resolution_mode=args.resolution_mode,
+        verification_stdout=args.verification_stdout or "",
+        disclosure_proof=args.disclosure_proof or "",
+    )
+    _write_json_out(res, args.output)
+    return 0 if res.get("closed") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Gewu L0.5 Empirical Knowledge Condensation & InsightPro Adapter")
     sub = p.add_subparsers(dest="command", required=True)
@@ -2475,6 +2763,74 @@ def build_parser() -> argparse.ArgumentParser:
     mr.add_argument("--tsv-out", default=None)
     mr.add_argument("--output", default=None)
 
+    sa = sub.add_parser("scan-anomalies", help="Full-table zero-truncation Anomaly-First paradox scanner")
+    sa.add_argument("--results-dirs", nargs="+", required=True)
+    sa.add_argument("--ledger", default=None)
+    sa.add_argument("--project-root", default=None)
+    sa.add_argument("--db", default=None)
+    sa.add_argument("--domain", default="compbio")
+    sa.add_argument("--output", default=None)
+
+    pt = sub.add_parser("register-platt-tree", help="Register fail-closed Platt (1964) Strong Inference tree + 3 routes")
+    pt.add_argument("--db", required=True)
+    pt.add_argument("--tree-json", required=True)
+    pt.add_argument("--tree-id", default=None)
+    pt.add_argument("--domain", default=None)
+    pt.add_argument("--output", default=None)
+
+    rk = sub.add_parser("record-kill-test", help="Record outcome of a Platt dry-lab or wet-lab kill test")
+    rk.add_argument("--db", required=True)
+    rk.add_argument("--test-id", required=True)
+    rk.add_argument("--status", choices=["PENDING", "PASSED", "KILLED", "INCONCLUSIVE"], required=True)
+    rk.add_argument("--receipt-path", default="")
+    rk.add_argument("--output", default=None)
+
+    fp = sub.add_parser("load-frontier-priors", help="Verify SHA-256 and load read-only 20K frontier exemplar priors")
+    fp.add_argument("--priors-json", default=None)
+    fp.add_argument("--output", default=None)
+
+    ci = sub.add_parser("council-index", help="Build 100%%-coverage surface manifest, init council FSM, check version drift")
+    ci.add_argument("--council-db", required=True)
+    ci.add_argument("--project-dir", required=True)
+    ci.add_argument("--run-id", required=True)
+    ci.add_argument("--seats", default="V1,V2,V3,V4,V5,V6,V7,V8,V9,V10")
+    ci.add_argument("--tier", choices=["T1", "T2", "T3"], default="T2")
+    ci.add_argument("--workflow-mode", choices=["freeze", "exploration"], default="freeze")
+    ci.add_argument("--active-scope-config", default=None)
+    ci.add_argument("--include-files", nargs="*", default=None)
+    ci.add_argument("--chunk-lines", type=int, default=250)
+    ci.add_argument("--manifest-out", default=None)
+    ci.add_argument("--output", default=None)
+
+    cing = sub.add_parser("council-ingest", help="Validate tail-half disk anchors and ingest one seat receipt")
+    cing.add_argument("--council-db", required=True)
+    cing.add_argument("--run-id", required=True)
+    cing.add_argument("--project-dir", required=True)
+    cing.add_argument("--receipt-json", required=True)
+    cing.add_argument("--sweep-round", type=int, default=0)
+    cing.add_argument("--output", default=None)
+
+    cr = sub.add_parser("council-route", help="Zero-LLM 4-bucket council router (blocks if UNCOVERED_SURFACE non-empty)")
+    cr.add_argument("--council-db", required=True)
+    cr.add_argument("--run-id", required=True)
+    cr.add_argument("--project-dir", required=True)
+    cr.add_argument("--output", default=None)
+
+    cs = sub.add_parser("council-status", help="Print compaction-immune council FSM status and next required action")
+    cs.add_argument("--council-db", required=True)
+    cs.add_argument("--run-id", default=None)
+    cs.add_argument("--output", default=None)
+
+    cct = sub.add_parser("council-close-ticket", help="Fail-closed ticket closure requiring disk SHA change + passing verification")
+    cct.add_argument("--council-db", required=True)
+    cct.add_argument("--ticket-id", required=True)
+    cct.add_argument("--project-dir", required=True)
+    cct.add_argument("--acceptance-passed", action="store_true")
+    cct.add_argument("--resolution-mode", choices=["FIXED", "WONTFIX_DISCLOSED"], default="FIXED")
+    cct.add_argument("--verification-stdout", default="")
+    cct.add_argument("--disclosure-proof", default="")
+    cct.add_argument("--output", default=None)
+
     return p
 
 
@@ -2495,6 +2851,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "record-debate": cmd_record_debate,
         "evolve-hypothesis": cmd_evolve_hypothesis,
         "meta-review": cmd_meta_review,
+        "scan-anomalies": cmd_scan_anomalies,
+        "register-platt-tree": cmd_register_platt_tree,
+        "record-kill-test": cmd_record_kill_test,
+        "load-frontier-priors": cmd_load_frontier_priors,
+        "council-index": cmd_council_index,
+        "council-ingest": cmd_council_ingest,
+        "council-route": cmd_council_route,
+        "council-status": cmd_council_status,
+        "council-close-ticket": cmd_council_close_ticket,
     }
     return int(dispatch[args.command](args))
 

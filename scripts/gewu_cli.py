@@ -788,6 +788,17 @@ def _verify_freeze_manifest(
 
 
 def cmd_freeze(args: argparse.Namespace) -> int:
+    wf_mode = str(getattr(args, "workflow_mode", "freeze") or "freeze").strip().lower()
+    if wf_mode == "exploration":
+        report = {
+            "status": "PROVENANCE-BLOCKED",
+            "rule": "EXPLORATION_UNSEALED_CANNOT_SEAL",
+            "workflow_mode": "EXPLORATION_UNSEALED",
+            "seal_eligible": False,
+            "detail": "freeze is forbidden under --workflow-mode exploration; switch to --workflow-mode freeze before sealing.",
+        }
+        _write_json_out(report, args.output)
+        return 1
     manifest = Path(args.manifest).resolve()
     root = Path(args.root).resolve() if args.root else manifest.parent.parent.resolve()
     serial = bool(getattr(args, "serial", False))
@@ -4647,7 +4658,7 @@ def cmd_export_evidence_pack(args: argparse.Namespace) -> int:
         to_float=_to_float,
         sha256_file=_sha256_file,
         verify_freeze_manifest=_verify_freeze_manifest,
-        version="3.3.1",
+        version="3.4.0",
     )
 
 
@@ -4709,6 +4720,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_frz.add_argument("--remote-raw-attestation", default=None)
     p_frz.add_argument("--serial", action="store_true", help="Disable parallel hashing (debug mode)")
     p_frz.add_argument("--workers", type=int, default=0, help="Worker thread cap (0=auto)")
+    p_frz.add_argument("--workflow-mode", choices=["freeze", "exploration"], default="freeze")
     p_frz.add_argument("--output", default=None)
 
     p_shd = sub.add_parser("shadow-diff", help="Compare baseline results/ vs results_shadow/")
@@ -4792,6 +4804,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eep.add_argument("--design-audit", default=None)
     p_eep.add_argument("--frozen-manifest", default=None)
     p_eep.add_argument("--strict-frozen", action="store_true")
+    p_eep.add_argument("--workflow-mode", choices=["freeze", "exploration"], default="freeze")
     p_eep.add_argument("--assay-lock", default=None)
     p_eep.add_argument("--citations-bib", default=None)
     p_eep.add_argument("--project-id", default=None)
@@ -4835,6 +4848,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_veb.add_argument("--emit-defect-tickets", default=None)
     p_veb.add_argument("--emit-release-seal", default=None, help="Output path for signed gewu.release_seal.v2.0 when 0 defects")
     p_veb.add_argument("--allow-same-session-preflight", action="store_true")
+    p_veb.add_argument("--workflow-mode", choices=["freeze", "exploration"], default="freeze")
     p_veb.add_argument("--sap-contract", default=None, help="Optional pre-registered SAP contract JSON for scorecard verification")
     p_veb.add_argument("--scorecard-table", default=None, help="Optional scorecard CSV/TSV verified against --sap-contract")
     p_veb.add_argument("--replication-table", default=None, help="Optional replication matching table checked for zero-baseline strawman claims")
@@ -4998,6 +5012,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gp.add_argument("--visual-hints-out", default=None, help="Optional path to emit Danqing visual_intent_hints JSON")
     p_gp.add_argument("--serial", action="store_true", help="Disable parallel sub-checks in gate-project (debug mode)")
     p_gp.add_argument("--workers", type=int, default=0, help="Worker thread cap (0=auto)")
+    p_gp.add_argument("--workflow-mode", choices=["freeze", "exploration"], default="freeze")
     p_gp.add_argument("--output", default=None)
 
     return p
@@ -5265,8 +5280,34 @@ def cmd_gate_project(args: argparse.Namespace) -> int:
         blocking_failures.append(f"locked-formula:{len(formula_lock_defects)}_critical")
 
     passed = len(blocking_failures) == 0
+    wf_mode_gp = str(getattr(args, "workflow_mode", "freeze") or "freeze").strip().lower()
+    if wf_mode_gp == "exploration":
+        # Day-0 feasibility check mode: never emits PROJECT-GATES-CLEAN or seal_eligible=True
+        exp_blockers = [
+            b for b in blocking_failures
+            if b.startswith("audit-code:") or b.startswith("bio-code:")
+        ]
+        exp_passed = len(exp_blockers) == 0
+        report = {
+            "status": "EXPLORATION-FEASIBILITY-CHECKED" if exp_passed else "EXPLORATION-FEASIBILITY-BLOCKED",
+            "workflow_mode": "EXPLORATION_UNSEALED",
+            "seal_eligible": False,
+            "rule_notice": "EXPLORATION_UNSEALED_CANNOT_SEAL",
+            "project_dir": str(proj),
+            "day0_blocking_failures": exp_blockers,
+            "deferred_freeze_failures": [b for b in blocking_failures if b not in exp_blockers],
+            "audit_code_status": code_rep.get("status", "UNKNOWN"),
+            "bio_code": bio_code_rep,
+            "bio_tables": bio_tbl_rep,
+            "visual_intent_hints": visual_hints,
+        }
+        _write_json_out(report, args.output)
+        return 0 if exp_passed else 1
+
     report = {
         "status": "PROJECT-GATES-CLEAN" if passed else "PROJECT-GATES-REJECTED",
+        "workflow_mode": "FREEZE",
+        "seal_eligible": passed,
         "static_clean_disclaimer": (
             "Passing deterministic gates is necessary but never sufficient proof of biological or causal truth; "
             "independent wet-lab and senior-scientist verification remains mandatory."

@@ -1,3 +1,3 @@
 """Gewu (格物) Empirical Research OS Python entry package."""
 
-__version__ = "3.3.1"
+__version__ = "3.4.0"

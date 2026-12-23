@@ -1,0 +1,56 @@
+{
+  "schema_version": "gewu.frontier_exemplar_priors.v1.0",
+  "source_corpus": "Triad_20K_OpenAccess_Biomedical_Corpus (19,645 papers)",
+  "usage_contract": "Read-only positive-discovery priors for Frontier Discovery Chamber (F1-F10); every imported prior MUST remain tagged UNVERIFIED_EXTERNAL_PRIOR until replicated on local data.",
+  "archetype_templates": [
+    {
+      "prior_id": "FP_PARADOX_TO_MECHANISM",
+      "archetype": "ARCH1_MECHANISTIC",
+      "pattern_name": "Paradox-to-Mechanism Inversion",
+      "trigger_anomaly_classes": [
+        "EXTREME_SUBJECT_OUTLIER_WITH_CONTRAST",
+        "CROSS_STRATUM_RANK_OR_POLARITY_REVERSAL"
+      ],
+      "core_move": "Treat the sharpest discordant subject or cross-stratum rank reversal as the primary mechanistic clue rather than trimming it as noise; separate physiologic gating from artifact via an orthogonal exclusion marker.",
+      "required_discriminating_test": "Pre-commit a 2-branch perturbation or natural-experiment contrast where H1 predicts positive effect only inside the gated stratum and H3 predicts uniform attenuation after UMI/composition matching.",
+      "cns_editorial_bar": "One-sentence conceptual inversion that rewrites a textbook assumption while preserving honest negative controls."
+    },
+    {
+      "prior_id": "FP_PHYSICS_BOTTLENECK_TO_ALGORITHM",
+      "archetype": "ARCH2_METHOD",
+      "pattern_name": "Physical Constraint to First-Principles Method",
+      "trigger_anomaly_classes": [
+        "SPATIAL_UNIFORMITY_OR_SUBADDITIVE_INTERACTION",
+        "CROSS_STRATUM_RANK_OR_POLARITY_REVERSAL"
+      ],
+      "core_move": "Identify a physical or chemical constraint ignored by standard isotropic bioinformatics tools (e.g., micro-anatomical transport barriers, probe GC attenuation, compositional closure) and formalize it mathematically with a conservation law or transport cost.",
+      "required_discriminating_test": "Outperform a density-matched isotropic baseline after binomial count thinning and spatial block permutation, plus produce at least one non-obvious quantitative prediction testable in an independent cohort.",
+      "cns_editorial_bar": "Method uncovers a biological signal invisible to standard pipelines while passing strict null-model falsification."
+    },
+    {
+      "prior_id": "FP_NEGATIVE_RESULT_TO_BENCHMARK",
+      "archetype": "ARCH6_TECHNICAL_BRIEF",
+      "pattern_name": "Negative Result & Baseline Victory to Community Standard",
+      "trigger_anomaly_classes": [
+        "UNIVERSAL_NULL_OR_BASELINE_WIN",
+        "SPATIAL_UNIFORMITY_OR_SUBADDITIVE_INTERACTION"
+      ],
+      "core_move": "When a simple single-gene baseline outperforms a complex multi-gene composite or paired spatial zones show uniform effects, elevate the forensic refutation into a high-citation methodological benchmark defining exact assay boundaries.",
+      "required_discriminating_test": "Multi-cohort cutpoint-free evaluation with leave-one-unit-out checks and explicit assay physics diagnostics (probe count, GC percentile, capture floor).",
+      "cns_editorial_bar": "Saves the field years of irreproducible follow-up by establishing exact physical and statistical boundary conditions."
+    },
+    {
+      "prior_id": "FP_STRONG_INFERENCE_CRUCIAL_ASSAY",
+      "archetype": "ARCH1_MECHANISTIC",
+      "pattern_name": "Platt (1964) Strong Inference Minimal Crucial Experiment",
+      "trigger_anomaly_classes": [
+        "EXTREME_SUBJECT_OUTLIER_WITH_CONTRAST",
+        "UNIVERSAL_NULL_OR_BASELINE_WIN"
+      ],
+      "core_move": "Enumerate competing hypotheses (mechanistic H1, alternative H2, confounder H3, conservative null H0) and design a single 48-hour dry-lab kill test plus one minimal wet-lab perturbation whose readout produces opposite signs under H1 vs H2/H3.",
+      "required_discriminating_test": "Explicit numeric kill threshold locked before execution; immediate route pivot if the kill threshold is breached.",
+      "cns_editorial_bar": "Decisive causal discrimination replaces correlative catalog building."
+    }
+  ],
+  "priors_sha256": "99164909b1e8386ddff6f50e65176ef831fe90993e3e94e4b52493dfc8e32d61"
+}

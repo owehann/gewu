@@ -2307,11 +2307,22 @@ def cmd_export_evidence_pack(
     to_float: Callable[[Any], Optional[float]],
     sha256_file: Callable[[Path], str],
     verify_freeze_manifest: Callable[[Path, Path], Dict[str, Any]],
-    version: str = "3.3.1",
+    version: str = "3.4.0",
 ) -> int:
     proj = Path(args.project_dir).resolve()
     ledger_p = Path(args.ledger).resolve() if args.ledger else (proj / "00_governance" / "CLAIMS_LEDGER.tsv").resolve()
     out_p = Path(args.output).resolve()
+    wf_mode_raw = str(getattr(args, "workflow_mode", "freeze") or "freeze").strip().lower()
+    if wf_mode_raw == "exploration" and bool(getattr(args, "strict_frozen", False)):
+        _write_json_out(
+            {
+                "status": "EXPORT-FAILED",
+                "rule": "EXPLORATION_UNSEALED_CANNOT_SEAL",
+                "error": "EXPLORATION_UNSEALED_CANNOT_SEAL: --strict-frozen is forbidden under --workflow-mode exploration",
+            },
+            None,
+        )
+        return 1
 
     if not ledger_p.exists():
         _write_json_out({"status": "EXPORT-FAILED", "error": f"CLAIMS_LEDGER.tsv missing: {_rel_label(ledger_p, proj)}"}, None)
@@ -2792,6 +2803,8 @@ def cmd_export_evidence_pack(
         "created_at_utc": _utc_now_iso(),
         "producer": producer_obj,
         "project_id": str(args.project_id or proj.name),
+        "workflow_mode": "EXPLORATION_UNSEALED" if wf_mode_raw == "exploration" else "FREEZE",
+        "seal_eligible": wf_mode_raw != "exploration",
         "frozen_manifest_sha256": frozen_manifest_sha256,
         "claims_ledger_sha256": sha256_file(ledger_p),
         "assay_lock_sha256": assay_lock_sha256,
@@ -2919,6 +2932,20 @@ def cmd_verify_evidence_binding(
     expected_b_sha = str(bundle.get("bundle_sha256") or "").lower()
     if canonical_payload_sha256(bundle, "bundle_sha256") != expected_b_sha:
         defects.append({"rule": "BUNDLE_SHA256_MISMATCH", "detail": "evidence_bundle.json failed canonical SHA-256 verification"})
+
+    wf_mode_cli = str(getattr(args, "workflow_mode", "freeze") or "freeze").strip().lower()
+    wf_mode_bundle = str(bundle.get("workflow_mode") or "FREEZE").strip().upper()
+    if wf_mode_cli == "exploration" or wf_mode_bundle == "EXPLORATION_UNSEALED" or bundle.get("seal_eligible") is False:
+        defects.append(
+            {
+                "rule": "EXPLORATION_UNSEALED_CANNOT_SEAL",
+                "severity": "CRITICAL",
+                "detail": (
+                    f"Exploration artifacts (workflow_mode={wf_mode_bundle}, cli={wf_mode_cli}) "
+                    "cannot be bound or release-sealed; re-export under --workflow-mode freeze."
+                ),
+            }
+        )
 
     if bundle_schema in {SCHEMA_VERSION_V1_1, SCHEMA_VERSION_V2_0}:
         rv = bundle.get("recompute_verification")

@@ -44,8 +44,8 @@ def _make_xlsx(path: Path, comments: list[str] | None = None) -> None:
 def test_v3_3_1_version_and_agents_budget():
     from gewu import __version__
 
-    assert __version__ == "3.3.1"
-    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.3.1"
+    assert __version__ == "3.4.0"
+    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.4.0"
     agents_size = (REPO_ROOT / "rules" / "AGENTS.md").stat().st_size
     assert agents_size <= 3500, f"gewu AGENTS.md is {agents_size} B (>3500 B)"
 

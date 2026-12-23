@@ -441,6 +441,69 @@ CREATE TABLE IF NOT EXISTS review_rounds (
     notes TEXT NOT NULL DEFAULT '',
     recorded_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS anomaly_register (
+    anomaly_id TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    anomaly_class TEXT NOT NULL,
+    source_file TEXT NOT NULL,
+    entity TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    observed_value REAL,
+    summary TEXT NOT NULL,
+    suggested_seats_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'OPEN',
+    detected_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS platt_inference_trees (
+    tree_id TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    problem_statement TEXT NOT NULL,
+    hypotheses_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    workflow_mode TEXT NOT NULL DEFAULT 'exploration' CHECK (workflow_mode IN ('exploration', 'freeze')),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS platt_kill_tests (
+    test_id TEXT PRIMARY KEY,
+    tree_id TEXT NOT NULL,
+    hypothesis_a TEXT NOT NULL,
+    hypothesis_b TEXT NOT NULL,
+    discriminating_observable TEXT NOT NULL,
+    pred_under_a TEXT NOT NULL,
+    pred_under_b TEXT NOT NULL,
+    pred_under_null TEXT NOT NULL DEFAULT '',
+    execution_tier TEXT NOT NULL CHECK (execution_tier IN ('DRYLAB_48H_KILL_TEST', 'WETLAB_MINIMAL_CRUCIAL')),
+    kill_threshold TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'PASSED', 'KILLED', 'INCONCLUSIVE')),
+    outcome_receipt_path TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (tree_id) REFERENCES platt_inference_trees(tree_id)
+);
+
+CREATE TABLE IF NOT EXISTS frontier_routes (
+    route_id TEXT PRIMARY KEY,
+    tree_id TEXT NOT NULL,
+    route_type TEXT NOT NULL CHECK (route_type IN ('SAFE_FLOOR', 'FRONTIER_LEAP', 'PARADIGM_INVERSION')),
+    archetype TEXT NOT NULL,
+    title TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    blocking_keys_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (tree_id) REFERENCES platt_inference_trees(tree_id)
+);
+
+CREATE TABLE IF NOT EXISTS exploration_sessions (
+    session_id TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    workflow_mode TEXT NOT NULL DEFAULT 'exploration' CHECK (workflow_mode IN ('exploration', 'freeze')),
+    deliverable_profile TEXT NOT NULL DEFAULT 'P5_FAST_EXPLORATION',
+    status TEXT NOT NULL DEFAULT 'OPEN',
+    seal_eligible INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
 """
 
 
